@@ -462,7 +462,7 @@ impl Api {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .redirect(reqwest::redirect::Policy::none())
-                .user_agent("PredictionArbResearch/2.2")
+                .user_agent("PredictionArbResearch/2.3")
                 .build()?,
             rate_limit_until: Arc::new(Mutex::new([Instant::now(); 2])),
         })
@@ -484,11 +484,17 @@ impl Api {
                     until.saturating_duration_since(Instant::now()).as_secs() + 1
                 );
             }
+            // Retry Polymarket books using a fresh cache key; the public endpoint
+            // may ignore unknown query parameters, so still enforce Age and server time.
+            let request_url = quote_request_url(url, quote && venue == 1 && attempt > 0)?;
             let res = self
                 .client
-                .get(url)
+                .get(request_url)
                 .timeout(Duration::from_millis(if quote { 850 } else { 2500 }))
-                .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store")
+                .header(
+                    reqwest::header::CACHE_CONTROL,
+                    "no-cache, no-store, max-age=0",
+                )
                 .header(reqwest::header::PRAGMA, "no-cache")
                 .send()
                 .await
@@ -534,14 +540,33 @@ impl Api {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
-                return Err(e);
+                return if quote && venue == 1 {
+                    Err(e).context("cache-key refresh retry still returned a stale/invalid quote")
+                } else {
+                    Err(e)
+                };
             }
-            return Ok(Some(
-                res.json()
-                    .await
-                    .map_err(|e| e.without_url())
-                    .context("invalid public API JSON")?,
-            ));
+            let body: Value = res
+                .json()
+                .await
+                .map_err(|e| e.without_url())
+                .context("invalid public API JSON")?;
+            if quote && venue == 1 {
+                let timestamp = body
+                    .pointer("/marketData/transactTime")
+                    .and_then(Value::as_str);
+                if !timestamp
+                    .and_then(crate::utc_seconds)
+                    .is_some_and(|t| crate::now().abs_diff(t) <= 10)
+                {
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                    anyhow::bail!("Polymarket timestamp missing or stale even after cache-key refresh: {timestamp:?}");
+                }
+            }
+            return Ok(Some(body));
         }
         unreachable!()
     }
@@ -755,6 +780,26 @@ impl Api {
             }
         }
     }
+}
+fn quote_request_url(url: &str, refresh: bool) -> Result<reqwest::Url> {
+    let mut parsed = reqwest::Url::parse(url)?;
+    if refresh {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let nonce = format!(
+            "{nanos}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        parsed
+            .query_pairs_mut()
+            .append_pair("_pred_cache_refresh", &nonce);
+    }
+    Ok(parsed)
 }
 fn validate_cache_age(age: Option<&reqwest::header::HeaderValue>, max_age: u64) -> Result<()> {
     if let Some(age) = age {
@@ -1136,6 +1181,21 @@ mod tests {
             parse_poly_settlement(&p, &json!({"slug":"p","settlement":1}), "p"),
             None
         );
+    }
+    #[test]
+    fn cache_refresh_keeps_original_market_path_and_uses_unique_query() {
+        let original = format!("{P}/markets/cpc-btc-updown-15m-test/book?existing=1");
+        let plain = quote_request_url(&original, false).unwrap();
+        let first = quote_request_url(&original, true).unwrap();
+        let second = quote_request_url(&original, true).unwrap();
+        assert_eq!(plain.as_str(), original);
+        assert_eq!(first.host_str(), plain.host_str());
+        assert_eq!(first.path(), plain.path());
+        assert!(first
+            .query_pairs()
+            .any(|(k, v)| k == "existing" && v == "1"));
+        assert!(first.query_pairs().any(|(k, _)| k == "_pred_cache_refresh"));
+        assert_ne!(first, second);
     }
     #[test]
     fn cache_age_policy_keeps_metadata_and_rejects_stale_quotes() {

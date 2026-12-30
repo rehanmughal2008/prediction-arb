@@ -1355,7 +1355,7 @@ mod tests {
         let templates: Value =
             serde_json::from_str(include_str!("../approved-templates.json")).unwrap();
         let k = "If the simple average of the sixty seconds of CF Benchmarks' ETHUSDRTI before <END_ET> is at least the simple average of the sixty seconds of CF Benchmarks' ETHUSDRTI before <START_ET>, then the market resolves to Yes.\nNot all cryptocurrency price data is the same. While checking a source like Google or Coinbase may help guide your decision, the price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). At the last minute before expiration, 60 RTI prices are collected. The official and final value is the average of these prices, rounded to the nearest 2 decimal places.\nSeries: KXETH15M; UTC window: <WINDOW>; target (USD micro): <TARGET>";
-        let p = "This market will settle to Up if the Ethereum price at <END_ET> is greater than or equal to the price at <START_ET>. Otherwise, this market will settle to Down. Outcome sourced from CF Benchmarks' Ether-Dollar Real-Time Index (ETHUSD_RTI), available at https://www.cfbenchmarks.com/data/indices/ETHUSD_RTI. The price at the beginning and at the end of the time range is determined the same way: in the last minute before each of those two times, 60 RTI prices are collected. The official value for that time is the simple average of these prices, rounded to the nearest 2 decimal places. Please note that this market is about the price according to CF Benchmarks' ETHUSD_RTI, not according to other sources or spot markets.\nAsset: ETH; UTC window: <WINDOW>; target (USD micro): <TARGET>; index: ETHUSD_RTI; direction: ASSET_PRICE_DIRECTION_UNSPECIFIED; market type: ASSET_PRICE_MARKET_TYPE_UP_DOWN";
+        let p = "This market will settle to Up if the Ethereum price at <END_ET> is greater than or equal to the price at <START_ET>. Otherwise, this market will settle to Down. Outcome sourced from CF Benchmarks' Ether-Dollar Real-Time Index (ETHUSD_RTI), available at https://www.cfbenchmarks.com/data/indices/ETHUSD_RTI. The price at the beginning and at the end of the time range is determined the same way: in the last minute before each of those two times, 60 ETHUSD_RTI prices are collected. The official value for that time is the simple average of these prices, rounded to the nearest 2 decimal places. Please note that this market is about the price according to CF Benchmarks' ETHUSD_RTI, not according to other sources or spot markets.\nAsset: ETH; UTC window: <WINDOW>; target (USD micro): <TARGET>; index: ETHUSD_RTI; direction: ASSET_PRICE_DIRECTION_UNSPECIFIED; market type: ASSET_PRICE_MARKET_TYPE_UP_DOWN";
         let start = utc_seconds("2026-12-30T01:30:00Z").unwrap();
         let make = |venue, rule: &str| Market {
             venue,
@@ -1376,7 +1376,9 @@ mod tests {
         let poly = make(Venue::Poly, p);
         assert!(approved_by_template(&kalshi, &poly, &templates).is_some());
         let mut changed = poly.clone();
-        changed.rules = changed.rules.replace("60 RTI prices", "30 RTI prices");
+        changed.rules = changed
+            .rules
+            .replace("60 ETHUSD_RTI prices", "30 ETHUSD_RTI prices");
         assert!(approved_by_template(&kalshi, &changed, &templates).is_none());
     }
     #[test]
