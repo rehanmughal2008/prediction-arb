@@ -5,7 +5,10 @@ use std::{
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
-pub const LOGS: [&str; 4] = [
+pub const LOGS: [&str; 7] = [
+    crate::research_db::FILE,
+    "research-logs.db-wal",
+    "research-logs.db-shm",
     "btc-eth-15m-markets.csv",
     "btc-eth-15m-forward.csv",
     "btc-eth-15m-prices.csv",
@@ -67,6 +70,7 @@ impl Controls {
             .lock()
             .map_err(|_| anyhow::anyhow!("research storage unavailable"))?;
         let _telemetry = crate::telemetry::writer_lock()?;
+        let _ = crate::research_db::checkpoint(&self.root.join(crate::research_db::FILE));
         let mut files = Vec::new();
         for name in LOGS {
             match fs::symlink_metadata(self.root.join(name)) {
@@ -96,18 +100,18 @@ impl Controls {
                 }
                 if rollback_failed {
                     self.revision = next;
-                    ARCHIVE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    bail!("Could not archive all logs; some may remain in {dir_name}. Close Excel and inspect that folder.");
+                    ARCHIVE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    bail!("Could not archive all logs; some may remain in {dir_name}. Close any app using them and inspect that folder.");
                 }
                 let _ = fs::remove_dir(&archive);
                 return Err(error).context(format!(
-                    "Could not move {name}. Close any app using the CSV and retry."
+                    "Could not move {name}. Close any app using the log file and retry."
                 ));
             }
             moved.push(name);
         }
         self.revision = next;
-        ARCHIVE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ARCHIVE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok((moved.len(), Some(dir_name)))
     }
 }
@@ -202,6 +206,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&root).unwrap();
+        fs::write(root.join(crate::research_db::FILE), "sqlite").unwrap();
         fs::write(root.join("btc-eth-15m-markets.csv"), "sample").unwrap();
         fs::write(root.join("btc-eth-15m-prices.csv"), "prices").unwrap();
         fs::write(root.join("unrelated.csv"), "keep").unwrap();
@@ -211,9 +216,14 @@ mod tests {
         assert_eq!(c.paper, 55_500_000);
         assert!(Controls::new(&root, 100_000_000, false).is_err());
         let (n, dir) = c.archive_history().unwrap();
-        assert_eq!(n, 3);
+        assert_eq!(n, 4);
+        assert!(!root.join(crate::research_db::FILE).exists());
         assert!(!root.join(crate::telemetry::FILE).exists());
         let archive = root.join(dir.unwrap());
+        assert_eq!(
+            fs::read_to_string(archive.join(crate::research_db::FILE)).unwrap(),
+            "sqlite"
+        );
         assert_eq!(
             fs::read_to_string(archive.join("btc-eth-15m-markets.csv")).unwrap(),
             "sample"
@@ -229,6 +239,7 @@ mod tests {
         assert_eq!(c.revision, 2);
         assert_eq!(c.archive_history().unwrap(), (0, None));
         assert_eq!(c.revision, 2);
+        let _ = fs::remove_file(archive.join(crate::research_db::FILE));
         let _ = fs::remove_file(archive.join("btc-eth-15m-markets.csv"));
         let _ = fs::remove_file(archive.join("btc-eth-15m-prices.csv"));
         assert!(!archive.join(crate::paper::FILE).exists());

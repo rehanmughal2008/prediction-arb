@@ -20,11 +20,13 @@ const ROTATE_AGE: Duration = Duration::from_secs(86400);
 struct Recent {
     epoch: u64,
     initialized: bool,
+    file_started_at: Option<SystemTime>,
     scans: VecDeque<Value>,
 }
 static RECENT: Mutex<Recent> = Mutex::new(Recent {
     epoch: 0,
     initialized: false,
+    file_started_at: None,
     scans: VecDeque::new(),
 });
 pub fn writer_lock() -> Result<std::sync::MutexGuard<'static, ()>> {
@@ -33,11 +35,38 @@ pub fn writer_lock() -> Result<std::sync::MutexGuard<'static, ()>> {
         .map_err(|_| anyhow::anyhow!("telemetry writer unavailable"))
 }
 fn refresh_recent(recent: &mut Recent) {
-    let epoch = crate::controls::ARCHIVE_EPOCH.load(Ordering::Relaxed);
+    let epoch = crate::controls::ARCHIVE_EPOCH.load(Ordering::Acquire);
     if !recent.initialized || recent.epoch != epoch {
         recent.scans = tail_scans(FILE, 240).into();
+        recent.file_started_at = None;
         recent.epoch = epoch;
         recent.initialized = true;
+    }
+}
+fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        match r.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+fn streams_equal(mut a: impl Read, mut b: impl Read) -> std::io::Result<bool> {
+    let mut ba = [0u8; 65536];
+    let mut bb = [0u8; 65536];
+    loop {
+        let na = read_full(&mut a, &mut ba)?;
+        let nb = read_full(&mut b, &mut bb)?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
     }
 }
 fn compress_archive(archive: &std::path::Path) -> Result<()> {
@@ -54,23 +83,42 @@ fn compress_archive(archive: &std::path::Path) -> Result<()> {
         }
         cmd
     }
-    let status = tar()
-        .arg("-czf")
-        .arg(&partial)
-        .arg("-C")
-        .arg(&archive)
-        .arg(FILE)
-        .status()?;
-    anyhow::ensure!(status.success(), "tar compression failed");
-    let result = tar().arg("-xOf").arg(&partial).arg(FILE).output()?;
-    anyhow::ensure!(
-        result.status.success() && result.stdout == std::fs::read(&raw)?,
-        "compressed telemetry verification failed"
-    );
-    std::fs::rename(&partial, &packed)?;
-    // Only replace the raw copy after verifying every byte of the compressed copy.
-    std::fs::remove_file(&raw)?;
-    Ok(())
+    let result = (|| -> Result<()> {
+        let status = tar()
+            .arg("-czf")
+            .arg(&partial)
+            .arg("-C")
+            .arg(&archive)
+            .arg(FILE)
+            .status()?;
+        anyhow::ensure!(status.success(), "tar compression failed");
+        let mut child = tar()
+            .arg("-xOf")
+            .arg(&partial)
+            .arg(FILE)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("capture tar verification output")?;
+        let raw_file = File::open(&raw)?;
+        let matched = streams_equal(stdout, raw_file)?;
+        let verify_status = child.wait()?;
+        anyhow::ensure!(
+            verify_status.success() && matched,
+            "compressed telemetry verification failed"
+        );
+        std::fs::rename(&partial, &packed)?;
+        // Only replace the raw copy after verifying every byte of the compressed copy.
+        std::fs::remove_file(&raw)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result
 }
 fn should_rotate(bytes: u64, additional: u64, limit: u64, age: Duration) -> bool {
     bytes > 0 && (bytes.saturating_add(additional) > limit || age >= ROTATE_AGE)
@@ -80,19 +128,25 @@ fn rotate_if_needed(
     additional: u64,
     limit: u64,
     now: SystemTime,
-) -> Result<()> {
+    started_at: &mut Option<SystemTime>,
+) -> Result<bool> {
     let meta = match std::fs::metadata(path) {
         Ok(v) => v,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            *started_at = Some(now);
+            return Ok(false);
+        }
         Err(e) => return Err(e.into()),
     };
-    let age = meta
-        .created()
-        .ok()
-        .and_then(|t| now.duration_since(t).ok())
-        .unwrap_or_default();
+    // Track active file start time in memory so Windows NTFS file-system tunneling
+    // (which copies the old file's creation timestamp onto a quickly recreated file)
+    // cannot trigger repeated rotations after 24 hours.
+    let created = *started_at.get_or_insert_with(|| {
+        meta.created().ok().filter(|&t| t <= now).unwrap_or(now)
+    });
+    let age = now.duration_since(created).unwrap_or_default();
     if !should_rotate(meta.len(), additional, limit, age) {
-        return Ok(());
+        return Ok(false);
     }
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let archive = parent.join(format!(
@@ -105,12 +159,13 @@ fn rotate_if_needed(
         let _ = std::fs::remove_dir(&archive);
         return Err(e).context("rotate telemetry without deleting existing history");
     }
+    *started_at = Some(now);
     std::thread::spawn(move || {
         if let Err(e) = compress_archive(&archive) {
             eprintln!("Telemetry archive retained uncompressed: {e:#}");
         }
     });
-    Ok(())
+    Ok(true)
 }
 pub fn append(value: &Value) -> Result<()> {
     let _guard = writer_lock()?;
@@ -126,6 +181,7 @@ pub fn append(value: &Value) -> Result<()> {
         line.len() as u64,
         ROTATE_BYTES,
         SystemTime::now(),
+        &mut recent.file_started_at,
     ) {
         eprintln!("Telemetry rotation delayed: {e:#}");
     }
@@ -305,6 +361,26 @@ mod tests {
         assert!(!should_rotate(24, 1, 25, Duration::ZERO));
         assert!(should_rotate(24, 2, 25, Duration::ZERO));
         assert!(should_rotate(1, 1, 25, ROTATE_AGE));
+    }
+    #[test]
+    fn rotation_resets_start_time_against_windows_ntfs_tunneling() {
+        let root = std::env::temp_dir().join(format!(
+            "arb-telemetry-tunnel-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let log = root.join(FILE);
+        std::fs::write(&log, b"{\"kind\":\"scan\"}\n").unwrap();
+        let now = SystemTime::now();
+        let mut started_at = Some(now - ROTATE_AGE);
+        assert!(rotate_if_needed(&log, 16, ROTATE_BYTES, now, &mut started_at).unwrap());
+        assert_eq!(started_at, Some(now));
+        // Recreate immediately (Windows NTFS tunneling may preserve the old created() timestamp).
+        std::fs::write(&log, b"{\"kind\":\"scan\"}\n").unwrap();
+        let five_secs_later = now + Duration::from_secs(5);
+        assert!(!rotate_if_needed(&log, 16, ROTATE_BYTES, five_secs_later, &mut started_at).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
     fn compression_roundtrip_preserves_every_byte() {

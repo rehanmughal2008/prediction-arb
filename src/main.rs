@@ -4,14 +4,13 @@ mod dashboard;
 mod markets;
 mod paper;
 mod priority;
+mod research_db;
 mod telemetry;
 use anyhow::{ensure, Context, Result};
 use markets::{Api, Book, Estimate, Market, Venue, ONE};
 use serde_json::{json, Value};
 use std::{
-    env,
-    fs::{self, OpenOptions},
-    io::Write,
+    env, fs,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -37,52 +36,51 @@ fn money(n: i128) -> String {
         n.unsigned_abs() % ONE as u128
     )
 }
-fn clean(s: &str) -> String {
-    s.replace([',', '\r', '\n'], " ")
-}
 struct ResearchBatch {
-    rows: Vec<(&'static str, &'static str, String)>,
+    markets: Vec<research_db::MarketRow>,
+    prices: Vec<research_db::PriceRow>,
+    forwards: Vec<research_db::ForwardRow>,
     control: controls::Shared,
     revision: u64,
 }
 impl ResearchBatch {
     fn new(control: &controls::Shared, revision: u64) -> Self {
         Self {
-            rows: Vec::new(),
+            markets: Vec::new(),
+            prices: Vec::new(),
+            forwards: Vec::new(),
             control: control.clone(),
             revision,
         }
     }
-    fn log(&mut self, path: &'static str, header: &'static str, line: &str) -> Result<()> {
-        self.rows.push((path, header, line.to_owned()));
-        Ok(())
+    fn push_market(&mut self, row: research_db::MarketRow) {
+        self.markets.push(row);
+    }
+    fn push_price(&mut self, row: research_db::PriceRow) {
+        self.prices.push(row);
+    }
+    fn push_forward(&mut self, row: research_db::ForwardRow) {
+        self.forwards.push(row);
     }
     fn flush(&mut self) -> Result<()> {
-        if self.rows.is_empty() {
+        if self.markets.is_empty() && self.prices.is_empty() && self.forwards.is_empty() {
             return Ok(());
         }
         // Take ownership once: a partial write is reported, never automatically duplicated.
-        let rows = std::mem::take(&mut self.rows);
+        let markets = std::mem::take(&mut self.markets);
+        let prices = std::mem::take(&mut self.prices);
+        let forwards = std::mem::take(&mut self.forwards);
         let guard = controls::lock_revision(&self.control, self.revision)?;
         let _io = controls::RESEARCH_IO
             .lock()
             .map_err(|_| anyhow::anyhow!("research storage unavailable"))?;
         drop(guard);
-        let mut grouped = std::collections::BTreeMap::<&str, (&str, String)>::new();
-        for (path, header, line) in rows {
-            let (_, text) = grouped.entry(path).or_insert((header, String::new()));
-            text.push_str(&line);
-            text.push('\n');
-        }
-        for (path, (header, text)) in grouped {
-            let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-            if f.metadata()?.len() == 0 {
-                writeln!(f, "{header}")?;
-            }
-            f.write_all(text.as_bytes())?;
-            f.flush()?;
-        }
-        Ok(())
+        research_db::insert_batch(
+            std::path::Path::new(research_db::FILE),
+            &markets,
+            &prices,
+            &forwards,
+        )
     }
 }
 impl Drop for ResearchBatch {
@@ -470,23 +468,22 @@ fn record(
     ms: u64,
     status: &str,
 ) -> Result<()> {
-    let line = format!(
-        "{},{},{},{},{},{},{},{},{},{},{},{},{}",
-        now(),
-        label,
-        clean(event),
-        e.qty,
-        money(e.yes_cost as i128),
-        money(e.no_cost as i128),
-        money((e.yes_cost + e.no_cost) as i128),
-        money(e.fees as i128),
-        money(e.buffer as i128),
-        money(e.net),
-        ms,
-        status,
-        clean(route)
-    );
-    batch.log("btc-eth-15m-markets.csv","unix_time,venue,event,contracts,yes_cost,no_cost,acquisition,fees,buffer,net,latency_ms,status,route",&line)
+    batch.push_market(research_db::MarketRow {
+        unix_time: now(),
+        venue: label.to_owned(),
+        event: event.replace(['\r', '\n'], " "),
+        contracts: e.qty,
+        yes_cost: e.yes_cost as f64 / ONE as f64,
+        no_cost: e.no_cost as f64 / ONE as f64,
+        acquisition: (e.yes_cost + e.no_cost) as f64 / ONE as f64,
+        fees: e.fees as f64 / ONE as f64,
+        buffer: e.buffer as f64 / ONE as f64,
+        net: e.net as f64 / ONE as f64,
+        latency_ms: ms,
+        status: status.to_owned(),
+        route: route.replace(['\r', '\n'], " "),
+    });
+    Ok(())
 }
 #[derive(Clone)]
 struct Pending {
@@ -977,20 +974,15 @@ impl Scanner {
                 "UNAVAILABLE_OR_STALE"
             };
             audit.push("forward",json!({"kalshi":pending.pair.kalshi.id,"poly":pending.pair.poly.id,"qty":pending.qty,"initial_observed":pending.observed,"initial_net_micro":pending.initial,"forward_net_micro":recheck,"status":status}));
-            batch.log(
-                "btc-eth-15m-forward.csv",
-                "unix_time,kalshi,poly,qty,initial_net,forward_net,status",
-                &format!(
-                    "{},{},{},{},{},{},{}",
-                    now(),
-                    pending.pair.kalshi.id,
-                    pending.pair.poly.id,
-                    pending.qty,
-                    money(pending.initial),
-                    recheck.map(money).unwrap_or_default(),
-                    status
-                ),
-            )?;
+            batch.push_forward(research_db::ForwardRow {
+                unix_time: now(),
+                kalshi: pending.pair.kalshi.id.clone(),
+                poly: pending.pair.poly.id.clone(),
+                qty: pending.qty,
+                initial_net: pending.initial as f64 / ONE as f64,
+                forward_net: recheck.map(|n| n as f64 / ONE as f64),
+                status: status.to_owned(),
+            });
         }
         let mut found = 0;
         let mut latest = vec![];
@@ -1000,25 +992,15 @@ impl Scanner {
             if !m.active_at(now()) || b.received.elapsed() > Duration::from_secs(2) {
                 continue;
             }
-            // Record each observed ask independently; blanks mean no executable price.
-            batch.log(
-                "btc-eth-15m-prices.csv",
-                "unix_time,asset,venue,market_id,yes_ask,no_ask",
-                &format!(
-                    "{},{},{},{},{},{}",
-                    now(),
-                    m.asset.name(),
-                    m.venue.name(),
-                    m.id,
-                    b.yes
-                        .first()
-                        .map(|l| money(l.price as i128))
-                        .unwrap_or_default(),
-                    b.no.first()
-                        .map(|l| money(l.price as i128))
-                        .unwrap_or_default()
-                ),
-            )?;
+            // Record each observed ask independently; None means no executable price.
+            batch.push_price(research_db::PriceRow {
+                unix_time: now(),
+                asset: m.asset.name().to_owned(),
+                venue: m.venue.name().to_owned(),
+                market_id: m.id.clone(),
+                yes_ask: b.yes.first().map(|l| l.price as f64 / ONE as f64),
+                no_ask: b.no.first().map(|l| l.price as f64 / ONE as f64),
+            });
             if m.rules.is_empty() {
                 continue;
             }

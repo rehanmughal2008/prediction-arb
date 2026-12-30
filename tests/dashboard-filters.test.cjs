@@ -104,19 +104,23 @@ test('paginated history only loads when expanded, preserves page on refresh, and
   assert.match(requests.at(-1),/page=1&filters=positive/);
 });
 
-test('state polling never overlaps and resumes after a successful or failed request',async()=>{
-  const code=html.match(/let updating=false; async function update\(\)[\s\S]*?(?=\r?\nasync function action)/);
+test('state polling never overlaps, queues one follow-up refresh, and resumes after failure',async()=>{
+  const code=html.match(/let updating=false,pendingUpdate=false; async function update\(\)[\s\S]*?(?=\r?\nasync function action)/);
   assert.ok(code);
-  let finish, requests=0, rendered=0;
+  let finish, inFlight=0, maxInFlight=0, requests=0, rendered=0;
   const status={textContent:''};
-  const context=vm.createContext({$:()=>status,render:()=>rendered++,fetch:()=>{requests++;return new Promise(resolve=>finish=resolve)}});
+  const context=vm.createContext({$:()=>status,render:()=>rendered++,fetch:()=>{requests++;inFlight++;maxInFlight=Math.max(maxInFlight,inFlight);return new Promise(resolve=>finish=v=>{inFlight--;resolve(v)})}});
   vm.runInContext(code[0],context);
   const first=context.update();
   await context.update();
   assert.equal(requests,1);
   finish({ok:true,json:async()=>({})});
+  await new Promise(r=>setImmediate(r));
+  assert.equal(requests,2);
+  assert.equal(maxInFlight,1);
+  finish({ok:true,json:async()=>({})});
   await first;
-  assert.equal(rendered,1);
+  assert.equal(rendered,2);
   const second=context.update();
   finish({ok:false});
   await second;
@@ -124,8 +128,9 @@ test('state polling never overlaps and resumes after a successful or failed requ
   const third=context.update();
   finish({ok:true,json:async()=>({})});
   await third;
-  assert.equal(requests,3);
-  assert.equal(rendered,2);
+  assert.equal(requests,4);
+  assert.equal(rendered,3);
+  assert.equal(maxInFlight,1);
 });
 test('scan status prefers the active backoff interval over the base interval',()=>{
   assert.match(html,/l\.polling\?\.interval_secs\?\?s\.interval/);

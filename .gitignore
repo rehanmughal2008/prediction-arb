@@ -16,3 +16,6 @@
 /.env
 /.env.*
 /research-telemetry.jsonl
+/research-logs.db
+/research-logs.db-wal
+/research-logs.db-shm
