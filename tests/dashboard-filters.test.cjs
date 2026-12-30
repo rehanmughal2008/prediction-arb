@@ -103,3 +103,30 @@ test('paginated history only loads when expanded, preserves page on refresh, and
   assert.equal(get('paper-history-next').disabled,true);
   assert.match(requests.at(-1),/page=1&filters=positive/);
 });
+
+test('state polling never overlaps and resumes after a successful or failed request',async()=>{
+  const code=html.match(/let updating=false; async function update\(\)[\s\S]*?(?=\r?\nasync function action)/);
+  assert.ok(code);
+  let finish, requests=0, rendered=0;
+  const status={textContent:''};
+  const context=vm.createContext({$:()=>status,render:()=>rendered++,fetch:()=>{requests++;return new Promise(resolve=>finish=resolve)}});
+  vm.runInContext(code[0],context);
+  const first=context.update();
+  await context.update();
+  assert.equal(requests,1);
+  finish({ok:true,json:async()=>({})});
+  await first;
+  assert.equal(rendered,1);
+  const second=context.update();
+  finish({ok:false});
+  await second;
+  assert.equal(status.textContent,'Dashboard disconnected');
+  const third=context.update();
+  finish({ok:true,json:async()=>({})});
+  await third;
+  assert.equal(requests,3);
+  assert.equal(rendered,2);
+});
+test('scan status prefers the active backoff interval over the base interval',()=>{
+  assert.match(html,/l\.polling\?\.interval_secs\?\?s\.interval/);
+});

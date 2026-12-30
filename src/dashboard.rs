@@ -1,8 +1,9 @@
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
+    collections::VecDeque,
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::{TcpListener, TcpStream},
     sync::{Arc, Mutex},
     time::Duration,
@@ -37,74 +38,171 @@ fn parse_row(line: &str) -> Option<Value> {
         "signal":v[11]=="REVIEWED_ESTIMATE"
     }))
 }
-fn read_rows() -> Vec<Value> {
-    let Ok(data) = fs::read_to_string("btc-eth-15m-markets.csv") else {
-        return vec![];
-    };
-    let mut rows: Vec<Value> = data.lines().skip(1).filter_map(parse_row).collect();
-    if rows.len() > 1000 {
-        rows.drain(0..rows.len() - 1000);
-    }
-    rows
-}
 const PRICE_HISTORY_SECS: u64 = 3600;
-fn read_prices() -> Vec<Value> {
-    let Ok(data) = fs::read_to_string("btc-eth-15m-prices.csv") else {
-        return vec![];
-    };
-    price_window(&data, crate::now())
-}
+#[cfg(test)]
 fn price_window(data: &str, now: u64) -> Vec<Value> {
-    let cutoff = now.saturating_sub(PRICE_HISTORY_SECS);
     data.lines()
         .skip(1)
-        .filter_map(|line| {
-            let v: Vec<_> = line.split(',').collect();
-            if v.len() != 6 {
-                return None;
-            }
-            let time = v[0].parse::<u64>().ok()?;
-            if !(cutoff..=now).contains(&time) {
-                return None;
-            }
-            let price = |s: &str| -> Option<Option<f64>> {
-                if s.is_empty() {
-                    return Some(None);
-                }
-                let p = s.parse::<f64>().ok()?;
-                (p.is_finite() && (0.0..=1.0).contains(&p)).then_some(Some(p))
-            };
-            let yes = price(v[4])?;
-            let no = price(v[5])?;
-            Some(json!({
-                "time": time,
-                "asset": v[1],
-                "venue": v[2],
-                "market_id": v[3],
-                "yes": yes,
-                "no": no
-            }))
-        })
+        .filter_map(|line| parse_price(line, now))
         .collect()
 }
-fn forward_stats() -> Value {
-    let data = fs::read_to_string("btc-eth-15m-forward.csv").unwrap_or_default();
-    let mut total = 0;
-    let mut survived = 0;
-    let mut available = 0;
-    for line in data.lines().skip(1) {
-        let f: Vec<_> = line.split(',').collect();
-        if f.len() == 7 {
-            total += 1;
-            if f[6] == "SURVIVED_MODEL_ONLY" {
-                survived += 1;
+fn parse_price(line: &str, now: u64) -> Option<Value> {
+    let cutoff = now.saturating_sub(PRICE_HISTORY_SECS);
+    let v: Vec<_> = line.split(',').collect();
+    if v.len() != 6 {
+        return None;
+    }
+    let time = v[0].parse::<u64>().ok()?;
+    if !(cutoff..=now).contains(&time) {
+        return None;
+    }
+    let price = |s: &str| -> Option<Option<f64>> {
+        if s.is_empty() {
+            return Some(None);
+        }
+        let p = s.parse::<f64>().ok()?;
+        (p.is_finite() && (0.0..=1.0).contains(&p)).then_some(Some(p))
+    };
+    let yes = price(v[4])?;
+    let no = price(v[5])?;
+    Some(json!({
+        "time": time,
+        "asset": v[1],
+        "venue": v[2],
+        "market_id": v[3],
+        "yes": yes,
+        "no": no
+    }))
+}
+#[derive(Default)]
+struct Cursor {
+    offset: u64,
+}
+impl Cursor {
+    fn read(
+        &mut self,
+        path: &std::path::Path,
+        mut reset: impl FnMut(),
+        mut line: impl FnMut(&str),
+    ) -> Result<()> {
+        let f = match fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.offset = 0;
+                reset();
+                return Ok(());
             }
-            if !f[5].is_empty() {
-                available += 1;
+            Err(e) => return Err(e.into()),
+        };
+        if f.metadata()?.len() < self.offset {
+            self.offset = 0;
+            reset();
+        }
+        let mut reader = BufReader::new(f);
+        reader.seek(SeekFrom::Start(self.offset))?;
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            let n = reader.read_until(b'\n', &mut bytes)?;
+            if n == 0 || bytes.last() != Some(&b'\n') {
+                break;
+            }
+            let header = self.offset == 0;
+            self.offset += n as u64;
+            if !header {
+                if let Ok(s) = std::str::from_utf8(&bytes) {
+                    line(s.trim_end_matches(['\r', '\n']));
+                }
             }
         }
+        Ok(())
     }
-    json!({"total":total,"survived":survived,"available":available})
+}
+#[derive(Default)]
+struct ResearchCache {
+    epoch: u64,
+    market_cursor: Cursor,
+    price_cursor: Cursor,
+    forward_cursor: Cursor,
+    rows: VecDeque<Value>,
+    prices: VecDeque<Value>,
+    forward: [u64; 3],
+}
+impl ResearchCache {
+    fn refresh(&mut self, root: &std::path::Path, now: u64, epoch: u64) -> Result<()> {
+        if self.epoch != epoch {
+            *self = Self {
+                epoch,
+                ..Self::default()
+            };
+        }
+        // Cursor resets on truncation/missing files. Appending is linear in *new* bytes only.
+        let mut market_reset = false;
+        let mut market_new = VecDeque::new();
+        self.market_cursor.read(
+            &root.join("btc-eth-15m-markets.csv"),
+            || market_reset = true,
+            |s| {
+                if let Some(v) = parse_row(s) {
+                    market_new.push_back(v);
+                    if market_new.len() > 1000 {
+                        market_new.pop_front();
+                    }
+                }
+            },
+        )?;
+        if market_reset {
+            self.rows.clear();
+        }
+        self.rows.extend(market_new);
+        while self.rows.len() > 1000 {
+            self.rows.pop_front();
+        }
+        let mut price_reset = false;
+        let mut price_new = VecDeque::new();
+        self.price_cursor.read(
+            &root.join("btc-eth-15m-prices.csv"),
+            || price_reset = true,
+            |s| {
+                if let Some(v) = parse_price(s, now) {
+                    price_new.push_back(v);
+                }
+            },
+        )?;
+        if price_reset {
+            self.prices.clear();
+        }
+        self.prices.extend(price_new);
+        self.prices.retain(|v| {
+            v["time"]
+                .as_u64()
+                .is_some_and(|t| t >= now.saturating_sub(PRICE_HISTORY_SECS))
+        });
+        let mut forward_reset = false;
+        let mut delta = [0u64; 3];
+        self.forward_cursor.read(
+            &root.join("btc-eth-15m-forward.csv"),
+            || forward_reset = true,
+            |s| {
+                let f: Vec<_> = s.split(',').collect();
+                if f.len() == 7 {
+                    delta[0] += 1;
+                    delta[1] += u64::from(f[6] == "SURVIVED_MODEL_ONLY");
+                    delta[2] += u64::from(!f[5].is_empty());
+                }
+            },
+        )?;
+        if forward_reset {
+            self.forward = [0; 3];
+        }
+        for (v, d) in self.forward.iter_mut().zip(delta) {
+            *v += d;
+        }
+        Ok(())
+    }
+    fn snapshot(&self) -> Value {
+        json!({"rows":self.rows,"prices":self.prices,"forward":{"total":self.forward[0],"survived":self.forward[1],"available":self.forward[2]}})
+    }
 }
 fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines()
@@ -196,7 +294,7 @@ fn apply_action(
             "Confirm archiving research logs"
         );
         let (count, archive) = c.archive_history()?;
-        json!({"ok":true,"count":count,"archive":archive,"message":"Research CSV logs archived; paper portfolio and journals preserved"})
+        json!({"ok":true,"count":count,"archive":archive,"message":"Research logs archived (if present); paper portfolio and journals preserved"})
     };
     if let Ok(mut state) = live.lock() {
         *state = json!({"status":"Settings updated; awaiting next scan"});
@@ -238,13 +336,59 @@ fn paper_history_query(line: &str) -> Option<(usize, Vec<&str>)> {
     }
     Some((page?, filters.unwrap_or_default()))
 }
+#[cfg(windows)]
+fn process_memory_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct Counters {
+        cb: u32,
+        faults: u32,
+        peak: usize,
+        working: usize,
+        other: [usize; 6],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            handle: *mut std::ffi::c_void,
+            counters: *mut Counters,
+            size: u32,
+        ) -> i32;
+    }
+    let size = std::mem::size_of::<Counters>() as u32;
+    let mut counters = Counters {
+        cb: size,
+        faults: 0,
+        peak: 0,
+        working: 0,
+        other: [0; 6],
+    };
+    // The pseudo-handle is for this process only; the repr(C) buffer matches
+    // PROCESS_MEMORY_COUNTERS and is initialized for the duration of the call.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    (ok != 0).then_some(counters.working as u64)
+}
+#[cfg(not(windows))]
+fn process_memory_bytes() -> Option<u64> {
+    fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
 fn serve(
     mut stream: TcpStream,
     live: &Arc<Mutex<Value>>,
     controls: &crate::controls::Shared,
     threshold: u128,
     interval: u64,
+    cache: &Mutex<ResearchCache>,
 ) -> Result<()> {
+    let request_started = std::time::Instant::now();
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     let (head, body) = read_request(&mut stream)?;
@@ -261,11 +405,29 @@ fn serve(
                     .lock()
                     .map_err(|_| anyhow::anyhow!("settings unavailable"))?;
                 let paper = c.ledger.snapshot();
+                let paper_balance = c.paper;
+                let revision = c.revision;
                 let state = live
                     .lock()
                     .map(|x| x.clone())
                     .unwrap_or(json!({"status":"Unavailable"}));
-                ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","paper_balance":c.paper as f64/1_000_000.0,"revision":c.revision,"threshold":threshold as f64/1_000_000.0,"interval":state["polling"]["interval_secs"].as_u64().unwrap_or(interval),"live":state,"rows":read_rows(),"prices":read_prices(),"forward":forward_stats(),"paper":paper,"telemetry":crate::telemetry::recent_summary(paper["history"][0]["time"].as_u64())}).to_string())
+                drop(c);
+                let (data, storage_error) = {
+                    let mut cache = cache
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("dashboard cache unavailable"))?;
+                    let error = cache
+                        .refresh(
+                            std::path::Path::new("."),
+                            crate::now(),
+                            crate::controls::ARCHIVE_EPOCH
+                                .load(std::sync::atomic::Ordering::Relaxed),
+                        )
+                        .err()
+                        .map(|e| format!("{e:#}"));
+                    (cache.snapshot(), error)
+                };
+                ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","paper_balance":paper_balance as f64/1_000_000.0,"revision":revision,"threshold":threshold as f64/1_000_000.0,"interval":state["polling"]["interval_secs"].as_u64().unwrap_or(interval),"live":state,"rows":data["rows"],"prices":data["prices"],"forward":data["forward"],"paper":paper,"storage_error":storage_error,"process_memory_bytes":process_memory_bytes(),"active_log_bytes":crate::controls::LOGS.iter().filter_map(|p| fs::metadata(p).ok().map(|m|m.len())).sum::<u64>(),"dashboard_ms":request_started.elapsed().as_millis(),"telemetry":crate::telemetry::recent_summary(paper["history"][0]["time"].as_u64())}).to_string())
             }
             _ if path.starts_with("GET /api/paper-history?") => {
                 if let Some((page, filters)) = paper_history_query(path) {
@@ -316,13 +478,29 @@ pub fn start(
 ) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:8788")
         .context("dashboard port 8788 unavailable; stop another dashboard first")?;
+    // Four fixed workers and a bounded queue: slow or idle clients cannot create unlimited threads.
+    let (sender, receiver) = std::sync::mpsc::sync_channel::<TcpStream>(8);
+    let receiver = Arc::new(Mutex::new(receiver));
+    let cache = Arc::new(Mutex::new(ResearchCache::default()));
+    for _ in 0..4 {
+        let (live, controls, receiver, cache) = (
+            live.clone(),
+            controls.clone(),
+            receiver.clone(),
+            cache.clone(),
+        );
+        std::thread::spawn(move || loop {
+            let stream = match receiver.lock().unwrap().recv() {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let _ = serve(stream, &live, &controls, threshold, interval, &cache);
+        });
+    }
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let live = Arc::clone(&live);
-            let controls = Arc::clone(&controls);
-            std::thread::spawn(move || {
-                let _ = serve(stream, &live, &controls, threshold, interval);
-            });
+            // Excess clients can retry; normal dashboard polling never overlaps.
+            let _ = sender.try_send(stream);
         }
     });
     println!("Dashboard: http://127.0.0.1:8788 (local only). Ctrl+C stops application.");
@@ -339,6 +517,103 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn localhost_http_serves_dashboard_and_history_with_ephemeral_port() {
+        let root =
+            std::env::temp_dir().join(format!("arb-http-{}-{}", std::process::id(), crate::now()));
+        fs::create_dir(&root).unwrap();
+        let controls = Arc::new(Mutex::new(
+            crate::controls::Controls::new(&root, 10_000_000, true).unwrap(),
+        ));
+        let live = Arc::new(Mutex::new(json!({"status":"fixture"})));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let cache = Mutex::new(ResearchCache::default());
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                serve(stream, &live, &controls, 20_000, 5, &cache).unwrap();
+            }
+        });
+        for (path, expected) in [
+            ("/", "API usage"),
+            ("/api/paper-history?page=1&filters=", "\"page_size\":10"),
+        ] {
+            let mut socket = TcpStream::connect(addr).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            write!(
+                socket,
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8788\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 OK"));
+            assert!(response.contains(expected));
+        }
+        worker.join().unwrap();
+        #[cfg(windows)]
+        assert!(process_memory_bytes().is_some_and(|n| n > 0));
+        fs::remove_file(root.join(crate::paper::FILE)).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn research_cache_incremental_large_files_partial_lines_and_archive_reset() {
+        let root = std::env::temp_dir().join(format!(
+            "arb-research-cache-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
+        fs::create_dir(&root).unwrap();
+        let market = root.join("btc-eth-15m-markets.csv");
+        let prices = root.join("btc-eth-15m-prices.csv");
+        let forward = root.join("btc-eth-15m-forward.csv");
+        let row = |n| {
+            format!("{n},Cross-venue,BTC,2,0.4,0.5,0.9,0.02,0.01,1.07,10,REVIEWED_ESTIMATE,route\n")
+        };
+        let mut data = String::from("header\n");
+        for i in 1..=50000 {
+            data.push_str(&row(i));
+        }
+        fs::write(&market, data).unwrap();
+        fs::write(
+            &prices,
+            "header\n6300,BTC,Kalshi,K,0.3,0.7\n10000,ETH,Kalshi,K,0.4,0.6\n",
+        )
+        .unwrap();
+        fs::write(&forward, "header\n1,K,P,1,0.1,0.2,SURVIVED_MODEL_ONLY\n").unwrap();
+        let mut c = ResearchCache::default();
+        c.refresh(&root, 10000, 0).unwrap();
+        assert_eq!(c.rows.len(), 1000);
+        assert_eq!(c.rows.front().unwrap()["time"], 49001);
+        assert_eq!(c.prices.len(), 1);
+        assert_eq!(c.forward, [1, 1, 1]);
+        let offset = c.market_cursor.offset;
+        c.refresh(&root, 10000, 0).unwrap();
+        assert_eq!(c.market_cursor.offset, offset);
+        let mut f = fs::OpenOptions::new().append(true).open(&market).unwrap();
+        let line = row(50001);
+        f.write_all(line.trim_end().as_bytes()).unwrap();
+        f.flush().unwrap();
+        c.refresh(&root, 10000, 0).unwrap();
+        assert_eq!(c.market_cursor.offset, offset);
+        f.write_all(b"\n").unwrap();
+        f.flush().unwrap();
+        drop(f);
+        c.refresh(&root, 13601, 0).unwrap();
+        assert_eq!(c.rows.back().unwrap()["time"], 50001);
+        assert!(c.prices.is_empty());
+        fs::write(&market, format!("header\n{}", row(1))).unwrap();
+        fs::remove_file(&forward).unwrap();
+        c.refresh(&root, 13601, 1).unwrap();
+        assert_eq!(c.rows.len(), 1);
+        assert_eq!(c.forward, [0, 0, 0]);
+        fs::remove_file(market).unwrap();
+        fs::remove_file(prices).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
     #[test]
     fn paper_history_query_is_read_only_and_validated() {
         assert_eq!(

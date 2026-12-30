@@ -1,25 +1,134 @@
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     sync::{
         atomic::{AtomicU64, Ordering},
         Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const FILE: &str = "research-telemetry.jsonl";
 static WRITER: Mutex<()> = Mutex::new(());
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-pub fn append(value: &Value) -> Result<()> {
-    let _guard = WRITER
+const ROTATE_BYTES: u64 = 25 * 1024 * 1024;
+const ROTATE_AGE: Duration = Duration::from_secs(86400);
+#[derive(Default)]
+struct Recent {
+    epoch: u64,
+    initialized: bool,
+    scans: VecDeque<Value>,
+}
+static RECENT: Mutex<Recent> = Mutex::new(Recent {
+    epoch: 0,
+    initialized: false,
+    scans: VecDeque::new(),
+});
+pub fn writer_lock() -> Result<std::sync::MutexGuard<'static, ()>> {
+    WRITER
         .lock()
-        .map_err(|_| anyhow::anyhow!("telemetry writer unavailable"))?;
+        .map_err(|_| anyhow::anyhow!("telemetry writer unavailable"))
+}
+fn refresh_recent(recent: &mut Recent) {
+    let epoch = crate::controls::ARCHIVE_EPOCH.load(Ordering::Relaxed);
+    if !recent.initialized || recent.epoch != epoch {
+        recent.scans = tail_scans(FILE, 240).into();
+        recent.epoch = epoch;
+        recent.initialized = true;
+    }
+}
+fn compress_archive(archive: &std::path::Path) -> Result<()> {
+    let archive = archive.canonicalize()?;
+    let raw = archive.join(FILE);
+    let partial = archive.join("research-telemetry.tar.gz.part");
+    let packed = archive.join("research-telemetry.tar.gz");
+    fn tar() -> std::process::Command {
+        let mut cmd = std::process::Command::new("tar");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        cmd
+    }
+    let status = tar()
+        .arg("-czf")
+        .arg(&partial)
+        .arg("-C")
+        .arg(&archive)
+        .arg(FILE)
+        .status()?;
+    anyhow::ensure!(status.success(), "tar compression failed");
+    let result = tar().arg("-xOf").arg(&partial).arg(FILE).output()?;
+    anyhow::ensure!(
+        result.status.success() && result.stdout == std::fs::read(&raw)?,
+        "compressed telemetry verification failed"
+    );
+    std::fs::rename(&partial, &packed)?;
+    // Only replace the raw copy after verifying every byte of the compressed copy.
+    std::fs::remove_file(&raw)?;
+    Ok(())
+}
+fn should_rotate(bytes: u64, additional: u64, limit: u64, age: Duration) -> bool {
+    bytes > 0 && (bytes.saturating_add(additional) > limit || age >= ROTATE_AGE)
+}
+fn rotate_if_needed(
+    path: &std::path::Path,
+    additional: u64,
+    limit: u64,
+    now: SystemTime,
+) -> Result<()> {
+    let meta = match std::fs::metadata(path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let age = meta
+        .created()
+        .ok()
+        .and_then(|t| now.duration_since(t).ok())
+        .unwrap_or_default();
+    if !should_rotate(meta.len(), additional, limit, age) {
+        return Ok(());
+    }
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let archive = parent.join(format!(
+        "history-archive-telemetry-{}-{}",
+        now.duration_since(UNIX_EPOCH)?.as_nanos(),
+        std::process::id()
+    ));
+    std::fs::create_dir(&archive)?;
+    if let Err(e) = std::fs::rename(path, archive.join(FILE)) {
+        let _ = std::fs::remove_dir(&archive);
+        return Err(e).context("rotate telemetry without deleting existing history");
+    }
+    std::thread::spawn(move || {
+        if let Err(e) = compress_archive(&archive) {
+            eprintln!("Telemetry archive retained uncompressed: {e:#}");
+        }
+    });
+    Ok(())
+}
+pub fn append(value: &Value) -> Result<()> {
+    let _guard = writer_lock()?;
+    let mut recent = RECENT
+        .lock()
+        .map_err(|_| anyhow::anyhow!("telemetry cache unavailable"))?;
+    refresh_recent(&mut recent);
     let mut line = serde_json::to_vec(value)?;
     line.push(b'\n');
+    // Preserve the previous log even if rotation fails; still attempt the append.
+    if let Err(e) = rotate_if_needed(
+        std::path::Path::new(FILE),
+        line.len() as u64,
+        ROTATE_BYTES,
+        SystemTime::now(),
+    ) {
+        eprintln!("Telemetry rotation delayed: {e:#}");
+    }
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -27,6 +136,12 @@ pub fn append(value: &Value) -> Result<()> {
         .context("open telemetry log")?;
     file.write_all(&line)?;
     file.flush()?;
+    if value["kind"] == "scan" {
+        recent.scans.push_back(value.clone());
+        if recent.scans.len() > 240 {
+            recent.scans.pop_front();
+        }
+    }
     Ok(())
 }
 pub fn phase(seconds: u64) -> &'static str {
@@ -171,12 +286,50 @@ pub fn summarize(scans: &[Value], session: Option<u64>) -> Value {
           "drawdown_pct":if peak.is_some(){Some(drawdown)}else{None}})
 }
 pub fn recent_summary(session: Option<u64>) -> Value {
-    summarize(&tail_scans(FILE, 240), session)
+    let Ok(_guard) = writer_lock() else {
+        return summarize(&[], session);
+    };
+    let Ok(mut recent) = RECENT.lock() else {
+        return summarize(&[], session);
+    };
+    refresh_recent(&mut recent);
+    summarize(recent.scans.make_contiguous(), session)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rotation_thresholds() {
+        assert!(!should_rotate(0, 100, 25, ROTATE_AGE));
+        assert!(!should_rotate(24, 1, 25, Duration::ZERO));
+        assert!(should_rotate(24, 2, 25, Duration::ZERO));
+        assert!(should_rotate(1, 1, 25, ROTATE_AGE));
+    }
+    #[test]
+    fn compression_roundtrip_preserves_every_byte() {
+        let root = std::env::temp_dir().join(format!(
+            "arb-telemetry-compress-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let raw = root.join(FILE);
+        std::fs::write(&raw, b"{\"kind\":\"scan\"}\n").unwrap();
+        if std::process::Command::new("tar")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            compress_archive(&root).unwrap();
+            assert!(root.join("research-telemetry.tar.gz").is_file());
+            assert!(!raw.exists());
+            std::fs::remove_file(root.join("research-telemetry.tar.gz")).unwrap();
+        } else {
+            std::fs::remove_file(raw).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
     #[test]
     fn phase_boundaries_and_coverage() {
         assert_eq!(phase(900), "OPENING");

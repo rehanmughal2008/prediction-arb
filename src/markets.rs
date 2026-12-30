@@ -121,10 +121,46 @@ impl Book {
         }
     }
 }
+#[derive(Default)]
+struct RequestMetrics {
+    total: u64,
+    success: u64,
+    failed: u64,
+    limited: u64,
+    retries: u64,
+    cache_rejected: u64,
+    duration_ms: u64,
+    peak_ms: u64,
+    last_success: Option<u64>,
+    recent: std::collections::VecDeque<Instant>,
+}
+struct Attempt<'a> {
+    metrics: &'a Mutex<[RequestMetrics; 2]>,
+    venue: usize,
+    started: Instant,
+    ok: bool,
+}
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut all) = self.metrics.lock() {
+            let m = &mut all[self.venue];
+            let elapsed = self.started.elapsed().as_millis() as u64;
+            m.duration_ms = m.duration_ms.saturating_add(elapsed);
+            m.peak_ms = m.peak_ms.max(elapsed);
+            if self.ok {
+                m.success += 1;
+                m.last_success = Some(crate::now());
+            } else {
+                m.failed += 1;
+            }
+        }
+    }
+}
 #[derive(Clone)]
 pub struct Api {
     client: reqwest::Client,
     rate_limit_until: Arc<Mutex<[Instant; 2]>>,
+    metrics: Arc<Mutex<[RequestMetrics; 2]>>,
 }
 fn text(v: &Value, keys: &[&str]) -> String {
     keys.iter()
@@ -235,6 +271,7 @@ pub fn parse_p(v: &Value, id: &str) -> Result<(Vec<Level>, Vec<Level>, Option<St
     ))
 }
 pub struct Catalog {
+    pub incomplete: bool,
     pub markets: Vec<Market>,
     pub summary: String,
 }
@@ -489,7 +526,18 @@ impl Api {
                 .user_agent("PredictionArbResearch/2.3")
                 .build()?,
             rate_limit_until: Arc::new(Mutex::new([Instant::now(); 2])),
+            metrics: Arc::new(Mutex::new(Default::default())),
         })
+    }
+    pub fn metrics(&self) -> Value {
+        let cooldown = *self.rate_limit_until.lock().unwrap();
+        let mut metrics = self.metrics.lock().unwrap();
+        json!([Venue::Kalshi,Venue::Poly].iter().enumerate().map(|(i,v)| {
+            let m=&mut metrics[i];
+            m.recent.retain(|t| t.elapsed() < Duration::from_secs(60));
+            let completed=m.success+m.failed;
+            json!({"venue":v.name(),"total":m.total,"per_minute":m.recent.len(),"success":m.success,"failed":m.failed,"rate_limited":m.limited,"retries":m.retries,"cache_rejected":m.cache_rejected,"average_ms":m.duration_ms.checked_div(completed),"peak_ms":m.peak_ms,"last_success":m.last_success,"cooldown_secs":cooldown[i].saturating_duration_since(Instant::now()).as_secs()})
+        }).collect::<Vec<_>>())
     }
     // Metadata is not an executable quote. Validate identity/window and finality separately.
     async fn get(&self, url: &str) -> Result<Value> {
@@ -511,6 +559,20 @@ impl Api {
             // Retry Polymarket books using a fresh cache key; the public endpoint
             // may ignore unknown query parameters, so still enforce Age and server time.
             let request_url = quote_request_url(url, quote && venue == 1 && attempt > 0)?;
+            {
+                let mut all = self.metrics.lock().unwrap();
+                let m = &mut all[venue];
+                m.total += 1;
+                m.retries += u64::from(attempt > 0);
+                m.recent.retain(|t| t.elapsed() < Duration::from_secs(60));
+                m.recent.push_back(Instant::now());
+            }
+            let mut audit = Attempt {
+                metrics: &self.metrics,
+                venue,
+                started: Instant::now(),
+                ok: false,
+            };
             let res = self
                 .client
                 .get(request_url)
@@ -539,6 +601,7 @@ impl Api {
                 return Ok(None);
             }
             if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                self.metrics.lock().unwrap()[venue].limited += 1;
                 let delay = res
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
@@ -560,6 +623,7 @@ impl Api {
                 res.status()
             );
             if let Err(e) = validate_cache_age(res.headers().get(reqwest::header::AGE), max_age) {
+                self.metrics.lock().unwrap()[venue].cache_rejected += 1;
                 if attempt == 0 {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
@@ -590,6 +654,7 @@ impl Api {
                     anyhow::bail!("Polymarket timestamp missing or stale even after cache-key refresh: {timestamp:?}");
                 }
             }
+            audit.ok = true;
             return Ok(Some(body));
         }
         unreachable!()
@@ -701,6 +766,7 @@ impl Api {
         out.retain(|m| m.active_at(crate::now()));
         let out = select_current(out);
         Ok(Catalog {
+            incomplete: notes.iter().any(|note| note.contains(" error:")),
             summary: format!("{} | {}", scope_counts(&out), notes.join("; ")),
             markets: out,
         })

@@ -1,23 +1,5 @@
 [
   {
-    "asset": "BTC",
-    "kalshi_template_hash": "f65b0852f605be32",
-    "poly_template_hash": "ad45f284bbd78c98",
-    "reviewed_binary_payout": true,
-    "review_note": "Both settle on CF Benchmarks BRTI 60s average with ties resolving YES/Up (verified 2026-12-29)",
-    "poly_long_matches_kalshi_yes": true,
-    "kalshi_fee_multiplier_milli": 1000
-  },
-  {
-    "asset": "ETH",
-    "kalshi_template_hash": "7ecb5dd9dd19f654",
-    "poly_template_hash": "5ad2df76d63da9f0",
-    "reviewed_binary_payout": true,
-    "review_note": "Both settle on CF Benchmarks ETH RTI 60s average with ties resolving YES/Up (verified 2026-12-29)",
-    "poly_long_matches_kalshi_yes": true,
-    "kalshi_fee_multiplier_milli": 1000
-  },
-  {
     "schema_version": 3,
     "asset": "BTC",
     "kalshi_template": "If the simple average of the sixty seconds of CF Benchmarks' BRTI before <END_ET> is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before <START_ET>, then the market resolves to Yes.\nNot all cryptocurrency price data is the same. While checking a source like Google or Coinbase may help guide your decision, the price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). At the last minute before expiration, 60 RTI prices are collected. The official and final value is the average of these prices, rounded to the nearest 2 decimal places.\nSeries: KXBTC15M; UTC window: <WINDOW>; target (USD micro): <TARGET>",

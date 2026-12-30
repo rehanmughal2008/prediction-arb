@@ -296,6 +296,22 @@ impl State {
     fn seen(&self, key: &str) -> bool {
         self.open.iter().any(|t| t.key == key) || self.settled.iter().any(|s| s.trade.key == key)
     }
+    // Validate on a small working state; settled records and chart history are
+    // immutable for non-reset events and need not be cloned for each commit.
+    fn validate_event(&self, event: &Event) -> Result<()> {
+        if let Event::Open { trade } = event {
+            ensure!(!self.seen(&trade.key), "duplicate or uninitialized trade");
+        }
+        let mut probe = Self {
+            starting: self.starting,
+            kalshi_cash: self.kalshi_cash,
+            poly_cash: self.poly_cash,
+            open: self.open.clone(),
+            take_profit: self.take_profit,
+            ..Default::default()
+        };
+        probe.apply(event)
+    }
     fn apply(&mut self, event: &Event) -> Result<()> {
         match event {
             Event::TakeProfitPolicy { enabled, bps } => {
@@ -356,14 +372,16 @@ impl State {
                     self.take_profit.meets(t.total(), net),
                     "take-profit target not met"
                 );
-                self.kalshi_cash = self
+                let next_kalshi_cash = self
                     .kalshi_cash
                     .checked_add(kp)
                     .context("Kalshi cash overflow")?;
-                self.poly_cash = self
+                let next_poly_cash = self
                     .poly_cash
                     .checked_add(pp)
                     .context("Polymarket cash overflow")?;
+                self.kalshi_cash = next_kalshi_cash;
+                self.poly_cash = next_poly_cash;
                 let t = self.open.remove(i);
                 self.settled.push(SettledTrade {
                     trade: t,
@@ -417,7 +435,7 @@ impl State {
                     .position(|t| &t.key == key)
                     .context("paper position absent")?;
                 ensure!(*time >= self.open[i].matures, "settlement before maturity");
-                let t = self.open.remove(i);
+                let t = &self.open[i];
                 let kp = if t.kalshi_side_yes == *kalshi_yes {
                     t.payout()
                 } else {
@@ -428,14 +446,17 @@ impl State {
                 } else {
                     0
                 };
-                self.kalshi_cash = self
+                let next_kalshi_cash = self
                     .kalshi_cash
                     .checked_add(kp)
                     .context("Kalshi cash overflow")?;
-                self.poly_cash = self
+                let next_poly_cash = self
                     .poly_cash
                     .checked_add(pp)
                     .context("Polymarket cash overflow")?;
+                self.kalshi_cash = next_kalshi_cash;
+                self.poly_cash = next_poly_cash;
+                let t = self.open.remove(i);
                 self.settled.push(SettledTrade {
                     trade: t,
                     closed: *time,
@@ -508,8 +529,7 @@ impl Ledger {
             !self.faulted,
             "paper ledger write failed; restart after inspecting"
         );
-        let mut next = self.state.clone();
-        next.apply(&event)?;
+        self.state.validate_event(&event)?;
         let mut line = serde_json::to_vec(&event.to_json())?;
         line.push(b'\n');
         let result = (|| -> Result<()> {
@@ -522,7 +542,10 @@ impl Ledger {
             self.faulted = true;
         }
         result?;
-        self.state = next;
+        if let Err(e) = self.state.apply(&event) {
+            self.faulted = true;
+            return Err(e).context("durable event could not be applied; restart after inspection");
+        }
         Ok(())
     }
     pub fn reset(&mut self, starting: u64, time: u64) -> Result<()> {

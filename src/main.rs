@@ -40,14 +40,59 @@ fn money(n: i128) -> String {
 fn clean(s: &str) -> String {
     s.replace([',', '\r', '\n'], " ")
 }
-fn log(path: &str, header: &str, line: &str) -> Result<()> {
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    if f.metadata()?.len() == 0 {
-        writeln!(f, "{header}")?;
+struct ResearchBatch {
+    rows: Vec<(&'static str, &'static str, String)>,
+    control: controls::Shared,
+    revision: u64,
+}
+impl ResearchBatch {
+    fn new(control: &controls::Shared, revision: u64) -> Self {
+        Self {
+            rows: Vec::new(),
+            control: control.clone(),
+            revision,
+        }
     }
-    writeln!(f, "{line}")?;
-    f.flush()?;
-    Ok(())
+    fn log(&mut self, path: &'static str, header: &'static str, line: &str) -> Result<()> {
+        self.rows.push((path, header, line.to_owned()));
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        if self.rows.is_empty() {
+            return Ok(());
+        }
+        // Take ownership once: a partial write is reported, never automatically duplicated.
+        let rows = std::mem::take(&mut self.rows);
+        let guard = controls::lock_revision(&self.control, self.revision)?;
+        let _io = controls::RESEARCH_IO
+            .lock()
+            .map_err(|_| anyhow::anyhow!("research storage unavailable"))?;
+        drop(guard);
+        let mut grouped = std::collections::BTreeMap::<&str, (&str, String)>::new();
+        for (path, header, line) in rows {
+            let (_, text) = grouped.entry(path).or_insert((header, String::new()));
+            text.push_str(&line);
+            text.push('\n');
+        }
+        for (path, (header, text)) in grouped {
+            let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+            if f.metadata()?.len() == 0 {
+                writeln!(f, "{header}")?;
+            }
+            f.write_all(text.as_bytes())?;
+            f.flush()?;
+        }
+        Ok(())
+    }
+}
+impl Drop for ResearchBatch {
+    fn drop(&mut self) {
+        // Ctrl+C can cancel a pending priority confirmation. Preserve research
+        // already collected, but never execute the canceled paper trade.
+        if let Err(e) = self.flush() {
+            console::warning(&format!("Interrupted research batch: {e:#}"));
+        }
+    }
 }
 fn set_live(live: &Live, v: Value) {
     if let Ok(mut x) = live.lock() {
@@ -416,7 +461,15 @@ fn direction_json(e: Option<Estimate>, label: String) -> Value {
         "buffer":e.map(|x|x.buffer as f64/ONE as f64)
     })
 }
-fn record(label: &str, event: &str, route: &str, e: Estimate, ms: u64, status: &str) -> Result<()> {
+fn record(
+    batch: &mut ResearchBatch,
+    label: &str,
+    event: &str,
+    route: &str,
+    e: Estimate,
+    ms: u64,
+    status: &str,
+) -> Result<()> {
     let line = format!(
         "{},{},{},{},{},{},{},{},{},{},{},{},{}",
         now(),
@@ -433,7 +486,7 @@ fn record(label: &str, event: &str, route: &str, e: Estimate, ms: u64, status: &
         status,
         clean(route)
     );
-    log("btc-eth-15m-markets.csv","unix_time,venue,event,contracts,yes_cost,no_cost,acquisition,fees,buffer,net,latency_ms,status,route",&line)
+    batch.log("btc-eth-15m-markets.csv","unix_time,venue,event,contracts,yes_cost,no_cost,acquisition,fees,buffer,net,latency_ms,status,route",&line)
 }
 #[derive(Clone)]
 struct Pending {
@@ -498,6 +551,35 @@ fn route_view(e: Option<Estimate>, k: &Book, p: &Book, pair: &Match, reverse: bo
     });
     v
 }
+fn update_catalog(current: &mut Vec<Market>, result: Result<markets::Catalog>, at: u64) -> String {
+    current.retain(|m| m.active_at(at));
+    match result {
+        Ok(mut catalog) => {
+            if catalog.incomplete {
+                // Preserve only assets omitted by a partially failed refresh. Fresh catalog
+                // metadata always wins over the previous contract's metadata.
+                let retained: Vec<_> = current
+                    .iter()
+                    .filter(|m| !catalog.markets.iter().any(|n| n.asset == m.asset))
+                    .cloned()
+                    .collect();
+                let count = retained.len();
+                catalog.markets.extend(retained);
+                if count > 0 {
+                    catalog.summary.push_str(&format!(
+                        " | retained {count} active contracts (partial refresh)"
+                    ));
+                }
+            }
+            *current = catalog.markets;
+            catalog.summary
+        }
+        Err(e) => format!(
+            "Unavailable: {e:#} | retained {} active contracts",
+            current.len()
+        ),
+    }
+}
 struct Scanner {
     polling: LiquidityPolling,
     base_interval: u64,
@@ -529,26 +611,8 @@ impl Scanner {
     }
     async fn refresh(&mut self, api: &Api) -> Result<(String, String)> {
         let (k, p) = tokio::join!(api.catalog(Venue::Kalshi), api.catalog(Venue::Poly));
-        let ks = match k {
-            Ok(x) => {
-                self.kalshi = x.markets;
-                x.summary
-            }
-            Err(e) => {
-                self.kalshi.clear();
-                format!("Unavailable: {e:#}")
-            }
-        };
-        let ps = match p {
-            Ok(x) => {
-                self.poly = x.markets;
-                x.summary
-            }
-            Err(e) => {
-                self.poly.clear();
-                format!("Unavailable: {e:#}")
-            }
-        };
+        let ks = update_catalog(&mut self.kalshi, k, now());
+        let ps = update_catalog(&mut self.poly, p, now());
         self.catalog_status = (ks.clone(), ps.clone());
         self.catalog_at = Some(Instant::now());
         self.discovery = markets::discovery(&self.kalshi, &self.poly);
@@ -601,15 +665,32 @@ impl Scanner {
         force: bool,
     ) -> Result<()> {
         let mut audit = telemetry::ScanAudit::new(revision);
+        let mut batch = ResearchBatch::new(control, revision);
         let mut result = self
-            .scan_inner(api, control, revision, budget, live, force, &mut audit)
+            .scan_inner(
+                api, control, revision, budget, live, force, &mut audit, &mut batch,
+            )
             .await;
         if result.is_ok() && !force {
             let candidates = std::mem::take(&mut self.priority);
             result = priority::run(api, control, revision, live, candidates, &mut audit).await;
         }
+        if let Err(e) = tokio::task::spawn_blocking(move || batch.flush())
+            .await
+            .context("research writer task")?
+        {
+            audit.value["research_write_error"] = json!(format!("{e:#}"));
+            console::warning(&format!("Research log batch: {e:#}"));
+            if result.is_ok() {
+                result = Err(e);
+            }
+        }
         if let Ok(g) = controls::lock_revision(control, revision) {
             audit_portfolio(&g.ledger, &mut audit);
+        }
+        audit.value["api_usage"] = api.metrics();
+        if let Ok(mut state) = live.lock() {
+            state["api_usage"] = audit.value["api_usage"].clone();
         }
         console::portfolio(&audit.value["portfolio"]);
         let status = if result.is_ok() { "COMPLETE" } else { "ERROR" };
@@ -626,6 +707,7 @@ impl Scanner {
         live: &Live,
         force: bool,
         audit: &mut telemetry::ScanAudit,
+        batch: &mut ResearchBatch,
     ) -> Result<()> {
         let start = Instant::now();
         self.priority.clear();
@@ -895,7 +977,7 @@ impl Scanner {
                 "UNAVAILABLE_OR_STALE"
             };
             audit.push("forward",json!({"kalshi":pending.pair.kalshi.id,"poly":pending.pair.poly.id,"qty":pending.qty,"initial_observed":pending.observed,"initial_net_micro":pending.initial,"forward_net_micro":recheck,"status":status}));
-            log(
+            batch.log(
                 "btc-eth-15m-forward.csv",
                 "unix_time,kalshi,poly,qty,initial_net,forward_net,status",
                 &format!(
@@ -913,12 +995,13 @@ impl Scanner {
         let mut found = 0;
         let mut latest = vec![];
         let mut comparisons = vec![];
+        let mut route_failures = 0;
         for (m, b) in &books {
             if !m.active_at(now()) || b.received.elapsed() > Duration::from_secs(2) {
                 continue;
             }
             // Record each observed ask independently; blanks mean no executable price.
-            log(
+            batch.log(
                 "btc-eth-15m-prices.csv",
                 "unix_time,asset,venue,market_id,yes_ask,no_ask",
                 &format!(
@@ -939,10 +1022,22 @@ impl Scanner {
             if m.rules.is_empty() {
                 continue;
             }
-            if let Some(e) =
-                markets::optimize(&b.yes, &b.no, m.venue, m.venue, 1000, budget, 10_000)
-            {
+            if let Some(e) = markets::optimize(
+                &b.yes,
+                &b.no,
+                m.venue,
+                m.venue,
+                self.pairs
+                    .iter()
+                    .filter(|p| p.reviewed && m.venue == Venue::Kalshi && p.kalshi.id == m.id)
+                    .map(|p| p.kmult)
+                    .max()
+                    .unwrap_or(1000),
+                budget,
+                10_000,
+            ) {
                 record(
+                    batch,
                     m.venue.name(),
                     &m.title,
                     &format!("{} YES + NO", m.id),
@@ -1030,6 +1125,7 @@ impl Scanner {
                             "UNVERIFIED_MATCH"
                         };
                         record(
+                            batch,
                             "Cross-venue",
                             &pair.kalshi.title,
                             &format!(
@@ -1108,7 +1204,7 @@ impl Scanner {
                 }
                 (Some(k), Some(p)) => {
                     audit.push("decisions",json!({"asset":asset,"kalshi":pair.kalshi.id,"poly":pair.poly.id,"status":"FRESHNESS_REJECTED","kalshi_latency_ms":k.elapsed,"poly_latency_ms":p.elapsed,"poly_time":p.server_time,"seconds_remaining":pair.kalshi.window_end.saturating_sub(now())}));
-                    failed += 1;
+                    route_failures += 1;
                     latest.push(format!(
                         "{asset}: freshness rejected ({}ms / {}ms; PM timestamp {})",
                         k.elapsed,
@@ -1117,7 +1213,7 @@ impl Scanner {
                     ));
                 }
                 _ => {
-                    failed += 1;
+                    route_failures += 1;
                     let mut missing = vec![];
                     if get(&pair.kalshi).is_none() {
                         missing.push("Kalshi")
@@ -1152,11 +1248,11 @@ impl Scanner {
         } else {
             latest.join(" | ")
         };
-        audit.value["counts"] = json!({"estimates":found,"failed":failed,"reviewed_pairs":self.pairs.iter().filter(|p|p.reviewed).count()});
+        audit.value["counts"] = json!({"estimates":found,"failed":failed,"route_failures":route_failures,"reviewed_pairs":self.pairs.iter().filter(|p|p.reviewed).count()});
         let src = &self.catalog_status;
         set_live(
             live,
-            json!({"status":if found>0{"Research scan completed"}else{"No eligible quotes"},"scanned":found,"failed":failed,"scan_ms":start.elapsed().as_millis(),"kalshi":src.0,"poly":src.1,"candidates":self.discovery,"reviewed_pairs":self.pairs.iter().filter(|p|p.reviewed).count(),"latest":latest.join(" | "),"cross":comparisons,"book_health":health,"cross_status":cross_status,"candidate_count":self.discovery.len(),"polling":audit.value["polling"]}),
+            json!({"status":if found>0{"Research scan completed"}else{"No eligible quotes"},"scanned":found,"failed":failed,"route_failures":route_failures,"scan_ms":start.elapsed().as_millis(),"kalshi":src.0,"poly":src.1,"candidates":self.discovery,"reviewed_pairs":self.pairs.iter().filter(|p|p.reviewed).count(),"latest":latest.join(" | "),"cross":comparisons,"book_health":health,"cross_status":cross_status,"candidate_count":self.discovery.len(),"polling":audit.value["polling"]}),
         );
         console::scan(
             &audit.value,
@@ -1506,7 +1602,7 @@ async fn main() -> Result<()> {
             if controls.lock().unwrap().revision == revision {
                 set_live(
                     &live,
-                    json!({"status":"Scan unavailable","error":e.to_string(),"polling":{"interval_secs":scanner.polling.interval(scan_secs),"base_interval_secs":scan_secs,"liquidity_streak":scanner.polling.streak,"slowed":scanner.polling.slowed}}),
+                    json!({"status":"Scan unavailable","error":e.to_string(),"api_usage":api.metrics(),"polling":{"interval_secs":scanner.polling.interval(scan_secs),"base_interval_secs":scan_secs,"liquidity_streak":scanner.polling.streak,"slowed":scanner.polling.slowed}}),
                 );
                 console::warning(&format!("{e:#}"));
                 if once {
@@ -1533,6 +1629,44 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_survives_transient_failure_but_never_retains_expired_or_replaced_market() {
+        let m = |asset, id: &str, start| Market {
+            venue: Venue::Kalshi,
+            asset,
+            id: id.into(),
+            title: String::new(),
+            rules: String::new(),
+            close: String::new(),
+            window_start: start,
+            window_end: start + 900,
+            target: Some(100),
+        };
+        let mut active = vec![
+            m(markets::Asset::Btc, "old", 900),
+            m(markets::Asset::Eth, "expired", 0),
+        ];
+        let note = update_catalog(&mut active, Err(anyhow::anyhow!("timeout")), 1000);
+        assert_eq!(active.len(), 1);
+        assert!(note.contains("retained 1"));
+        let partial = markets::Catalog {
+            incomplete: true,
+            summary: "ETH ok; BTC error".into(),
+            markets: vec![m(markets::Asset::Eth, "new", 900)],
+        };
+        update_catalog(&mut active, Ok(partial), 1000);
+        assert_eq!(active.len(), 2);
+        let complete = markets::Catalog {
+            incomplete: false,
+            summary: "ok".into(),
+            markets: vec![m(markets::Asset::Btc, "replacement", 900)],
+        };
+        update_catalog(&mut active, Ok(complete), 1000);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "replacement");
+        update_catalog(&mut active, Err(anyhow::anyhow!("timeout")), 1800);
+        assert!(active.is_empty());
+    }
     #[test]
     fn requires_exact_rules_and_explicit_review() {
         let k = Market {

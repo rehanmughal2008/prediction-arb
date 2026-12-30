@@ -5,11 +5,14 @@ use std::{
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
-pub const LOGS: [&str; 3] = [
+pub const LOGS: [&str; 4] = [
     "btc-eth-15m-markets.csv",
     "btc-eth-15m-forward.csv",
     "btc-eth-15m-prices.csv",
+    crate::telemetry::FILE,
 ];
+pub static RESEARCH_IO: Mutex<()> = Mutex::new(());
+pub static ARCHIVE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub type Shared = Arc<Mutex<Controls>>;
 pub struct Controls {
     pub paper: u128,
@@ -60,6 +63,10 @@ impl Controls {
     }
     pub fn archive_history(&mut self) -> Result<(usize, Option<String>)> {
         let next = self.revision.checked_add(1).context("revision overflow")?;
+        let _io = RESEARCH_IO
+            .lock()
+            .map_err(|_| anyhow::anyhow!("research storage unavailable"))?;
+        let _telemetry = crate::telemetry::writer_lock()?;
         let mut files = Vec::new();
         for name in LOGS {
             match fs::symlink_metadata(self.root.join(name)) {
@@ -71,7 +78,10 @@ impl Controls {
                 Err(e) => return Err(e.into()),
             }
         }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        if files.is_empty() {
+            return Ok((0, None));
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let dir_name = format!("history-archive-{now}");
         let archive = self.root.join(&dir_name);
         fs::create_dir(&archive).context("could not create history archive")?;
@@ -86,6 +96,7 @@ impl Controls {
                 }
                 if rollback_failed {
                     self.revision = next;
+                    ARCHIVE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     bail!("Could not archive all logs; some may remain in {dir_name}. Close Excel and inspect that folder.");
                 }
                 let _ = fs::remove_dir(&archive);
@@ -96,6 +107,7 @@ impl Controls {
             moved.push(name);
         }
         self.revision = next;
+        ARCHIVE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok((moved.len(), Some(dir_name)))
     }
 }
@@ -180,7 +192,7 @@ mod tests {
         assert!(parse_balance("100001").is_err());
     }
     #[test]
-    fn clear_archives_only_csv_and_preserves_paper_ledger() {
+    fn clear_archives_research_logs_and_preserves_paper_ledger() {
         let root = std::env::temp_dir().join(format!(
             "pred-arb-test-{}-{}",
             std::process::id(),
@@ -193,12 +205,14 @@ mod tests {
         fs::write(root.join("btc-eth-15m-markets.csv"), "sample").unwrap();
         fs::write(root.join("btc-eth-15m-prices.csv"), "prices").unwrap();
         fs::write(root.join("unrelated.csv"), "keep").unwrap();
+        fs::write(root.join(crate::telemetry::FILE), "telemetry sample").unwrap();
         let mut c = Controls::new(&root, 100_000_000, true).unwrap();
         c.set_balance(55_500_000).unwrap();
         assert_eq!(c.paper, 55_500_000);
         assert!(Controls::new(&root, 100_000_000, false).is_err());
         let (n, dir) = c.archive_history().unwrap();
-        assert_eq!(n, 2);
+        assert_eq!(n, 3);
+        assert!(!root.join(crate::telemetry::FILE).exists());
         let archive = root.join(dir.unwrap());
         assert_eq!(
             fs::read_to_string(archive.join("btc-eth-15m-markets.csv")).unwrap(),
@@ -213,9 +227,16 @@ mod tests {
         assert!(root.join("unrelated.csv").exists());
         assert_eq!(c.ledger.cash(), 55_500_000);
         assert_eq!(c.revision, 2);
+        assert_eq!(c.archive_history().unwrap(), (0, None));
+        assert_eq!(c.revision, 2);
         let _ = fs::remove_file(archive.join("btc-eth-15m-markets.csv"));
         let _ = fs::remove_file(archive.join("btc-eth-15m-prices.csv"));
         assert!(!archive.join(crate::paper::FILE).exists());
+        assert_eq!(
+            fs::read_to_string(archive.join(crate::telemetry::FILE)).unwrap(),
+            "telemetry sample"
+        );
+        let _ = fs::remove_file(archive.join(crate::telemetry::FILE));
         let _ = fs::remove_dir(archive);
         let _ = fs::remove_file(root.join("unrelated.csv"));
         drop(c);
