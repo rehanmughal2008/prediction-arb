@@ -1024,7 +1024,7 @@ mod tests {
             server_time: Some(markets::utc_format(now())),
         };
         let k_sig = mk_book(400_000, 600_000, 20);
-        let p_sig = mk_book(450_000, 550_000, 20);
+        let p_sig = mk_book(470_000, 530_000, 20);
         let e = entry_fill(&pair, false, 10, &k_sig, &p_sig, (10 * ONE, 10 * ONE)).unwrap();
         // Kalshi moves up +1.0c between submission and fill.
         let k_fill = mk_book(410_000, 590_000, 20);
