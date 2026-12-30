@@ -137,3 +137,15 @@ test('state polling never overlaps, queues one follow-up refresh, and resumes af
 test('scan status prefers the active backoff interval over the base interval',()=>{
   assert.match(html,/l\.polling\?\.interval_secs\?\?s\.interval/);
 });
+
+test('incomplete marks never become portfolio P&L, including bonds',()=>{
+ const snippet=html.slice(html.indexOf('const openRows='), html.indexOf("$('kalshi-cash').textContent", html.indexOf('const openRows=')));
+ const nodes={};
+ const run=trades=>{vm.runInNewContext(snippet,{p:{trades,locked:1},$:id=>nodes[id]??={},usdPrecise:String,usd:String,pct:String});return nodes['paper-open-pnl'].textContent};
+ const a={closed:null,current_net:2,cost:10};
+ const b={closed:null,strategy:'bond',estimated_net:10,current_net:null};
+ assert.equal(run([a]),'+2');
+ assert.ok(['-','—'].includes(run([a,b])));
+ assert.match(nodes['paper-open-pnl-sub'].textContent,/1\/2 priced/);
+ assert.ok(['-','—'].includes(run([b])));
+});

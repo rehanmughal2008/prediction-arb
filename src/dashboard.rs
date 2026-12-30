@@ -179,9 +179,8 @@ fn apply_action(
             policy.threshold_pct = t.as_u64().context("threshold_pct must be an integer")?;
         }
         if let Some(r) = value.get("rail") {
-            policy.rail = crate::paper::RebalanceRail::parse(
-                r.as_str().context("rail must be a string")?,
-            )?;
+            policy.rail =
+                crate::paper::RebalanceRail::parse(r.as_str().context("rail must be a string")?)?;
         }
         c.set_rebalance_policy(policy)?;
         json!({
@@ -547,21 +546,33 @@ mod tests {
         ));
         let live = Arc::new(Mutex::new(json!({})));
         let route = "POST /api/strategies HTTP/1.1";
-        assert_eq!(controls.lock().unwrap().ledger.snapshot()["arb_enabled"], true);
+        assert_eq!(
+            controls.lock().unwrap().ledger.snapshot()["arb_enabled"],
+            true
+        );
         assert!(apply_action(route, r#"{"arb_enabled":false}"#, &controls, &live).is_ok());
         assert_eq!(controls.lock().unwrap().ledger.arb_enabled(), false);
         assert_eq!(controls.lock().unwrap().ledger.bond_policy().enabled, true);
         assert!(apply_action(route, r#"{"bond_enabled":false}"#, &controls, &live).is_ok());
         assert_eq!(controls.lock().unwrap().ledger.arb_enabled(), false);
         assert_eq!(controls.lock().unwrap().ledger.bond_policy().enabled, false);
-        assert!(apply_action(route, r#"{"arb_enabled":true,"bond_enabled":true}"#, &controls, &live).is_ok());
+        assert!(apply_action(
+            route,
+            r#"{"arb_enabled":true,"bond_enabled":true}"#,
+            &controls,
+            &live
+        )
+        .is_ok());
         assert_eq!(controls.lock().unwrap().ledger.arb_enabled(), true);
         assert_eq!(controls.lock().unwrap().ledger.bond_policy().enabled, true);
-        assert!(apply_action(route, r#"{}"# , &controls, &live).is_err());
+        assert!(apply_action(route, r#"{}"#, &controls, &live).is_err());
         let scan_route = "POST /api/scanner HTTP/1.1";
         assert!(apply_action(scan_route, r#"{"running":false}"#, &controls, &live).is_ok());
         assert_eq!(controls.lock().unwrap().scanner_running, false);
-        assert_eq!(controls.lock().unwrap().ledger.snapshot()["scanner_running"], false);
+        assert_eq!(
+            controls.lock().unwrap().ledger.snapshot()["scanner_running"],
+            false
+        );
         assert!(apply_action(scan_route, r#"{"running":true}"#, &controls, &live).is_ok());
         assert_eq!(controls.lock().unwrap().scanner_running, true);
         drop(controls);

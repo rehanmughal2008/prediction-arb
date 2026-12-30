@@ -85,16 +85,16 @@ fn compress_archive(archive: &std::path::Path) -> Result<()> {
     }
     let result = (|| -> Result<()> {
         let status = tar()
+            .current_dir(&archive)
             .arg("-czf")
-            .arg(&partial)
-            .arg("-C")
-            .arg(&archive)
+            .arg("research-telemetry.tar.gz.part")
             .arg(FILE)
             .status()?;
         anyhow::ensure!(status.success(), "tar compression failed");
         let mut child = tar()
+            .current_dir(&archive)
             .arg("-xOf")
-            .arg(&partial)
+            .arg("research-telemetry.tar.gz.part")
             .arg(FILE)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -159,6 +159,9 @@ fn rotate_if_needed(
         return Err(e).context("rotate telemetry without deleting existing history");
     }
     *started_at = Some(now);
+    #[cfg(test)]
+    compress_archive(&archive)?;
+    #[cfg(not(test))]
     std::thread::spawn(move || {
         if let Err(e) = compress_archive(&archive) {
             eprintln!("Telemetry archive retained uncompressed: {e:#}");
@@ -225,7 +228,7 @@ impl ScanAudit {
             done: false,
             value: json!({"schema":1,"kind":"scan",
             "scan_id":format!("{}-{}-{}",crate::now(),std::process::id(),NEXT_ID.fetch_add(1,Ordering::Relaxed)),
-            "started":crate::now(),"revision":revision,"books":[],"slots":[],"decisions":[],"marks":[],"forward":[],"priority":[],"bonds":[]}),
+            "started":crate::now(),"revision":revision,"books":[],"slots":[],"decisions":[],"marks":[],"forward":[],"priority":[],"bonds":[],"leads":[]}),
         }
     }
     pub fn push(&mut self, key: &str, value: Value) {

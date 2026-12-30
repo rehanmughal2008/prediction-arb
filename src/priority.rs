@@ -2,7 +2,7 @@ use super::*;
 use std::collections::HashSet;
 
 const MIN_NET: i128 = 20_000;
-const SLOT: Duration = Duration::from_secs(1);
+const SLOT: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub enum Candidate {
@@ -206,8 +206,8 @@ async fn fetch(
         });
     }
     let mut results = vec![];
-    // Reserve a small evaluation budget inside each one-second slot.
-    let request_deadline = deadline - Duration::from_millis(100);
+    // Reserve a small evaluation budget inside each 500ms slot.
+    let request_deadline = deadline - Duration::from_millis(60);
     while let Ok(Some(result)) = tokio::time::timeout_at(
         tokio::time::Instant::from_std(request_deadline),
         tasks.join_next(),
@@ -272,19 +272,20 @@ fn book_health(books: &[(Market, Result<Book>)], m: &Market) -> Value {
 #[allow(clippy::too_many_arguments)]
 fn check(
     c: &Candidate,
-    stage: u8,
+    _stage: u8,
     k: &Book,
     p: &Book,
     control: &controls::Shared,
     revision: u64,
     deadline: Instant,
     event: &mut Value,
-) -> Result<()> {
+) -> Result<u64> {
     event["kalshi_latency_ms"] = json!(k.elapsed);
     event["poly_latency_ms"] = json!(p.elapsed);
     event["kalshi_timestamp"] = json!(k.server_time);
     event["poly_timestamp"] = json!(p.server_time);
     ensure!(timing(k, p), "quote freshness or inter-venue skew rejected");
+    let (k, p) = (&execution::stressed(k), &execution::stressed(p));
     before_deadline(deadline)?;
     let mut g = controls::lock_revision(control, revision)?;
     match c {
@@ -296,7 +297,10 @@ fn check(
         } => {
             ensure!(auto_paper_enabled(), "automatic paper entry disabled");
             ensure!(g.ledger.arb_enabled(), "15m arbitrage strategy paused");
-            ensure!(!g.ledger.needs_rebalance(), "rebalance in progress; new entries paused");
+            ensure!(
+                !g.ledger.needs_rebalance(),
+                "rebalance in progress; new entries paused"
+            );
             let approved_now = approved(&pair.kalshi, &pair.poly, &read_approvals())
                 .or_else(|| approved_by_template(&pair.kalshi, &pair.poly, &read_templates()));
             ensure!(
@@ -312,7 +316,13 @@ fn check(
                 "entry window expired or too close to close"
             );
             let key = c.key();
-            ensure!(!g.ledger.seen(&key), "already traded this asset/window");
+            ensure!(
+                !g.ledger.seen(&key)
+                    && !g
+                        .ledger
+                        .bond_conflict(pair.kalshi.asset.name(), pair.kalshi.window_start),
+                "already traded or active bond"
+            );
             let fill = entry_fill(pair, *reverse, initial.qty, k, p, g.ledger.cash_by_venue())?;
             event["qty"] = json!(fill.qty);
             event["estimate"] = entry_details(fill);
@@ -320,40 +330,14 @@ fn check(
                 fill.net >= MIN_NET,
                 "net below entry threshold after fees/reserve"
             );
-            if stage == 1 {
-                before_deadline(deadline)?;
-                ensure!(
-                    timing(k, p)
-                        && pair.kalshi.active_at(now())
-                        && pair.poly.active_at(now())
-                        && pair.kalshi.window_end.saturating_sub(now()) >= min_secs_before_close(),
-                    "entry quote or window became invalid"
-                );
-                ensure!(
-                    g.ledger.open(
-                        key,
-                        pair.kalshi.asset.name().into(),
-                        direction_label(pair, *reverse),
-                        pair.kalshi.id.clone(),
-                        pair.poly.id.clone(),
-                        !*reverse,
-                        if pair.aligned { *reverse } else { !*reverse },
-                        pair.kmult,
-                        now(),
-                        pair.kalshi.window_end,
-                        fill,
-                        *reverse
-                    )?,
-                    "paper ledger rejected entry"
-                );
-            }
+            before_deadline(deadline)?;
+            ensure!(timing(k, p), "entry became stale");
+            Ok(fill.qty)
         }
         Candidate::Exit {
             trade,
             policy,
             rebalance_exit,
-            first_net,
-            observed,
             ..
         } => {
             if *rebalance_exit {
@@ -392,23 +376,194 @@ fn check(
                 ke.net() >= 0 && pe.net() >= 0 && ok_profit,
                 "take-profit threshold or venue proceeds rejected"
             );
-            if stage == 1 {
-                before_deadline(deadline)?;
-                ensure!(
-                    timing(k, p) && now() < trade.window_start + 900,
-                    "exit quote or window became invalid"
-                );
-                if *rebalance_exit {
-                    g.ledger
-                        .rebalance_profit_close(&trade.key, now(), *observed, *first_net, ke, pe)?;
-                } else {
-                    g.ledger
-                        .take_profit_close(&trade.key, now(), *observed, *first_net, ke, pe)?;
-                }
-            }
+            before_deadline(deadline)?;
+            ensure!(timing(k, p), "exit became stale");
+            Ok(trade.qty)
         }
     }
-    Ok(())
+}
+struct Order {
+    c: Candidate,
+    qty: u64,
+    signal: [Book; 2],
+}
+fn execute(
+    order: Order,
+    books: &[(Market, Result<Book>)],
+    control: &controls::Shared,
+    revision: u64,
+    event: &mut Value,
+) -> Result<&'static str> {
+    let Order { c, qty, signal } = order;
+    let (km, pm) = c.markets();
+    let mut g = controls::lock_revision(control, revision)?;
+    let time = now();
+    ensure!(
+        km.active_at(time) && pm.active_at(time),
+        "expired before fill"
+    );
+    let (yes, mult, exit) = match &c {
+        Candidate::Entry { pair, reverse, .. } => {
+            ensure!(
+                g.ledger.arb_enabled()
+                    && !g.ledger.needs_rebalance()
+                    && !g.ledger.seen(&c.key())
+                    && !g.ledger.bond_conflict(km.asset.name(), km.window_start),
+                "entry no longer eligible"
+            );
+            (
+                [!*reverse, if pair.aligned { *reverse } else { !*reverse }],
+                pair.kmult,
+                false,
+            )
+        }
+        Candidate::Exit { trade, .. } => (
+            [!trade.kalshi_side_yes, !trade.poly_side_yes],
+            trade.kmult,
+            true,
+        ),
+    };
+    let actual = [&km, &pm].map(|m| {
+        fetch_market(books, m)
+            .ok()
+            .filter(|b| fresh_book(b, m.venue))
+            .map(execution::stressed)
+    });
+    let cash = g.ledger.cash_by_venue();
+    let mut legs = [execution::Leg::default(); 2];
+    for (i, v) in [Venue::Kalshi, Venue::Poly].into_iter().enumerate() {
+        let Some(b) = actual[i].as_ref() else {
+            continue;
+        };
+        let reference = execution::side(&signal[i], yes[i]);
+        let adjusted = execution::adjust(reference);
+        let cap = execution::limit(&adjusted, qty).context("missing limit")?;
+        let (cost, fee) = markets::single_leg_capped(&adjusted, qty, v, mult, cap)
+            .context("missing submission depth")?;
+        let budget = if exit {
+            u64::MAX
+        } else {
+            (cost + fee).min([cash.0, cash.1][i].saturating_sub(qty * PAIR_RESERVE / 2))
+        };
+        legs[i] = execution::sweep(
+            execution::side(b, yes[i]),
+            v,
+            mult,
+            qty,
+            cap,
+            budget,
+            reference[0].price,
+        );
+    }
+    let filled = legs.map(|l| l.qty);
+    event["qty"] = json!(qty);
+    event["submitted_qty"] = json!(qty);
+    event["filled"] = json!(filled);
+    event["fees_micro"] = json!(legs.map(|l| l.fee));
+    event["cost_micro"] = json!(legs.map(|l| l.cost));
+    ensure!(filled != [0, 0], "no executable quantity after latency");
+    let slip = legs[0].slip + legs[1].slip;
+    event["slippage_micro"] = json!(slip);
+    match &c {
+        Candidate::Entry { pair, reverse, .. } => {
+            let mut x = paper::Execution {
+                filled,
+                left: filled,
+                slip,
+                ..Default::default()
+            };
+            execution::recover(&mut x, [actual[0].as_ref(), actual[1].as_ref()], yes, mult);
+            event["execution"] = x.json();
+            let [y, n] = if *reverse { [legs[1], legs[0]] } else { legs };
+            let buffer = PAIR_RESERVE * qty;
+            let fees = y.fee + n.fee;
+            let fill = Estimate {
+                qty,
+                yes_cost: y.cost,
+                no_cost: n.cost,
+                yes_fee: y.fee,
+                no_fee: n.fee,
+                fees,
+                buffer,
+                net: i128::from(qty * ONE) - i128::from(y.cost + n.cost + fees + buffer),
+            };
+            if filled == [qty; 2] {
+                event["estimate"] = entry_details(fill);
+            }
+            ensure!(
+                g.ledger.open(
+                    c.key(),
+                    km.asset.name().into(),
+                    direction_label(pair, *reverse),
+                    km.id,
+                    pm.id,
+                    yes[0],
+                    yes[1],
+                    mult,
+                    time,
+                    km.window_end,
+                    fill,
+                    *reverse,
+                    x
+                )?,
+                "ledger rejected entry"
+            );
+            Ok(if x.left == [0, 0] {
+                "HEDGE_UNWIND"
+            } else if filled != [qty; 2] {
+                "PARTIAL_ENTRY"
+            } else {
+                "OPENED"
+            })
+        }
+        Candidate::Exit {
+            trade,
+            rebalance_exit,
+            policy,
+            observed,
+            first_net,
+            ..
+        } => {
+            let [k, p] = legs.map(execution::Leg::quote);
+            let net = k.net() + p.net() - i128::from(trade.total());
+            if filled == [qty; 2]
+                && k.net() >= 0
+                && p.net() >= 0
+                && (if *rebalance_exit {
+                    net > 0
+                } else {
+                    policy.meets(trade.total(), net)
+                })
+            {
+                event["estimate"] = exit_details(trade, k, p);
+                if *rebalance_exit {
+                    g.ledger.rebalance_profit_close(
+                        &trade.key, time, *observed, *first_net, k, p, slip,
+                    )?;
+                } else {
+                    g.ledger
+                        .take_profit_close(&trade.key, time, *observed, *first_net, k, p, slip)?;
+                }
+                return Ok(if *rebalance_exit {
+                    "REBALANCE_EXIT"
+                } else {
+                    "TAKE_PROFIT_CLOSED"
+                });
+            }
+            let mut x = trade.exec;
+            for (i, l) in legs.into_iter().enumerate() {
+                execution::sale(&mut x, i, l);
+            }
+            ensure!(x.left != x.filled, "no nonnegative sale proceeds");
+            event["execution"] = x.json();
+            g.ledger.reduce(&trade.key, time, x)?;
+            Ok(if x.left == [0, 0] {
+                "EXECUTION_EXIT"
+            } else {
+                "PARTIAL_EXIT"
+            })
+        }
+    }
 }
 fn prioritize(candidates: &mut Vec<Candidate>) {
     candidates.sort_by_key(Candidate::sort_key);
@@ -443,72 +598,182 @@ pub async fn run(
         event["status"] = json!("DISCOVERED");
         stage_event(audit, event)?;
     }
-    let mut opened = 0;
-    let mut closed = 0;
-    let stage = 1u8;
-    let (start, deadline) = stage_times(anchor, stage);
-    show(
-        live,
-        format!(
-            "Priority confirmation (1s): {} candidate(s)",
-            candidates.len()
-        ),
-    );
-    tokio::time::sleep_until(tokio::time::Instant::from_std(start)).await;
-    let books = if Instant::now() < deadline {
-        fetch(api, &candidates, deadline).await
-    } else {
-        vec![]
-    };
-    for c in candidates {
-        let mut event = c.event(stage);
-        let (km, pm) = c.markets();
-        event["kalshi_book"] = book_health(&books, &km);
-        event["poly_book"] = book_health(&books, &pm);
-        let result = (|| {
-            before_deadline(deadline)?;
-            let k = fetch_market(&books, &km)?;
-            let p = fetch_market(&books, &pm)?;
-            check(&c, stage, k, p, control, revision, deadline, &mut event)
-        })();
-        event["evaluated_at"] = json!(now());
-        event["evaluated_elapsed_ms"] = json!(c.at().elapsed().as_millis() as u64);
-        match result {
-            Ok(()) => {
-                let status = if matches!(&c, Candidate::Entry { .. }) {
-                    opened += 1;
-                    "OPENED"
-                } else {
-                    closed += 1;
-                    "TAKE_PROFIT_CLOSED"
-                };
-                event["status"] = json!(status);
-            }
-            Err(e) => {
-                event["status"] = json!("REJECTED");
-                event["error"] = json!(format!("{e:#}"));
-                // A rejected quote/deadline must not leave a stale exit mark.
-                if let Candidate::Exit { trade, .. } = &c {
-                    if event["estimate"].is_null() {
-                        if let Ok(mut g) = controls::lock_revision(control, revision) {
-                            g.ledger.remove_mark(&trade.key);
+    let mut orders = vec![];
+    for stage in [1u8, 2] {
+        if candidates.is_empty() {
+            break;
+        }
+        let (start, deadline) = stage_times(anchor, stage);
+        show(
+            live,
+            format!(
+                "Confirmation +{}ms · {} candidates",
+                SLOT.as_millis() * u128::from(stage),
+                candidates.len()
+            ),
+        );
+        let mut survivors = vec![];
+        tokio::time::sleep_until(tokio::time::Instant::from_std(start)).await;
+        let books = if Instant::now() < deadline {
+            fetch(api, &candidates, deadline).await
+        } else {
+            vec![]
+        };
+        for c in candidates {
+            let mut event = c.event(stage);
+            let (km, pm) = c.markets();
+            event["kalshi_book"] = book_health(&books, &km);
+            event["poly_book"] = book_health(&books, &pm);
+            let result = (|| {
+                before_deadline(deadline)?;
+                let k = fetch_market(&books, &km)?;
+                let p = fetch_market(&books, &pm)?;
+                check(&c, stage, k, p, control, revision, deadline, &mut event)
+            })();
+            event["evaluated_at"] = json!(now());
+            event["evaluated_elapsed_ms"] = json!(c.at().elapsed().as_millis() as u64);
+            match result {
+                Ok(qty) => {
+                    if stage == 1 {
+                        event["status"] = json!("VERIFIED");
+                        survivors.push(c);
+                    } else {
+                        event["status"] = json!("SUBMITTED");
+                        orders.push(Order {
+                            c,
+                            qty,
+                            signal: [
+                                fetch_market(&books, &km)?.clone(),
+                                fetch_market(&books, &pm)?.clone(),
+                            ],
+                        });
+                    }
+                }
+                Err(e) => {
+                    event["status"] = json!("REJECTED");
+                    event["error"] = json!(format!("{e:#}"));
+                    // A rejected quote/deadline must not leave a stale exit mark.
+                    if let Candidate::Exit { trade, .. } = &c {
+                        if event["estimate"].is_null() {
+                            if let Ok(mut g) = controls::lock_revision(control, revision) {
+                                g.ledger.remove_mark(&trade.key);
+                            }
                         }
                     }
                 }
             }
+            stage_event(audit, event)?;
         }
-        stage_event(audit, event)?;
+        candidates = survivors;
     }
-    show(
-        live,
-        format!("Priority sequence finished: {opened} opened, {closed} take-profit exits"),
-    );
+    if !orders.is_empty() {
+        let delay = execution::delay();
+        let submitted = Instant::now();
+        tokio::time::sleep(delay).await;
+        let requests = orders.iter().map(|o| o.c.clone()).collect::<Vec<_>>();
+        let fills = fetch(api, &requests, Instant::now() + SLOT).await;
+        for o in orders {
+            let mut event = o.c.event(3);
+            let (km, pm) = o.c.markets();
+            event["kalshi_book"] = book_health(&fills, &km);
+            event["poly_book"] = book_health(&fills, &pm);
+            event["delay_ms"] = json!(delay.as_millis());
+            event["slip_per_contract_micro"] = json!(execution::slip());
+            event["execution_elapsed_ms"] = json!(submitted.elapsed().as_millis());
+            event["evaluated_elapsed_ms"] = json!(o.c.at().elapsed().as_millis());
+            event["evaluated_at"] = json!(now());
+            if let Candidate::Exit { trade, .. } = &o.c {
+                if let Ok(mut g) = controls::lock_revision(control, revision) {
+                    g.ledger.remove_mark(&trade.key);
+                }
+            }
+            match execute(o, &fills, control, revision, &mut event) {
+                Ok(status) => event["status"] = json!(status),
+                Err(e) => {
+                    event["status"] = json!("REJECTED");
+                    event["error"] = json!(format!("{e:#}"));
+                    stage_event(audit, event)?;
+                    if controls::lock_revision(control, revision)
+                        .is_ok_and(|g| g.ledger.snapshot()["faulted"] == true)
+                    {
+                        return Err(e);
+                    }
+                    continue;
+                }
+            }
+            stage_event(audit, event)?;
+        }
+    }
+    show(live, "Priority sequence finished".into());
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_hedge_books_unwind_loss_and_replays() {
+        let dir = std::env::temp_dir().join(format!("arb-fail-{}-{}", std::process::id(), now()));
+        std::fs::create_dir(&dir).unwrap();
+        let start = now() / 900 * 900;
+        let m = |venue, id: &str| Market {
+            venue,
+            asset: markets::Asset::Btc,
+            id: id.into(),
+            title: "test".into(),
+            rules: "test".into(),
+            close: markets::utc_format(start + 900),
+            window_start: start,
+            window_end: start + 900,
+            target: Some(1),
+        };
+        let pair = Match {
+            kalshi: m(Venue::Kalshi, "K1"),
+            poly: m(Venue::Poly, "P1"),
+            aligned: true,
+            kmult: 1000,
+            reviewed: true,
+        };
+        let book = Book {
+            yes: vec![markets::Level {
+                price: 400000,
+                qty: 5,
+            }],
+            no: vec![markets::Level {
+                price: 650000,
+                qty: 5,
+            }],
+            elapsed: 10,
+            received: Instant::now(),
+            server_time: Some(markets::utc_format(now())),
+        };
+        let mut p = book.clone();
+        p.no[0].price = 400000;
+        let e = entry_fill(&pair, false, 5, &book, &p, (5 * ONE, 5 * ONE)).unwrap();
+        let shared = Arc::new(Mutex::new(
+            controls::Controls::new(&dir, 10 * ONE as u128, true).unwrap(),
+        ));
+        let k = pair.kalshi.clone();
+        let mut event = json!({});
+        let order = Order {
+            c: Candidate::entry(pair, false, e),
+            qty: 5,
+            signal: [book.clone(), p],
+        };
+        assert_eq!(
+            execute(order, &[(k, Ok(book))], &shared, 0, &mut event).unwrap(),
+            "HEDGE_UNWIND"
+        );
+        assert_eq!(event["filled"], json!([5, 0]));
+        drop(shared);
+        let replay = paper::Ledger::load(&dir, 10 * ONE, now()).unwrap();
+        assert!(replay.open_trades().is_empty());
+        assert!(replay.cash_by_venue().0 < 5 * ONE);
+        assert_eq!(replay.cash_by_venue().1, 5 * ONE);
+        assert_eq!(replay.snapshot()["losses"], 1);
+        drop(replay);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn exact_quantity_rechecks_fees_price_and_venue_funds() {
         let m = |venue, id: &str| Market {

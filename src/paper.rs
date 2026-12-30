@@ -1,4 +1,5 @@
 use crate::bonding::{self, Bond, BondPolicy, SettledBond};
+use crate::leading::{LeadTrade, SettledLead};
 use crate::markets::{self, Estimate, Venue, ONE};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -12,7 +13,7 @@ use std::{
 pub const FILE: &str = "paper-trades-v2.jsonl";
 const MIN_NET: i128 = 20_000;
 const SETTLEMENT_DELAY: u64 = 60;
-const MARK_TTL: u64 = 7;
+const MARK_TTL: u64 = 2;
 pub const DEFAULT_TAKE_PROFIT_BPS: u64 = 300;
 pub const MAX_TAKE_PROFIT_BPS: u64 = 10_000;
 
@@ -125,8 +126,62 @@ pub struct RebalanceRecord {
     pub rail: RebalanceRail,
 }
 
+// Arrays are always [Kalshi, Polymarket]. Proceeds are net of sale fees.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Execution {
+    pub filled: [u64; 2],
+    pub left: [u64; 2],
+    pub proceeds: [u64; 2],
+    pub fees: [u64; 2],
+    pub slip: i64,
+}
+impl Execution {
+    pub fn full(q: u64) -> Self {
+        Self {
+            filled: [q; 2],
+            left: [q; 2],
+            ..Default::default()
+        }
+    }
+    pub fn json(self) -> Value {
+        json!({"filled":self.filled,"left":self.left,"proceeds":self.proceeds,"fees":self.fees,"slip":self.slip})
+    }
+    fn parse(v: &Value) -> Result<Self> {
+        let arr = |k: &str| -> Result<[u64; 2]> {
+            Ok([
+                v[k][0].as_u64().context("missing Kalshi execution")?,
+                v[k][1].as_u64().context("missing Poly execution")?,
+            ])
+        };
+        Ok(Self {
+            filled: arr("filled")?,
+            left: arr("left")?,
+            proceeds: arr("proceeds")?,
+            fees: arr("fees")?,
+            slip: v["slip"].as_i64().context("missing slippage")?,
+        })
+    }
+    fn validate(self, q: u64) -> Result<()> {
+        ensure!(
+            self.filled != [0, 0] && self.slip.unsigned_abs() <= 5000 * ONE,
+            "invalid fill"
+        );
+        for i in 0..2 {
+            ensure!(
+                self.filled[i] <= q
+                    && self.left[i] <= self.filled[i]
+                    && self.proceeds[i]
+                        .checked_add(self.fees[i])
+                        .is_some_and(|g| g <= (self.filled[i] - self.left[i]) * ONE),
+                "invalid execution amounts"
+            );
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Trade {
+    pub exec: Execution,
     pub key: String,
     pub asset: String,
     pub route: String,
@@ -147,6 +202,17 @@ pub struct Trade {
     pub poly_reserve: u64,
 }
 impl Trade {
+    pub fn impaired(&self) -> bool {
+        self.exec.left != [self.qty; 2]
+    }
+    fn basis(&self, i: usize) -> u64 {
+        let paid = if i == 0 {
+            self.kalshi_total()
+        } else {
+            self.poly_total()
+        };
+        paid * self.exec.left[i] / self.exec.filled[i].max(1)
+    }
     fn kalshi_total(&self) -> u64 {
         self.kalshi_cost + self.kalshi_fee + self.kalshi_reserve
     }
@@ -203,8 +269,15 @@ impl Trade {
                 .all(|x| *x <= 1000 * ONE),
             "invalid trade amounts"
         );
+        self.exec.validate(self.qty)?;
+        for (i, cost) in [self.kalshi_cost, self.poly_cost].into_iter().enumerate() {
+            ensure!(
+                cost <= self.exec.filled[i] * ONE && (cost > 0) == (self.exec.filled[i] > 0),
+                "invalid filled cost"
+            );
+        }
         ensure!(
-            i128::from(self.payout()) - i128::from(self.total()) >= MIN_NET,
+            self.impaired() || i128::from(self.payout()) - i128::from(self.total()) >= MIN_NET,
             "nonprofitable estimate"
         );
         Ok(())
@@ -212,6 +285,11 @@ impl Trade {
 }
 #[derive(Clone, Debug)]
 enum Event {
+    Reduce {
+        key: String,
+        time: u64,
+        exec: Execution,
+    },
     TakeProfitPolicy {
         enabled: bool,
         bps: u64,
@@ -220,6 +298,7 @@ enum Event {
         key: String,
         time: u64,
         first_observed: u64,
+        slip: i64,
         first_net: u64,
         bps: u64,
         kalshi_gross: u64,
@@ -267,10 +346,21 @@ enum Event {
         fee: u64,
         rail: RebalanceRail,
     },
+    LeadOpen {
+        trade: LeadTrade,
+    },
+    LeadSettle {
+        key: String,
+        time: u64,
+        outcome_yes: bool,
+    },
 }
 impl Event {
     fn to_json(&self) -> Value {
         match self {
+            Self::Reduce { key, time, exec } => {
+                json!({"kind":"reduce","key":key,"time":time,"exec":exec.json()})
+            }
             Self::TakeProfitPolicy { enabled, bps } => {
                 json!({"kind":"take_profit_policy","enabled":enabled,"bps":bps})
             }
@@ -278,6 +368,7 @@ impl Event {
                 key,
                 time,
                 first_observed,
+                slip,
                 first_net,
                 bps,
                 kalshi_gross,
@@ -285,18 +376,20 @@ impl Event {
                 poly_gross,
                 poly_fee,
             } => {
-                json!({"kind":"take_profit","key":key,"time":time,"first_observed":first_observed,"first_net":first_net,"bps":bps,
+                json!({"kind":"take_profit","slip":slip,"key":key,"time":time,"first_observed":first_observed,"first_net":first_net,"bps":bps,
                     "kalshi_gross":kalshi_gross,"kalshi_fee":kalshi_fee,"poly_gross":poly_gross,"poly_fee":poly_fee})
             }
             Self::Reset { time, starting } => {
                 json!({"kind":"reset","time":time,"starting":starting})
             }
-            Self::Open { trade: t } => json!({"kind":"open","trade":{
-                "key":t.key,"asset":t.asset,"route":t.route,"kalshi_id":t.kalshi_id,"poly_id":t.poly_id,
-                "kalshi_side_yes":t.kalshi_side_yes,"poly_side_yes":t.poly_side_yes,"kmult":t.kmult,"opened":t.opened,
-                "window_start":t.window_start,"matures":t.matures,"qty":t.qty,"kalshi_cost":t.kalshi_cost,"poly_cost":t.poly_cost,
-                "kalshi_fee":t.kalshi_fee,"poly_fee":t.poly_fee,"kalshi_reserve":t.kalshi_reserve,"poly_reserve":t.poly_reserve
-            }}),
+            Self::Open { trade: t } => {
+                json!({"kind":"execution_open","trade":{"exec":t.exec.json(),
+                    "key":t.key,"asset":t.asset,"route":t.route,"kalshi_id":t.kalshi_id,"poly_id":t.poly_id,
+                    "kalshi_side_yes":t.kalshi_side_yes,"poly_side_yes":t.poly_side_yes,"kmult":t.kmult,"opened":t.opened,
+                    "window_start":t.window_start,"matures":t.matures,"qty":t.qty,"kalshi_cost":t.kalshi_cost,"poly_cost":t.poly_cost,
+                    "kalshi_fee":t.kalshi_fee,"poly_fee":t.poly_fee,"kalshi_reserve":t.kalshi_reserve,"poly_reserve":t.poly_reserve
+                }})
+            }
             Self::Settle {
                 key,
                 time,
@@ -359,6 +452,20 @@ impl Event {
                 "fee":fee,
                 "rail":rail.as_str()
             }),
+            Self::LeadOpen { trade } => json!({
+                "kind":"lead_open",
+                "trade":trade.to_json()
+            }),
+            Self::LeadSettle {
+                key,
+                time,
+                outcome_yes,
+            } => json!({
+                "kind":"lead_settle",
+                "key":key,
+                "time":time,
+                "outcome_yes":outcome_yes
+            }),
         }
     }
     fn from_json(v: Value) -> Result<Self> {
@@ -376,6 +483,11 @@ impl Event {
                 .with_context(|| format!("invalid journal field {k}"))
         }
         match v["kind"].as_str() {
+            Some("reduce") => Ok(Self::Reduce {
+                key: s(&v, "key")?,
+                time: n(&v, "time")?,
+                exec: Execution::parse(&v["exec"])?,
+            }),
             Some("take_profit_policy") => Ok(Self::TakeProfitPolicy {
                 enabled: b(&v, "enabled")?,
                 bps: n(&v, "bps")?,
@@ -387,6 +499,7 @@ impl Event {
                 secs: n(&v, "secs")?,
             }),
             Some("take_profit") => Ok(Self::TakeProfit {
+                slip: v["slip"].as_i64().unwrap_or_default(),
                 key: s(&v, "key")?,
                 time: n(&v, "time")?,
                 first_observed: n(&v, "first_observed")?,
@@ -401,10 +514,15 @@ impl Event {
                 time: n(&v, "time")?,
                 starting: n(&v, "starting")?,
             }),
-            Some("open") => {
+            Some("open" | "execution_open") => {
                 let t = &v["trade"];
                 Ok(Self::Open {
                     trade: Trade {
+                        exec: if v["kind"] == "open" {
+                            Execution::full(n(t, "qty")?)
+                        } else {
+                            Execution::parse(&t["exec"])?
+                        },
                         key: s(t, "key")?,
                         asset: s(t, "asset")?,
                         route: s(t, "route")?,
@@ -506,6 +624,14 @@ impl Event {
                     .transpose()?
                     .unwrap_or(RebalanceRail::Usdc),
             }),
+            Some("lead_open") => Ok(Self::LeadOpen {
+                trade: LeadTrade::from_json(&v["trade"])?,
+            }),
+            Some("lead_settle") => Ok(Self::LeadSettle {
+                key: s(&v, "key")?,
+                time: n(&v, "time")?,
+                outcome_yes: b(&v, "outcome_yes")?,
+            }),
             _ => anyhow::bail!("unknown v2 journal event"),
         }
     }
@@ -529,6 +655,8 @@ struct State {
     settled: Vec<SettledTrade>,
     bonds_open: Vec<Bond>,
     bonds_settled: Vec<SettledBond>,
+    leads_open: Vec<LeadTrade>,
+    leads_settled: Vec<SettledLead>,
     history: Vec<(u64, u64)>,
     take_profit: TakeProfitPolicy,
     bond_policy: BondPolicy,
@@ -541,8 +669,32 @@ impl State {
     fn bonds_locked(&self) -> u64 {
         self.bonds_open.iter().map(Bond::total).sum()
     }
+    fn leads_locked_by_venue(&self) -> (u64, u64) {
+        let k: u64 = self
+            .leads_open
+            .iter()
+            .filter(|l| l.venue == Venue::Kalshi)
+            .map(LeadTrade::total)
+            .sum();
+        let p: u64 = self
+            .leads_open
+            .iter()
+            .filter(|l| l.venue == Venue::Poly)
+            .map(LeadTrade::total)
+            .sum();
+        (k, p)
+    }
+    fn leads_locked(&self) -> u64 {
+        let (k, p) = self.leads_locked_by_venue();
+        k + p
+    }
     fn locked(&self) -> u64 {
-        self.open.iter().map(Trade::total).sum::<u64>() + self.bonds_locked()
+        self.open
+            .iter()
+            .map(|t| t.basis(0) + t.basis(1))
+            .sum::<u64>()
+            + self.bonds_locked()
+            + self.leads_locked()
     }
     fn cash(&self) -> u64 {
         self.kalshi_cash + self.poly_cash
@@ -551,9 +703,13 @@ impl State {
         self.cash() + self.locked()
     }
     fn venue_totals(&self) -> (u64, u64) {
-        let k_locked: u64 = self.open.iter().map(Trade::kalshi_total).sum();
-        let p_locked: u64 = self.open.iter().map(Trade::poly_total).sum::<u64>() + self.bonds_locked();
-        (self.kalshi_cash.saturating_add(k_locked), self.poly_cash.saturating_add(p_locked))
+        let (kl, pl) = self.leads_locked_by_venue();
+        let k_locked: u64 = self.open.iter().map(|t| t.basis(0)).sum::<u64>() + kl;
+        let p_locked: u64 = self.open.iter().map(|t| t.basis(1)).sum::<u64>() + self.bonds_locked() + pl;
+        (
+            self.kalshi_cash.saturating_add(k_locked),
+            self.poly_cash.saturating_add(p_locked),
+        )
     }
     fn venue_pcts(&self) -> (f64, f64) {
         let (k, p) = self.venue_totals();
@@ -578,7 +734,10 @@ impl State {
         u128::from(k) * 100 >= total * thresh || u128::from(p) * 100 >= total * thresh
     }
     fn rebalance_ready(&self) -> bool {
-        self.needs_rebalance() && self.open.is_empty() && self.bonds_open.is_empty()
+        self.needs_rebalance()
+            && self.open.is_empty()
+            && self.bonds_open.is_empty()
+            && self.leads_open.is_empty()
     }
     fn seen(&self, key: &str) -> bool {
         self.open.iter().any(|t| t.key == key) || self.settled.iter().any(|s| s.trade.key == key)
@@ -586,6 +745,10 @@ impl State {
     fn seen_bond(&self, key: &str) -> bool {
         self.bonds_open.iter().any(|b| b.key == key)
             || self.bonds_settled.iter().any(|s| s.bond.key == key)
+    }
+    fn seen_lead(&self, key: &str) -> bool {
+        self.leads_open.iter().any(|l| l.key == key)
+            || self.leads_settled.iter().any(|s| s.trade.key == key)
     }
     // Validate on a small working state; settled records and chart history are
     // immutable for non-reset events and need not be cloned for each commit.
@@ -599,12 +762,19 @@ impl State {
                 "duplicate or uninitialized bond"
             );
         }
+        if let Event::LeadOpen { trade } = event {
+            ensure!(
+                !self.seen_lead(&trade.key),
+                "duplicate or uninitialized lead trade"
+            );
+        }
         let mut probe = Self {
             starting: self.starting,
             kalshi_cash: self.kalshi_cash,
             poly_cash: self.poly_cash,
             open: self.open.clone(),
             bonds_open: self.bonds_open.clone(),
+            leads_open: self.leads_open.clone(),
             take_profit: self.take_profit,
             bond_policy: self.bond_policy,
             rebalance_policy: self.rebalance_policy,
@@ -616,6 +786,39 @@ impl State {
     }
     fn apply(&mut self, event: &Event) -> Result<()> {
         match event {
+            Event::Reduce { key, time, exec } => {
+                let i = self
+                    .open
+                    .iter()
+                    .position(|t| &t.key == key)
+                    .context("missing trade")?;
+                let t = &mut self.open[i];
+                exec.validate(t.qty)?;
+                ensure!(
+                    !t.impaired()
+                        && exec.filled == [t.qty; 2]
+                        && exec.left != exec.filled
+                        && *time > t.opened
+                        && *time < t.window_start + 900,
+                    "invalid exit fill"
+                );
+                t.exec = *exec;
+                self.kalshi_cash += exec.proceeds[0];
+                self.poly_cash += exec.proceeds[1];
+                if exec.left == [0, 0] {
+                    let trade = self.open.remove(i);
+                    self.settled.push(SettledTrade {
+                        trade,
+                        closed: *time,
+                        kalshi_payout: exec.proceeds[0],
+                        poly_payout: exec.proceeds[1],
+                        exit_fee: exec.fees.iter().sum(),
+                        target_bps: None,
+                        source: "EXECUTION_EXIT",
+                    });
+                }
+                self.history.push((*time, self.equity()));
+            }
             Event::TakeProfitPolicy { enabled, bps } => {
                 ensure!(
                     (1..=MAX_TAKE_PROFIT_BPS).contains(bps),
@@ -647,17 +850,26 @@ impl State {
                     self.starting > 0 && self.open.is_empty() && self.bonds_open.is_empty(),
                     "cannot rebalance with open positions"
                 );
-                ensure!(*amount > 0 && *fee < *amount, "invalid rebalance amount or fee");
+                ensure!(
+                    *amount > 0 && *fee < *amount,
+                    "invalid rebalance amount or fee"
+                );
                 let credit = amount - fee;
                 if *from_kalshi {
-                    ensure!(*amount <= self.kalshi_cash, "insufficient Kalshi cash for rebalance");
+                    ensure!(
+                        *amount <= self.kalshi_cash,
+                        "insufficient Kalshi cash for rebalance"
+                    );
                     self.kalshi_cash -= *amount;
                     self.poly_cash = self
                         .poly_cash
                         .checked_add(credit)
                         .context("Polymarket cash overflow")?;
                 } else {
-                    ensure!(*amount <= self.poly_cash, "insufficient Polymarket cash for rebalance");
+                    ensure!(
+                        *amount <= self.poly_cash,
+                        "insufficient Polymarket cash for rebalance"
+                    );
                     self.poly_cash -= *amount;
                     self.kalshi_cash = self
                         .kalshi_cash
@@ -677,6 +889,7 @@ impl State {
                 key,
                 time,
                 first_observed,
+                slip,
                 first_net,
                 bps,
                 kalshi_gross,
@@ -690,9 +903,13 @@ impl State {
                     .position(|t| &t.key == key)
                     .context("paper position absent")?;
                 let t = &self.open[i];
+                ensure!(!t.impaired(), "residual cannot exit twice");
                 let rebalance_exit = *bps == 0;
                 if rebalance_exit {
-                    ensure!(self.needs_rebalance(), "rebalance exit without active rebalance");
+                    ensure!(
+                        self.needs_rebalance(),
+                        "rebalance exit without active rebalance"
+                    );
                 } else {
                     ensure!(
                         self.take_profit.enabled && self.take_profit.bps == *bps,
@@ -749,13 +966,19 @@ impl State {
                     .context("Polymarket cash overflow")?;
                 self.kalshi_cash = next_kalshi_cash;
                 self.poly_cash = next_poly_cash;
-                let t = self.open.remove(i);
+                let mut t = self.open.remove(i);
+                ensure!(slip.unsigned_abs() <= 2000 * ONE, "invalid exit slippage");
+                t.exec.slip += slip;
                 self.settled.push(SettledTrade {
                     trade: t,
                     closed: *time,
                     kalshi_payout: kp,
                     poly_payout: pp,
-                    source: if rebalance_exit { "REBALANCE_EXIT" } else { "TAKE_PROFIT" },
+                    source: if rebalance_exit {
+                        "REBALANCE_EXIT"
+                    } else {
+                        "TAKE_PROFIT"
+                    },
                     exit_fee: kalshi_fee + poly_fee,
                     target_bps: if rebalance_exit { None } else { Some(*bps) },
                 });
@@ -790,7 +1013,21 @@ impl State {
                 );
                 self.kalshi_cash -= t.kalshi_total();
                 self.poly_cash -= t.poly_total();
-                self.open.push(t.clone());
+                self.kalshi_cash += t.exec.proceeds[0];
+                self.poly_cash += t.exec.proceeds[1];
+                if t.exec.left == [0, 0] {
+                    self.settled.push(SettledTrade {
+                        trade: t.clone(),
+                        closed: t.opened,
+                        kalshi_payout: t.exec.proceeds[0],
+                        poly_payout: t.exec.proceeds[1],
+                        exit_fee: t.exec.fees.iter().sum(),
+                        target_bps: None,
+                        source: "HEDGE_UNWIND",
+                    });
+                } else {
+                    self.open.push(t.clone());
+                }
                 self.history.push((t.opened, self.equity()));
             }
             Event::Settle {
@@ -807,12 +1044,12 @@ impl State {
                 ensure!(*time >= self.open[i].matures, "settlement before maturity");
                 let t = &self.open[i];
                 let kp = if t.kalshi_side_yes == *kalshi_yes {
-                    t.payout()
+                    t.exec.left[0] * ONE
                 } else {
                     0
                 };
                 let pp = if t.poly_side_yes == *poly_yes {
-                    t.payout()
+                    t.exec.left[1] * ONE
                 } else {
                     0
                 };
@@ -828,12 +1065,12 @@ impl State {
                 self.poly_cash = next_poly_cash;
                 let t = self.open.remove(i);
                 self.settled.push(SettledTrade {
+                    kalshi_payout: kp + t.exec.proceeds[0],
+                    poly_payout: pp + t.exec.proceeds[1],
+                    exit_fee: t.exec.fees.iter().sum(),
                     trade: t,
                     closed: *time,
-                    kalshi_payout: kp,
-                    poly_payout: pp,
                     source: "VENUE_RESULTS",
-                    exit_fee: 0,
                     target_bps: None,
                 });
                 self.history.push((*time, self.equity()));
@@ -890,6 +1127,64 @@ impl State {
                     .context("Polymarket cash overflow")?;
                 self.bonds_settled.push(SettledBond {
                     bond,
+                    closed: *time,
+                    outcome_yes: *outcome_yes,
+                    payout,
+                });
+                self.history.push((*time, self.equity()));
+            }
+            Event::LeadOpen { trade } => {
+                trade.validate()?;
+                ensure!(
+                    self.starting > 0 && !self.seen_lead(&trade.key),
+                    "duplicate or uninitialized lead trade"
+                );
+                let total = trade.total();
+                match trade.venue {
+                    Venue::Kalshi => {
+                        ensure!(total <= self.kalshi_cash, "insufficient Kalshi cash for lead");
+                        self.kalshi_cash -= total;
+                    }
+                    Venue::Poly => {
+                        ensure!(total <= self.poly_cash, "insufficient Polymarket cash for lead");
+                        self.poly_cash -= total;
+                    }
+                }
+                self.leads_open.push(trade.clone());
+                self.history.push((trade.opened, self.equity()));
+            }
+            Event::LeadSettle {
+                key,
+                time,
+                outcome_yes,
+            } => {
+                let i = self
+                    .leads_open
+                    .iter()
+                    .position(|l| &l.key == key)
+                    .context("open lead trade absent")?;
+                let trade = self.leads_open.remove(i);
+                let payout = if *outcome_yes == trade.side_yes {
+                    trade.est_payout()
+                } else {
+                    0
+                };
+                match trade.venue {
+                    Venue::Kalshi => {
+                        self.kalshi_cash = self
+                            .kalshi_cash
+                            .checked_add(payout)
+                            .context("Kalshi cash overflow")?;
+                    }
+                    Venue::Poly => {
+                        self.poly_cash = self
+                            .poly_cash
+                            .checked_add(payout)
+                            .context("Polymarket cash overflow")?;
+                    }
+                }
+                self.leads_settled.push(SettledLead {
+                    trade,
                     closed: *time,
                     outcome_yes: *outcome_yes,
                     payout,
@@ -1055,6 +1350,21 @@ impl Ledger {
     pub fn update_mark(&mut self, key: String, mark_net: i128) {
         self.live_marks.insert(key, (crate::now(), mark_net));
     }
+    pub fn reduce(&mut self, key: &str, time: u64, exec: Execution) -> Result<()> {
+        self.commit(Event::Reduce {
+            key: key.into(),
+            time,
+            exec,
+        })?;
+        self.remove_mark(key);
+        Ok(())
+    }
+    pub fn bond_conflict(&self, asset: &str, start: u64) -> bool {
+        self.state
+            .bonds_open
+            .iter()
+            .any(|b| b.is_15m() && b.asset == asset && b.window_start == start)
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         &mut self,
@@ -1070,8 +1380,13 @@ impl Ledger {
         window_end: u64,
         e: Estimate,
         reverse: bool,
+        exec: Execution,
     ) -> Result<bool> {
-        if self.seen(&key) || e.net < MIN_NET || opened >= window_end {
+        if self.seen(&key)
+            || self.bond_conflict(&asset, window_end.saturating_sub(900))
+            || (exec.left == [e.qty; 2] && e.net < MIN_NET)
+            || opened >= window_end
+        {
             return Ok(false);
         }
         let first = (e.yes_cost, e.yes_fee, e.buffer / 2);
@@ -1082,6 +1397,7 @@ impl Ledger {
             (first, second)
         };
         let trade = Trade {
+            exec,
             key,
             asset,
             route,
@@ -1098,8 +1414,16 @@ impl Ledger {
             poly_cost: p.0,
             kalshi_fee: k.1,
             poly_fee: p.1,
-            kalshi_reserve: k.2,
-            poly_reserve: p.2,
+            kalshi_reserve: if exec.filled == [e.qty; 2] {
+                k.2
+            } else {
+                exec.filled[0] * crate::PAIR_RESERVE / 2
+            },
+            poly_reserve: if exec.filled == [e.qty; 2] {
+                p.2
+            } else {
+                exec.filled[1] * crate::PAIR_RESERVE / 2
+            },
         };
         if trade.kalshi_total() > self.state.kalshi_cash
             || trade.poly_total() > self.state.poly_cash
@@ -1180,6 +1504,44 @@ impl Ledger {
         })?;
         Ok(self.state.bonds_settled.last().cloned())
     }
+    pub fn seen_lead(&self, key: &str) -> bool {
+        self.state.seen_lead(key)
+    }
+    pub fn has_lead_for_window(&self, asset: &str, window_start: u64) -> bool {
+        self.state
+            .leads_open
+            .iter()
+            .any(|l| l.asset == asset && l.window_start == window_start)
+            || self
+                .state
+                .leads_settled
+                .iter()
+                .any(|s| s.trade.asset == asset && s.trade.window_start == window_start)
+    }
+    pub fn open_lead(&mut self, trade: LeadTrade) -> Result<()> {
+        self.commit(Event::LeadOpen { trade })
+    }
+    pub fn open_leads_due(&self, time: u64) -> Vec<LeadTrade> {
+        self.state
+            .leads_open
+            .iter()
+            .filter(|l| l.matures <= time)
+            .cloned()
+            .collect()
+    }
+    pub fn settle_lead(
+        &mut self,
+        key: &str,
+        time: u64,
+        outcome_yes: bool,
+    ) -> Result<Option<SettledLead>> {
+        self.commit(Event::LeadSettle {
+            key: key.to_owned(),
+            time,
+            outcome_yes,
+        })?;
+        Ok(self.state.leads_settled.last().cloned())
+    }
     pub fn take_profit_close(
         &mut self,
         key: &str,
@@ -1188,8 +1550,10 @@ impl Ledger {
         first_net: u64,
         k: markets::ExitQuote,
         p: markets::ExitQuote,
+        slip: i64,
     ) -> Result<()> {
         self.commit(Event::TakeProfit {
+            slip,
             key: key.into(),
             time,
             first_observed,
@@ -1211,8 +1575,10 @@ impl Ledger {
         first_net: u64,
         k: markets::ExitQuote,
         p: markets::ExitQuote,
+        slip: i64,
     ) -> Result<()> {
         self.commit(Event::TakeProfit {
+            slip,
             key: key.into(),
             time,
             first_observed,
@@ -1284,13 +1650,23 @@ impl Ledger {
                 let mark = self
                     .live_marks
                     .get(&t.key)
-                    .filter(|(at, _)| now.saturating_sub(*at) <= MARK_TTL)
+.filter(|(at,_)| !t.impaired() && now<t.window_start+900 && now.saturating_sub(*at)<MARK_TTL)
                     .map(|(_, n)| usdi(*n));
-                json!({"strategy":"arb","asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":Value::Null,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(i128::from(t.payout())-i128::from(t.total())),"current_net":mark,"current_return_pct":mark.map(|n| n / usd(t.total()) * 100.0),"settlement_source":Value::Null,"awaiting_settlement":now>=t.matures})
+                json!({"execution":t.exec.json(),"strategy":"arb","asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":Value::Null,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":Value::Null,"net":Value::Null,"estimated_net":(!t.impaired()).then(||usdi(i128::from(t.payout())-i128::from(t.total()))),"current_net":mark,"current_return_pct":mark.map(|n| n / usd(t.total()) * 100.0),"settlement_source":Value::Null,"awaiting_settlement":now>=t.matures})
             })
             .collect();
         open.extend(s.bonds_open.iter().map(|b| {
             json!({"strategy":"bond","asset":b.asset,"route":bond_route(b),"opened":b.opened,"matures":b.matures,"closed":Value::Null,"qty":b.qty,"cost":usd(b.cost),"fees":usd(b.fee),"reserve":0.0,"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(b.est_net()),"current_net":Value::Null,"current_return_pct":Value::Null,"settlement_source":Value::Null,"awaiting_settlement":now>=b.window_start+b.window_secs(),"won":Value::Null})
+        }));
+        let lead_route = |l: &LeadTrade| -> String {
+            let v = if l.venue == Venue::Kalshi { "Kalshi" } else { "Polymarket" };
+            let side = if l.side_yes { "YES" } else { "NO" };
+            let avg_cents = l.cost as f64 / (l.qty as f64 * ONE as f64) * 100.0;
+            let gap_cents = l.lead_gap_micro as f64 / 10_000.0;
+            format!("Lead ({}) -> {v} {side} @ {avg_cents:.1}c (+{gap_cents:.1}c lag)", l.lead_source)
+        };
+        open.extend(s.leads_open.iter().map(|l| {
+            json!({"strategy":"lead","asset":l.asset,"route":lead_route(l),"opened":l.opened,"matures":l.matures,"closed":Value::Null,"qty":l.qty,"cost":usd(l.cost),"fees":usd(l.fee),"reserve":0.0,"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(l.est_net()),"current_net":Value::Null,"current_return_pct":Value::Null,"settlement_source":Value::Null,"awaiting_settlement":now>=l.window_start+900,"won":Value::Null})
         }));
         let mut settled: Vec<Value> = s
             .settled
@@ -1298,13 +1674,17 @@ impl Ledger {
             .map(|st| {
                 let t = &st.trade;
                 let payout = st.kalshi_payout + st.poly_payout;
-                json!({"strategy":"arb","asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":st.closed,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":usd(payout),"net":usdi(i128::from(payout)-i128::from(t.total())),"current_net":Value::Null,"settlement_source":st.source,"exit_fees":usd(st.exit_fee),"target_pct":st.target_bps.map(|v|v as f64/100.0),"return_pct":usdi(i128::from(payout)-i128::from(t.total()))/usd(t.total())*100.0})
+                json!({"execution":t.exec.json(),"strategy":"arb","asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":st.closed,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":usd(payout),"net":usdi(i128::from(payout)-i128::from(t.total())),"current_net":Value::Null,"settlement_source":st.source,"exit_fees":usd(st.exit_fee),"target_pct":st.target_bps.map(|v|v as f64/100.0),"return_pct":usdi(i128::from(payout)-i128::from(t.total()))/usd(t.total())*100.0})
             })
             .collect();
         settled.extend(s.bonds_settled.iter().map(|st| {
             let b = &st.bond;
             let src = if b.is_15m() { "POLY_15M_BOND" } else { "POLY_5M_BOND" };
             json!({"strategy":"bond","asset":b.asset,"route":bond_route(b),"opened":b.opened,"matures":b.matures,"closed":st.closed,"qty":b.qty,"cost":usd(b.cost),"fees":usd(b.fee),"reserve":0.0,"payout":usd(st.payout),"net":usdi(st.net()),"current_net":Value::Null,"settlement_source":src,"return_pct":usdi(st.net())/usd(b.total())*100.0,"won":st.won()})
+        }));
+        settled.extend(s.leads_settled.iter().map(|st| {
+            let l = &st.trade;
+            json!({"strategy":"lead","asset":l.asset,"route":lead_route(l),"opened":l.opened,"matures":l.matures,"closed":st.closed,"qty":l.qty,"cost":usd(l.cost),"fees":usd(l.fee),"reserve":0.0,"payout":usd(st.payout),"net":usdi(st.net()),"current_net":Value::Null,"settlement_source":"LEAD_LAG","return_pct":usdi(st.net())/usd(l.total())*100.0,"won":st.won()})
         }));
         settled.sort_by(|a, b| {
             b["closed"]
@@ -1353,6 +1733,16 @@ impl Ledger {
                 breakeven += 1
             }
         }
+        for sl in &s.leads_settled {
+            let net = sl.net();
+            if net > 0 {
+                wins += 1
+            } else if net < 0 {
+                losses += 1
+            } else {
+                breakeven += 1
+            }
+        }
         let realized_by_source = |source: &str| -> f64 {
             usdi(
                 s.settled
@@ -1365,6 +1755,7 @@ impl Ledger {
             )
         };
         let bond_settlement_profit = usdi(s.bonds_settled.iter().map(SettledBond::net).sum());
+        let lead_settlement_profit = usdi(s.leads_settled.iter().map(SettledLead::net).sum());
         let mut history = s
             .history
             .iter()
@@ -1395,14 +1786,30 @@ impl Ledger {
             "rail": s.rebalance_policy.rail.as_str(),
             "rail_label": s.rebalance_policy.rail.label(),
             "active": s.needs_rebalance(),
-            "open_positions": s.open.len() + s.bonds_open.len(),
+            "open_positions": s.open.len() + s.bonds_open.len() + s.leads_open.len(),
             "kalshi_pct": k_pct,
             "poly_pct": p_pct,
             "count": s.rebalances.len(),
             "total_fees": usd(rebal_fees),
             "last": last_rebal
         });
-        json!({"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len()+s.bonds_open.len(),"pending_count":s.open.iter().filter(|t|sampled_at>=t.matures).count()+s.bonds_open.iter().filter(|b|sampled_at>=b.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count()+s.bonds_settled.len(),"closed_count":s.settled.len()+s.bonds_settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT"||t.source=="REBALANCE_EXIT").count(),"take_profit_profit":realized_by_source("TAKE_PROFIT")+realized_by_source("REBALANCE_EXIT"),"settlement_profit":realized_by_source("VENUE_RESULTS")+bond_settlement_profit,"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"arb_enabled":!s.arb_disabled,"scanner_running":self.running,"run_secs":self.active_run_secs(sampled_at),"run_sampled_at":sampled_at,"rebalance":rebalance,"total_opened":s.open.len()+s.settled.len()+s.bonds_open.len()+s.bonds_settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
+        let lead_wins = s.leads_settled.iter().filter(|l| l.won()).count();
+        let lead_losses = s.leads_settled.len() - lead_wins;
+        let leading = json!({
+            "open_count": s.leads_open.len(),
+            "wins": lead_wins,
+            "losses": lead_losses,
+            "locked": usd(s.leads_locked()),
+            "realized_profit": lead_settlement_profit,
+            "win_rate": (!s.leads_settled.is_empty()).then(|| lead_wins as f64 / s.leads_settled.len() as f64 * 100.0)
+        });
+        let arb = s.open.iter().chain(s.settled.iter().map(|x| &x.trade));
+        let stats = json!({"unhedged":s.open.iter().map(|t|t.exec.left[0].abs_diff(t.exec.left[1])).sum::<u64>(),
+"partial_entries":arb.clone().filter(|t|t.exec.filled!=[t.qty;2]).count(),
+"execution_pnl":realized_by_source("HEDGE_UNWIND")+realized_by_source("EXECUTION_EXIT"),
+"fees":usd(arb.clone().map(|t|t.fees()).sum::<u64>()+s.open.iter().flat_map(|t|t.exec.fees).sum::<u64>()+s.settled.iter().map(|x|x.exit_fee).sum::<u64>()+s.bonds_open.iter().map(|b|b.fee).sum::<u64>()+s.bonds_settled.iter().map(|x|x.bond.fee).sum::<u64>()+s.leads_open.iter().map(|l|l.fee).sum::<u64>()+s.leads_settled.iter().map(|x|x.trade.fee).sum::<u64>()),
+"arb_slippage":usdi(arb.map(|t|i128::from(t.exec.slip)).sum())});
+        json!({"execution":stats,"leading":leading,"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len()+s.bonds_open.len()+s.leads_open.len(),"pending_count":s.open.iter().filter(|t|sampled_at>=t.matures).count()+s.bonds_open.iter().filter(|b|sampled_at>=b.matures).count()+s.leads_open.iter().filter(|l|sampled_at>=l.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count()+s.bonds_settled.len()+s.leads_settled.len(),"closed_count":s.settled.len()+s.bonds_settled.len()+s.leads_settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT"||t.source=="REBALANCE_EXIT").count(),"take_profit_profit":realized_by_source("TAKE_PROFIT")+realized_by_source("REBALANCE_EXIT"),"settlement_profit":realized_by_source("VENUE_RESULTS")+bond_settlement_profit+lead_settlement_profit,"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"arb_enabled":!s.arb_disabled,"scanner_running":self.running,"run_secs":self.active_run_secs(sampled_at),"run_sampled_at":sampled_at,"rebalance":rebalance,"total_opened":s.open.len()+s.settled.len()+s.bonds_open.len()+s.bonds_settled.len()+s.leads_open.len()+s.leads_settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
     }
     pub fn bonding_snapshot(&self) -> Value {
         let s = &self.state;
@@ -1630,6 +2037,7 @@ mod tests {
             900,
             e,
             false,
+            Execution::full(e.qty),
         )
     }
     #[test]
@@ -1691,28 +2099,28 @@ mod tests {
         // Reject first observation below target, same timestamp, stale confirmation,
         // insufficient proceeds, market expiry and a disabled policy.
         assert!(p
-            .take_profit_close("BTC:0", 20, 15, 124_499, k, poly)
+            .take_profit_close("BTC:0", 20, 15, 124_499, k, poly, 0)
             .is_err());
         assert!(p
-            .take_profit_close("BTC:0", 20, 20, 124_500, k, poly)
+            .take_profit_close("BTC:0", 20, 20, 124_500, k, poly, 0)
             .is_err());
         assert!(p
-            .take_profit_close("BTC:0", 40, 20, 124_500, k, poly)
+            .take_profit_close("BTC:0", 40, 20, 124_500, k, poly, 0)
             .is_err());
         assert!(p
-            .take_profit_close("BTC:0", 20, 15, 124_500, low, poly)
+            .take_profit_close("BTC:0", 20, 15, 124_500, low, poly, 0)
             .is_err());
         assert!(p
-            .take_profit_close("BTC:0", 900, 895, 124_500, k, poly)
+            .take_profit_close("BTC:0", 900, 895, 124_500, k, poly, 0)
             .is_err());
         p.set_take_profit(false, 300).unwrap();
         assert!(p
-            .take_profit_close("BTC:0", 20, 15, 124_500, k, poly)
+            .take_profit_close("BTC:0", 20, 15, 124_500, k, poly, 0)
             .is_err());
         p.set_take_profit(true, 300).unwrap();
         assert!(p.take_profit_policy().meets(4_150_000, 124_500));
         assert!(!p.take_profit_policy().meets(4_150_000, 124_499));
-        p.take_profit_close("BTC:0", 20, 15, 124_500, k, poly)
+        p.take_profit_close("BTC:0", 20, 15, 124_500, k, poly, 0)
             .unwrap();
         assert_eq!(p.cash_by_venue(), (5_095_000, 5_095_000));
         assert_eq!(p.equity(), 10_190_000);
@@ -1726,7 +2134,7 @@ mod tests {
         assert!(p.open_due(960).is_empty());
         assert!(!open(&mut p, "BTC:0", "BTC", estimate()).unwrap());
         assert!(p
-            .take_profit_close("BTC:0", 25, 20, 124_500, k, poly)
+            .take_profit_close("BTC:0", 25, 20, 124_500, k, poly, 0)
             .is_err());
         assert!(p.settle_one("BTC:0", 960, true, false).is_err());
         p.set_take_profit(false, 425).unwrap();
@@ -1754,6 +2162,47 @@ mod tests {
         fs::remove_dir(r).unwrap();
     }
     #[test]
+    fn partial_exit_replays_only_remaining_contracts() {
+        let r = root();
+        let mut p = Ledger::load(&r, 10 * ONE, 1).unwrap();
+        open(&mut p, "BTC:0", "BTC", estimate()).unwrap();
+        let mut x = Execution::full(5);
+        x.left = [2, 5];
+        x.proceeds = [1_400_000, 0];
+        x.fees = [10_000, 0];
+        p.reduce("BTC:0", 20, x).unwrap();
+        assert!(p.reduce("BTC:0", 21, x).is_err());
+        drop(p);
+        let mut p = Ledger::load(&r, 10 * ONE, 1).unwrap();
+        assert_eq!(p.snapshot()["execution"]["unhedged"], 3);
+        p.settle_one("BTC:0", 960, true, true).unwrap();
+        assert_eq!(p.cash_by_venue(), (6_325_000, 2_925_000));
+        assert_eq!(p.equity(), 9_250_000);
+        drop(p);
+        fs::remove_dir_all(r).unwrap();
+    }
+    #[test]
+    fn legacy_open_replays_as_full_and_malformed_recovery_fails() {
+        let r = root();
+        let mut p = Ledger::load(&r, 10 * ONE, 1).unwrap();
+        open(&mut p, "BTC:0", "BTC", estimate()).unwrap();
+        let mut event = Event::Open {
+            trade: p.state.open[0].clone(),
+        }
+        .to_json();
+        event["kind"] = json!("open");
+        event["trade"].as_object_mut().unwrap().remove("exec");
+        let Event::Open { trade } = Event::from_json(event).unwrap() else {
+            panic!()
+        };
+        assert!(!trade.impaired());
+        let mut x = Execution::full(5);
+        x.proceeds = [ONE, 0];
+        assert!(p.reduce("BTC:0", 20, x).is_err());
+        drop(p);
+        fs::remove_dir_all(r).unwrap();
+    }
+    #[test]
     fn funding_failure_and_stale_mark() {
         let r = root();
         let mut p = Ledger::load(&r, 5 * ONE, 1).unwrap();
@@ -1767,8 +2216,54 @@ mod tests {
         p.live_marks.insert("BTC:0".into(), (0, 100_000));
         assert!(p.snapshot()["trades"][0]["current_net"].is_null());
         p.update_mark("BTC:0".into(), 100_000);
+        assert!(p.snapshot()["trades"][0]["current_net"].is_null()); // expired window
+        p.state.open[0].window_start = crate::now();
         assert_eq!(p.snapshot()["trades"][0]["current_net"], 0.1);
         drop(p);
+        fs::remove_file(r.join(FILE)).unwrap();
+        fs::remove_dir(r).unwrap();
+    }
+    #[test]
+    fn lead_trade_opens_settles_and_replays_for_both_venues() {
+        let r = root();
+        let mut p = Ledger::load(&r, 100 * ONE, 1).unwrap();
+        let start = 1_798_660_800;
+        let lt = LeadTrade {
+            key: format!("LEAD:K:BTC:{start}"),
+            venue: Venue::Kalshi,
+            lead_source: "SPOT+POLY".into(),
+            asset: "BTC".into(),
+            market_id: "KXBTC15M-TEST".into(),
+            side_yes: true,
+            kmult: 1000,
+            opened: start + 300,
+            secs_left: 600,
+            window_start: start,
+            matures: start + 960,
+            qty: 5,
+            cost: 3_000_000,
+            fee: 100_000,
+            lead_gap_micro: 60_000,
+            spot_move_bps: Some(20),
+            slip: 5_000,
+        };
+        p.open_lead(lt.clone()).unwrap();
+        assert_eq!(p.cash_by_venue(), (46_900_000, 50 * ONE));
+        assert_eq!(p.equity(), 100 * ONE);
+        assert_eq!(p.snapshot()["open_count"].as_u64(), Some(1));
+        assert_eq!(p.snapshot()["leading"]["open_count"].as_u64(), Some(1));
+        let settled = p.settle_lead(&lt.key, start + 965, true).unwrap().unwrap();
+        assert!(settled.won());
+        assert_eq!(settled.net(), 1_900_000);
+        assert_eq!(p.cash_by_venue(), (51_900_000, 50 * ONE));
+        drop(p);
+        let replay = Ledger::load(&r, 99 * ONE, start + 1000).unwrap();
+        let snap = replay.snapshot();
+        assert_eq!(replay.cash_by_venue(), (51_900_000, 50 * ONE));
+        assert_eq!(snap["wins"].as_u64(), Some(1));
+        assert_eq!(snap["leading"]["wins"].as_u64(), Some(1));
+        assert_eq!(snap["closed_count"].as_u64(), Some(1));
+        drop(replay);
         fs::remove_file(r.join(FILE)).unwrap();
         fs::remove_dir(r).unwrap();
     }

@@ -1026,7 +1026,7 @@ impl Api {
             format!("{P}/markets/{}/book", market.id)
         };
         let v = self
-            .get_optional(&url, if market.venue == Venue::Poly { 2 } else { 0 }, true)
+            .get_optional(&url, 0, true)
             .await?
             .context("market book HTTP 404 (discovered slug has no available book)")?;
         let (yes, no, server_time) = if market.venue == Venue::Kalshi {
@@ -1037,16 +1037,13 @@ impl Api {
         };
         if market.venue == Venue::Poly {
             ensure!(
-                server_time
-                    .as_deref()
-                    .and_then(crate::utc_seconds)
-                    .is_some_and(|t| crate::now().abs_diff(t) <= 10),
+                server_time.as_deref().is_some_and(crate::source_fresh),
                 "Polymarket exchange book timestamp missing or stale: {:?}",
                 server_time
             );
         }
         let elapsed = start.elapsed().as_millis() as u64;
-        ensure!(elapsed <= 2000, "book request exceeded 2 seconds");
+        ensure!(elapsed <= 1000, "book request exceeded 1 second");
         // A valid empty/one-sided book is a liquidity observation, not a transport error.
         Ok(Book {
             yes,
@@ -1056,7 +1053,7 @@ impl Api {
             server_time,
         })
     }
-    async fn coinbase_spot(&self, asset: Asset) -> Option<f64> {
+    async fn coinbase_spot(&self, asset: Asset) -> Option<(f64, String, Instant)> {
         let url = format!(
             "https://api.exchange.coinbase.com/products/{}-USD/ticker",
             asset.name()
@@ -1072,12 +1069,17 @@ impl Api {
             return None;
         }
         let v: Value = res.json().await.ok()?;
+        let stamp = v.get("time")?.as_str()?;
+        if !crate::source_fresh(stamp) {
+            return None;
+        }
         v.get("price")
             .and_then(Value::as_str)
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|p| p.is_finite() && *p > 0.0)
+            .map(|price| (price, stamp.to_owned(), Instant::now()))
     }
-    pub async fn spot_prices(&self) -> std::collections::HashMap<Asset, f64> {
+    pub async fn spot_prices(&self) -> std::collections::HashMap<Asset, (f64, String, Instant)> {
         let (btc, eth, sol, hype) = tokio::join!(
             self.coinbase_spot(Asset::Btc),
             self.coinbase_spot(Asset::Eth),
@@ -1095,31 +1097,7 @@ impl Api {
                 out.insert(asset, p);
             }
         }
-        if out.len() < Asset::ALL.len() {
-            if let Ok(res) = self
-                .client
-                .post("https://api.hyperliquid.xyz/info")
-                .timeout(Duration::from_millis(900))
-                .json(&json!({"type": "allMids"}))
-                .send()
-                .await
-            {
-                if res.status().is_success() {
-                    if let Ok(v) = res.json::<Value>().await {
-                        for asset in Asset::ALL {
-                            out.entry(asset).or_insert_with(|| {
-                                v.get(asset.name())
-                                    .and_then(Value::as_str)
-                                    .and_then(|s| s.parse::<f64>().ok())
-                                    .filter(|p| p.is_finite() && *p > 0.0)
-                                    .unwrap_or(0.0)
-                            });
-                        }
-                        out.retain(|_, p| *p > 0.0);
-                    }
-                }
-            }
-        }
+        // Untimestamped mids cannot establish freshness.
         out
     }
     pub async fn settlement_diagnostic(&self, venue: Venue, id: &str) -> Result<Option<bool>> {

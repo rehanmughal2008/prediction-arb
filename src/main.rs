@@ -2,6 +2,8 @@ mod bonding;
 mod console;
 mod controls;
 mod dashboard;
+mod execution;
+mod leading;
 mod markets;
 mod paper;
 mod priority;
@@ -362,24 +364,42 @@ fn utc_seconds(s: &str) -> Option<u64> {
 fn strict_exchange_timestamps() -> bool {
     env::var("PRED_REQUIRE_EXCHANGE_TIMESTAMP").is_ok_and(|v| v == "1")
 }
-fn timing(k: &Book, p: &Book) -> bool {
-    let skew = if k.received >= p.received {
-        k.received.duration_since(p.received)
-    } else {
-        p.received.duration_since(k.received)
+fn source_fresh(s: &str) -> bool {
+    let Some(sec) = utc_seconds(s) else {
+        return false;
     };
-    skew <= Duration::from_millis(750)
-        && k.received.elapsed() <= Duration::from_secs(2)
-        && p.received.elapsed() <= Duration::from_secs(2)
-        && k.server_time
-            .as_deref()
-            .map_or(!strict_exchange_timestamps(), |t| {
-                utc_seconds(t).is_some_and(|x| now().abs_diff(x) <= 10)
-            })
-        && p.server_time
-            .as_deref()
-            .and_then(utc_seconds)
-            .is_some_and(|t| now().abs_diff(t) <= 10)
+    let mut ms = 0u128;
+    for (i, c) in s.as_bytes()[19..]
+        .iter()
+        .skip(1)
+        .take_while(|c| c.is_ascii_digit())
+        .take(3)
+        .enumerate()
+    {
+        ms += u128::from(c - b'0') * [100, 10, 1][i];
+    }
+    let at = u128::from(sec) * 1000 + ms;
+    let local = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    at <= local + 250 && local <= at + 2000
+}
+fn fresh_book(b: &Book, venue: Venue) -> bool {
+    b.elapsed <= 1000
+        && b.received.elapsed() <= Duration::from_secs(1)
+        && b.server_time.as_deref().map_or(
+            venue == Venue::Kalshi && !strict_exchange_timestamps(),
+            source_fresh,
+        )
+}
+fn timing(k: &Book, p: &Book) -> bool {
+    k.received
+        .max(p.received)
+        .duration_since(k.received.min(p.received))
+        <= Duration::from_millis(500)
+        && fresh_book(k, Venue::Kalshi)
+        && fresh_book(p, Venue::Poly)
 }
 #[test]
 fn parses_strict_utc() {
@@ -593,6 +613,7 @@ struct Scanner {
     pending: Vec<Pending>,
     priority: Vec<priority::Candidate>,
     consecutive_book_gaps: u64,
+    last_spots: std::collections::HashMap<markets::Asset, (f64, Instant)>,
 }
 impl Scanner {
     fn new() -> Self {
@@ -610,6 +631,7 @@ impl Scanner {
             pending: vec![],
             priority: vec![],
             consecutive_book_gaps: 0,
+            last_spots: std::collections::HashMap::new(),
         }
     }
     async fn refresh(&mut self, api: &Api) -> Result<(String, String)> {
@@ -681,6 +703,7 @@ impl Scanner {
             result = priority::run(api, control, revision, live, candidates, &mut audit).await;
             if result.is_ok() {
                 self.scan_bonds(api, control, revision, &mut audit).await;
+                self.scan_leading(api, control, revision, &mut audit).await;
             }
         }
         if let Err(e) = tokio::task::spawn_blocking(move || batch.flush())
@@ -881,13 +904,7 @@ impl Scanner {
                     .iter()
                     .filter(|m| m.asset == asset && m.active_at(at))
                     .collect();
-                let fresh = |b: &Book| {
-                    b.received.elapsed() <= Duration::from_secs(2)
-                        && b.server_time.as_deref().map_or(
-                            venue == Venue::Kalshi && !strict_exchange_timestamps(),
-                            |v| utc_seconds(v).is_some_and(|x| at.abs_diff(x) <= 10),
-                        )
-                };
+                let fresh = |b: &Book| fresh_book(b, venue);
                 let available: Vec<_> = markets
                     .iter()
                     .filter_map(|m| get(m))
@@ -1049,6 +1066,10 @@ impl Scanner {
         guard.ledger.clear_marks();
         let open_list = guard.ledger.open_trades();
         for t in open_list {
+            if t.impaired() {
+                audit.push("marks",json!({"trade_key":t.key,"status":"RESIDUAL_AWAITING_SETTLEMENT","remaining":t.exec.left}));
+                continue;
+            }
             let kb = books
                 .iter()
                 .find(|(m, _)| m.venue == Venue::Kalshi && m.id == t.kalshi_id)
@@ -1068,6 +1089,9 @@ impl Scanner {
                     audit.push("marks",json!({"trade_key":t.key,"asset":t.asset,"status":"INSUFFICIENT_EXIT_LIQUIDITY","net_micro":Value::Null,"kalshi_exit_levels":k_opp.len(),"poly_exit_levels":p_opp.len()}));
                     continue;
                 }
+                let k_adj = execution::adjust(k_opp);
+                let p_adj = execution::adjust(p_opp);
+                let (k_opp, p_opp) = (&k_adj, &p_adj);
                 if let (Some(k_exit), Some(p_exit)) = (
                     markets::exit_quote(k_opp, t.qty, Venue::Kalshi, t.kmult),
                     markets::exit_quote(p_opp, t.qty, Venue::Poly, t.kmult),
@@ -1175,7 +1199,12 @@ impl Scanner {
                             });
                         }
                         // Only the priority sequence may commit a paper fill.
-                        if pair.reviewed && auto_paper_enabled() && arb_enabled && !rebalancing && secs_left >= cutoff {
+                        if pair.reviewed
+                            && auto_paper_enabled()
+                            && arb_enabled
+                            && !rebalancing
+                            && secs_left >= cutoff
+                        {
                             let key = format!("{}:{}", asset, pair.kalshi.window_start);
                             if guard.ledger.seen(&key) {
                                 decision = "ALREADY_TRADED_WINDOW";
@@ -1405,167 +1434,536 @@ impl Scanner {
         if eligible_5m.is_empty() && eligible_15m.is_empty() {
             return;
         }
-        // Fetch 5m and 15m bond books concurrently alongside spot prices so every book
-        // is guaranteed fresh (<2s) at evaluation time.
-        let mut bond_books = tokio::task::JoinSet::new();
-        for m in eligible_5m.into_iter().chain(eligible_15m) {
-            let api = api.clone();
-            bond_books.spawn(async move {
-                let b = api.book(&m).await;
-                (m, b)
-            });
-        }
-        let mut fetched_bonds: Vec<(Market, Book)> = Vec::new();
-        // Always fetch spot prices during bond scans so spot_usd and spot_move_bps are logged for backtesting.
-        let spots = api.spot_prices().await;
-        while let Some(res) = bond_books.join_next().await {
-            match res {
-                Ok((m, Ok(b))) => fetched_bonds.push((m, b)),
-                Ok((m, Err(e))) => {
-                    let tf = if m.window_end.saturating_sub(m.window_start) == bonding::WINDOW_SECS_15M {
-                        "15m"
-                    } else {
-                        "5m"
-                    };
-                    audit.push(
-                        "bonds",
-                        json!({
-                            "timeframe": tf,
-                            "asset": m.asset.name(),
-                            "poly": m.id,
-                            "status": "BOOK_REJECTED",
-                            "error": format!("{e:#}"),
-                            "seconds_remaining": m.window_end.saturating_sub(now()),
-                        }),
-                    );
-                }
-                Err(e) => audit.push(
-                    "bonds",
-                    json!({"status": "TASK_ERROR", "error": e.to_string()}),
-                ),
+        let mut requested: Vec<_> = eligible_5m.into_iter().chain(eligible_15m).collect();
+        let mut prior = std::collections::HashMap::<String, (bool, u64, u64)>::new();
+        let mut anchor = Instant::now();
+        for stage in 0..=3u32 {
+            if requested.is_empty() {
+                break;
             }
-        }
-        let mut guard = control.lock().unwrap();
-        if guard.revision == revision {
-            let bond_policy = guard.ledger.bond_policy();
-            let at = now();
-            for (market, book) in &fetched_bonds {
-                let is_15m = market.window_end.saturating_sub(market.window_start)
-                    == bonding::WINDOW_SECS_15M;
-                let tf = if is_15m { "15m" } else { "5m" };
-                let key = bonding::bond_key(market);
-                if guard.ledger.seen_bond(&key) {
-                    continue;
-                }
-                if is_15m
-                    && guard
-                        .ledger
-                        .has_open_arb_for_window(market.asset.name(), market.window_start)
-                {
-                    audit.push(
-                        "bonds",
-                        json!({
-                            "timeframe": tf,
-                            "asset": market.asset.name(),
-                            "poly": market.id,
-                            "status": "ACTIVE_ARB_TRADE",
-                            "seconds_remaining": market.window_end.saturating_sub(at),
-                        }),
-                    );
-                    continue;
-                }
-                let (_, poly_cash) = guard.ledger.cash_by_venue();
-                let bonds_locked = guard.ledger.bonds_locked();
-                let available_budget = bond_policy.available_budget(poly_cash, bonds_locked);
-                let spot = spots.get(&market.asset).copied();
-                let target_usd = market
-                    .target
-                    .map(|t| t as f64 / markets::TARGET_SCALE as f64);
-                let move_bps = bonding::spot_move_bps(market, spot);
-                let yes_ask = book.yes.first().map(|l| l.price);
-                let no_ask = book.no.first().map(|l| l.price);
-                let secs_left = market.window_end.saturating_sub(at);
-                let tier_spec = bond_policy.tier_for_secs_left(secs_left, market.asset);
-                let mut entry = json!({
-                    "timeframe": tf,
-                    "asset": market.asset.name(),
-                    "poly": market.id,
-                    "seconds_remaining": secs_left,
-                    "tier": tier_spec.map(|t| t.tier),
-                    "early_tier_enabled": bond_policy.early_tier_enabled,
-                    "yes_ask_micro": yes_ask,
-                    "no_ask_micro": no_ask,
-                    "yes_levels": book.yes.len(),
-                    "no_levels": book.no.len(),
-                    "latency_ms": book.elapsed,
-                    "server_time": book.server_time,
-                    "target_usd": target_usd,
-                    "spot_usd": spot,
-                    "spot_move_bps": move_bps,
-                    "poly_cash_micro": poly_cash,
-                    "bonds_locked_micro": bonds_locked,
-                    "available_budget_micro": available_budget,
-                    "policy_min_price_micro": tier_spec.map(|t| t.min_price).unwrap_or(bond_policy.min_price),
-                    "policy_max_price_micro": tier_spec.map(|t| t.max_price).unwrap_or(bond_policy.max_price),
-                    "policy_min_move_bps": tier_spec.map(|t| t.min_move_bps).unwrap_or(bond_policy.min_move_bps),
+            if stage == 3 {
+                tokio::time::sleep(execution::delay()).await
+            } else if stage > 0 {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(
+                    anchor + Duration::from_millis(500 * u64::from(stage)),
+                ))
+                .await;
+            }
+            let mut next = vec![];
+            let mut bond_books = tokio::task::JoinSet::new();
+            for m in requested {
+                let api = api.clone();
+                bond_books.spawn(async move {
+                    let b = api.book(&m).await;
+                    (m, b)
                 });
-                let mut eval_policy = bond_policy;
-                eval_policy.enabled = true;
-                match bonding::evaluate_candidate(
-                    market,
-                    book,
-                    poly_cash,
-                    bonds_locked,
-                    eval_policy,
-                    at,
-                    spot,
-                ) {
-                    Ok(bond) => {
-                        let side = if bond.side_yes { "YES" } else { "NO" };
-                        let avg =
-                            bond.cost as f64 / (bond.qty as f64 * markets::ONE as f64) * 100.0;
-                        let est = money(bond.est_net());
-                        let secs = bond.secs_left;
-                        let tier = bond.tier;
-                        let move_str = bond
-                            .spot_move_bps
-                            .map(|m| format!("{:+.2}%", m as f64 / 100.0))
-                            .unwrap_or_else(|| "n/a".into());
-                        let asset_name = bond.asset.clone();
-                        let qty = bond.qty;
-                        entry["side"] = json!(side);
-                        entry["tier"] = json!(tier);
-                        entry["qty"] = json!(qty);
-                        entry["cost_micro"] = json!(bond.cost);
-                        entry["fee_micro"] = json!(bond.fee);
-                        entry["est_net_micro"] = json!(bond.est_net());
-                        if guard.ledger.needs_rebalance() {
-                            entry["status"] = json!("REBALANCE_PAUSED");
-                        } else if !bond_policy.enabled {
-                            entry["status"] = json!("BOND_PAUSED");
-                        } else if let Err(e) = guard.ledger.open_bond(bond) {
-                            let msg = format!("{e:#}");
-                            console::warning(&format!("Bond open failed: {msg}"));
-                            entry["status"] = json!("OPEN_FAILED");
-                            entry["error"] = json!(msg);
+            }
+            let mut fetched_bonds: Vec<(Market, Book)> = Vec::new();
+            // Always fetch spot prices during bond scans so spot_usd and spot_move_bps are logged for backtesting.
+            let spots = api.spot_prices().await;
+            while let Some(res) = bond_books.join_next().await {
+                match res {
+                    Ok((m, Ok(b))) => fetched_bonds.push((m, b)),
+                    Ok((m, Err(e))) => {
+                        let tf = if m.window_end.saturating_sub(m.window_start)
+                            == bonding::WINDOW_SECS_15M
+                        {
+                            "15m"
                         } else {
-                            entry["status"] = json!("OPENED");
-                            println!(
-                                "[BOND OPEN] T{tier} Polymarket US {tf} {asset_name} {side} x{qty} @ {avg:.1}c ({secs}s left, move {move_str}) | est net {est} USD"
-                            );
+                            "5m"
+                        };
+                        audit.push(
+                            "bonds",
+                            json!({
+                                "timeframe": tf,
+                                "asset": m.asset.name(),
+                                "poly": m.id,
+                                "status": "BOOK_REJECTED",
+                                "error": format!("{e:#}"),
+                                "seconds_remaining": m.window_end.saturating_sub(now()),
+                            }),
+                        );
+                    }
+                    Err(e) => audit.push(
+                        "bonds",
+                        json!({"status": "TASK_ERROR", "error": e.to_string()}),
+                    ),
+                }
+            }
+            if stage == 0 {
+                anchor = Instant::now();
+            }
+            let mut guard = control.lock().unwrap();
+            if guard.revision != revision {
+                return;
+            }
+            {
+                let bond_policy = guard.ledger.bond_policy();
+                for (market, book) in &fetched_bonds {
+                    let at = now();
+                    if !fresh_book(book, Venue::Poly)
+                        || !market.active_at(at)
+                        || (stage == 1 || stage == 2)
+                            && anchor.elapsed() >= Duration::from_secs(u64::from(stage) + 1)
+                    {
+                        audit.push(
+                            "bonds",
+                            json!({"poly":market.id,"stage":stage,"status":"STALE_OR_LATE"}),
+                        );
+                        continue;
+                    }
+                    let raw_book = book;
+                    let mut adjusted = execution::stressed(book);
+                    if stage == 3 {
+                        let Some(&(side, qty, cap)) = prior.get(&market.id) else {
+                            continue;
+                        };
+                        if side {
+                            adjusted.no.clear();
+                            execution::clip(&mut adjusted.yes, qty, cap);
+                        } else {
+                            adjusted.yes.clear();
+                            execution::clip(&mut adjusted.no, qty, cap);
                         }
                     }
-                    Err(reason) => {
-                        entry["status"] = if guard.ledger.needs_rebalance() {
-                            json!("REBALANCE_PAUSED")
-                        } else if bond_policy.enabled {
-                            json!(reason)
-                        } else {
-                            json!("BOND_PAUSED")
-                        };
+
+                    let book = &adjusted;
+                    let is_15m = market.window_end.saturating_sub(market.window_start)
+                        == bonding::WINDOW_SECS_15M;
+                    let tf = if is_15m { "15m" } else { "5m" };
+                    let key = bonding::bond_key(market);
+                    if guard.ledger.seen_bond(&key) {
+                        continue;
+                    }
+                    if is_15m
+                        && guard
+                            .ledger
+                            .has_open_arb_for_window(market.asset.name(), market.window_start)
+                    {
+                        audit.push(
+                            "bonds",
+                            json!({
+                                "timeframe": tf,
+                                "asset": market.asset.name(),
+                                "poly": market.id,
+                                "status": "ACTIVE_ARB_TRADE",
+                                "seconds_remaining": market.window_end.saturating_sub(at),
+                            }),
+                        );
+                        continue;
+                    }
+                    let (_, poly_cash) = guard.ledger.cash_by_venue();
+                    let bonds_locked = guard.ledger.bonds_locked();
+                    let available_budget = bond_policy.available_budget(poly_cash, bonds_locked);
+                    let spot = spots
+                        .get(&market.asset)
+                        .filter(|(_, stamp, received)| {
+                            source_fresh(stamp) && received.elapsed() <= Duration::from_secs(1)
+                        })
+                        .map(|x| x.0);
+                    if spot.is_none() {
+                        audit.push("bonds",json!({"poly":market.id,"asset":market.asset.name(),"stage":stage,"status":"MISSING_OR_STALE_SPOT"}));
+                        continue;
+                    }
+                    let target_usd = market
+                        .target
+                        .map(|t| t as f64 / markets::TARGET_SCALE as f64);
+                    let move_bps = bonding::spot_move_bps(market, spot);
+                    let yes_ask = raw_book.yes.first().map(|l| l.price);
+                    let no_ask = raw_book.no.first().map(|l| l.price);
+                    let secs_left = market.window_end.saturating_sub(at);
+                    let tier_spec = bond_policy.tier_for_secs_left(secs_left, market.asset);
+                    let mut entry = json!({
+                    "stage":stage,"spot_timestamp":spots.get(&market.asset).map(|x|&x.1),
+                        "timeframe": tf,
+                        "asset": market.asset.name(),
+                        "poly": market.id,
+                        "seconds_remaining": secs_left,
+                        "tier": tier_spec.map(|t| t.tier),
+                        "early_tier_enabled": bond_policy.early_tier_enabled,
+                        "yes_ask_micro": yes_ask,
+                        "no_ask_micro": no_ask,
+                        "yes_levels": book.yes.len(),
+                        "no_levels": book.no.len(),
+                        "latency_ms": book.elapsed,
+                        "server_time": book.server_time,
+                        "target_usd": target_usd,
+                        "spot_usd": spot,
+                        "spot_move_bps": move_bps,
+                        "poly_cash_micro": poly_cash,
+                        "bonds_locked_micro": bonds_locked,
+                        "available_budget_micro": available_budget,
+                        "policy_min_price_micro": tier_spec.map(|t| t.min_price).unwrap_or(bond_policy.min_price),
+                        "policy_max_price_micro": tier_spec.map(|t| t.max_price).unwrap_or(bond_policy.max_price),
+                        "policy_min_move_bps": tier_spec.map(|t| t.min_move_bps).unwrap_or(bond_policy.min_move_bps),
+                    });
+                    let mut eval_policy = bond_policy;
+                    eval_policy.enabled = true;
+                    match bonding::evaluate_candidate(
+                        market,
+                        book,
+                        poly_cash,
+                        bonds_locked,
+                        eval_policy,
+                        at,
+                        spot,
+                    ) {
+                        Ok(bond) => {
+                            let side = if bond.side_yes { "YES" } else { "NO" };
+                            let avg =
+                                bond.cost as f64 / (bond.qty as f64 * markets::ONE as f64) * 100.0;
+                            let est = money(bond.est_net());
+                            let secs = bond.secs_left;
+                            let tier = bond.tier;
+                            let move_str = bond
+                                .spot_move_bps
+                                .map(|m| format!("{:+.2}%", m as f64 / 100.0))
+                                .unwrap_or_else(|| "n/a".into());
+                            let asset_name = bond.asset.clone();
+                            let qty = bond.qty;
+                            entry["side"] = json!(side);
+                            entry["tier"] = json!(tier);
+                            entry["qty"] = json!(qty);
+                            entry["slippage_micro"] = json!(
+                                i128::from(bond.cost)
+                                    - i128::from(qty)
+                                        * i128::from(
+                                            if bond.side_yes { yes_ask } else { no_ask }
+                                                .unwrap_or(0)
+                                        )
+                            );
+                            entry["slip_per_contract_micro"] = json!(execution::slip());
+                            entry["delay_ms"] = json!(execution::delay().as_millis());
+                            entry["cost_micro"] = json!(bond.cost);
+                            entry["fee_micro"] = json!(bond.fee);
+                            entry["est_net_micro"] = json!(bond.est_net());
+                            if guard.ledger.needs_rebalance() {
+                                entry["status"] = json!("REBALANCE_PAUSED");
+                            } else if !bond_policy.enabled {
+                                entry["status"] = json!("BOND_PAUSED");
+                            } else if prior.get(&market.id).is_some_and(|&(side, q, cap)| {
+                                side != bond.side_yes
+                                    || (stage == 3
+                                        && (bond.qty > q
+                                            || execution::limit(
+                                                execution::side(book, side),
+                                                bond.qty,
+                                            )
+                                            .is_none_or(|price| price > cap)))
+                            }) {
+                                entry["status"] = json!("SIDE_SIZE_OR_LIMIT_CHANGED");
+                            } else if stage < 3 {
+                                let cap = execution::limit(
+                                    execution::side(book, bond.side_yes),
+                                    bond.qty,
+                                )
+                                .unwrap_or(0);
+                                prior.insert(market.id.clone(), (bond.side_yes, bond.qty, cap));
+                                next.push(market.clone());
+                                entry["status"] =
+                                    json!(["DISCOVERED", "VERIFIED", "SUBMITTED"][stage as usize]);
+                            } else if let Err(e) = guard.ledger.open_bond(bond) {
+                                let msg = format!("{e:#}");
+                                console::warning(&format!("Bond open failed: {msg}"));
+                                entry["status"] = json!("OPEN_FAILED");
+                                entry["error"] = json!(msg);
+                            } else {
+                                entry["status"] = json!("OPENED");
+                                println!(
+                                "[BOND OPEN] T{tier} Polymarket US {tf} {asset_name} {side} x{qty} @ {avg:.1}c ({secs}s left, move {move_str}) | est net {est} USD"
+                            );
+                            }
+                        }
+                        Err(reason) => {
+                            entry["status"] = if guard.ledger.needs_rebalance() {
+                                json!("REBALANCE_PAUSED")
+                            } else if bond_policy.enabled {
+                                json!(reason)
+                            } else {
+                                json!("BOND_PAUSED")
+                            };
+                        }
+                    }
+                    audit.push("bonds", entry);
+                }
+            }
+            requested = next;
+        }
+    }
+    async fn scan_leading(
+        &mut self,
+        api: &Api,
+        control: &controls::Shared,
+        revision: u64,
+        audit: &mut telemetry::ScanAudit,
+    ) {
+        let policy = leading::LeadPolicy::default();
+        if !policy.enabled || self.pairs.is_empty() {
+            return;
+        }
+        let at = now();
+        let (arb_enabled, rebalancing, cash, candidates) = {
+            let Ok(g) = controls::lock_revision(control, revision) else {
+                return;
+            };
+            let arb_on = g.ledger.arb_enabled();
+            let rebal = g.ledger.needs_rebalance();
+            let cash = g.ledger.cash_by_venue();
+            let pairs: Vec<Match> = self
+                .pairs
+                .iter()
+                .filter(|pair| {
+                    let left = pair.kalshi.window_end.saturating_sub(at);
+                    pair.reviewed
+                        && pair.kalshi.active_at(at)
+                        && pair.poly.active_at(at)
+                        && left >= policy.min_secs_left
+                        && left <= policy.max_secs_left
+                        && !g.ledger.has_open_arb_for_window(
+                            pair.kalshi.asset.name(),
+                            pair.kalshi.window_start,
+                        )
+                        && !g.ledger.bond_conflict(
+                            pair.kalshi.asset.name(),
+                            pair.kalshi.window_start,
+                        )
+                        && !g.ledger.has_lead_for_window(
+                            pair.kalshi.asset.name(),
+                            pair.kalshi.window_start,
+                        )
+                })
+                .cloned()
+                .collect();
+            (arb_on, rebal, cash, pairs)
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let spots = api.spot_prices().await;
+        let mut impulses = std::collections::HashMap::<markets::Asset, i64>::new();
+        for (&asset, &(price, ref stamp, received)) in &spots {
+            if source_fresh(stamp) && received.elapsed() <= Duration::from_secs(1) {
+                if let Some(&(prev_price, prev_at)) = self.last_spots.get(&asset) {
+                    if prev_at.elapsed() <= Duration::from_secs(15) && prev_price > 0.0 {
+                        let bps = ((price - prev_price) / prev_price * 10_000.0).round() as i64;
+                        impulses.insert(asset, bps);
                     }
                 }
-                audit.push("bonds", entry);
+                self.last_spots.insert(asset, (price, received));
+            }
+        }
+        let mut book_tasks = tokio::task::JoinSet::new();
+        for pair in &candidates {
+            for m in [&pair.kalshi, &pair.poly] {
+                let api = api.clone();
+                let m = m.clone();
+                book_tasks.spawn(async move {
+                    let b = api.book(&m).await;
+                    (m, b)
+                });
+            }
+        }
+        let mut fetched = Vec::new();
+        while let Some(res) = book_tasks.join_next().await {
+            if let Ok((m, Ok(b))) = res {
+                fetched.push((m, b));
+            }
+        }
+        let mut signals = Vec::new();
+        for pair in &candidates {
+            let kb = fetched
+                .iter()
+                .find(|(m, _)| m.venue == Venue::Kalshi && m.id == pair.kalshi.id)
+                .map(|(_, b)| b)
+                .filter(|b| fresh_book(b, Venue::Kalshi));
+            let pb = fetched
+                .iter()
+                .find(|(m, _)| m.venue == Venue::Poly && m.id == pair.poly.id)
+                .map(|(_, b)| b)
+                .filter(|b| fresh_book(b, Venue::Poly));
+            let (Some(kb), Some(pb)) = (kb, pb) else {
+                continue;
+            };
+            if !timing(kb, pb) {
+                continue;
+            }
+            let ks = execution::stressed(kb);
+            let ps = execution::stressed(pb);
+            let impulse = impulses.get(&pair.kalshi.asset).copied();
+            match leading::evaluate_pair(
+                &pair.kalshi,
+                &pair.poly,
+                pair.aligned,
+                pair.kmult,
+                &ks,
+                &ps,
+                cash,
+                policy,
+                now(),
+                impulse,
+            ) {
+                Ok(sig) => {
+                    if rebalancing || !arb_enabled || !auto_paper_enabled() {
+                        audit.push(
+                            "leads",
+                            json!({
+                                "asset": pair.kalshi.asset.name(),
+                                "key": sig.key,
+                                "lead_source": sig.lead_source,
+                                "lead_gap_micro": sig.lead_gap_micro,
+                                "spot_impulse_bps": sig.spot_move_bps,
+                                "status": if rebalancing { "REBALANCE_PAUSED" } else { "LEAD_PAUSED" },
+                            }),
+                        );
+                    } else {
+                        signals.push(sig);
+                    }
+                }
+                Err(reason) => {
+                    if reason != "NO_LEAD_SIGNAL" {
+                        audit.push(
+                            "leads",
+                            json!({
+                                "asset": pair.kalshi.asset.name(),
+                                "status": reason,
+                                "spot_impulse_bps": impulse,
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        if signals.is_empty() {
+            return;
+        }
+        // Fast 500ms confirmation + simulated IOC latency delay (~750ms total).
+        tokio::time::sleep(leading::CONFIRM_DELAY + execution::delay()).await;
+        let mut fill_tasks = tokio::task::JoinSet::new();
+        for sig in signals {
+            let api = api.clone();
+            fill_tasks.spawn(async move {
+                let b = api.book(&sig.lag_market).await;
+                (sig, b)
+            });
+        }
+        while let Some(res) = fill_tasks.join_next().await {
+            let Ok((sig, book_res)) = res else {
+                continue;
+            };
+            let Ok(raw_book) = book_res else {
+                audit.push("leads", json!({"key": sig.key, "status": "FILL_BOOK_ERROR"}));
+                continue;
+            };
+            if !fresh_book(&raw_book, sig.lag_market.venue) {
+                audit.push("leads", json!({"key": sig.key, "status": "STALE_FILL_BOOK"}));
+                continue;
+            }
+            let stressed = execution::stressed(&raw_book);
+            let levels = execution::side(&stressed, sig.side_yes);
+            let Ok(mut guard) = controls::lock_revision(control, revision) else {
+                continue;
+            };
+            if guard.ledger.needs_rebalance()
+                || !guard.ledger.arb_enabled()
+                || guard.ledger.seen_lead(&sig.key)
+                || guard.ledger.has_lead_for_window(
+                    sig.lag_market.asset.name(),
+                    sig.lag_market.window_start,
+                )
+            {
+                continue;
+            }
+            let (k_cash, p_cash) = guard.ledger.cash_by_venue();
+            let venue_cash = if sig.lag_market.venue == Venue::Kalshi {
+                k_cash
+            } else {
+                p_cash
+            };
+            let budget = policy.trade_budget(venue_cash);
+            let fill = execution::sweep(
+                levels,
+                sig.lag_market.venue,
+                sig.kmult,
+                sig.qty,
+                sig.limit_price,
+                budget,
+                sig.reference_price,
+            );
+            if fill.qty == 0 {
+                audit.push(
+                    "leads",
+                    json!({
+                        "key": sig.key,
+                        "asset": sig.lag_market.asset.name(),
+                        "lead_source": sig.lead_source,
+                        "lead_gap_micro": sig.lead_gap_micro,
+                        "status": "NO_EXECUTABLE_DEPTH",
+                    }),
+                );
+                continue;
+            }
+            let opened = now();
+            let secs_left = sig.lag_market.window_end.saturating_sub(opened);
+            let trade = leading::LeadTrade {
+                key: sig.key.clone(),
+                venue: sig.lag_market.venue,
+                lead_source: sig.lead_source.clone(),
+                asset: sig.lag_market.asset.name().into(),
+                market_id: sig.lag_market.id.clone(),
+                side_yes: sig.side_yes,
+                kmult: sig.kmult,
+                opened,
+                secs_left,
+                window_start: sig.lag_market.window_start,
+                matures: sig.lag_market.window_start + leading::WINDOW_SECS_15M + leading::SETTLEMENT_DELAY,
+                qty: fill.qty,
+                cost: fill.cost,
+                fee: fill.fee,
+                lead_gap_micro: sig.lead_gap_micro,
+                spot_move_bps: sig.spot_move_bps,
+                slip: fill.slip,
+            };
+            match guard.ledger.open_lead(trade.clone()) {
+                Ok(()) => {
+                    let vname = if trade.venue == Venue::Kalshi { "Kalshi" } else { "Polymarket" };
+                    let side = if trade.side_yes { "YES" } else { "NO" };
+                    let avg = trade.cost as f64 / (trade.qty as f64 * ONE as f64) * 100.0;
+                    let gap_c = trade.lead_gap_micro as f64 / 10_000.0;
+                    println!(
+                        "[LEAD OPEN] {} -> {vname} {} {side} x{} @ {avg:.1}c (+{gap_c:.1}c lag, {}s left)",
+                        trade.lead_source, trade.asset, trade.qty, trade.secs_left
+                    );
+                    audit.push(
+                        "leads",
+                        json!({
+                            "key": trade.key,
+                            "asset": trade.asset,
+                            "venue": vname,
+                            "side": side,
+                            "lead_source": trade.lead_source,
+                            "lead_gap_micro": trade.lead_gap_micro,
+                            "spot_impulse_bps": trade.spot_move_bps,
+                            "qty": trade.qty,
+                            "cost_micro": trade.cost,
+                            "fee_micro": trade.fee,
+                            "signal_cost_micro": sig.est_cost,
+                            "signal_fee_micro": sig.est_fee,
+                            "slippage_micro": trade.slip,
+                            "delay_ms": (leading::CONFIRM_DELAY + execution::delay()).as_millis(),
+                            "status": "OPENED",
+                        }),
+                    );
+                }
+                Err(e) => {
+                    audit.push(
+                        "leads",
+                        json!({
+                            "key": sig.key,
+                            "status": "OPEN_FAILED",
+                            "error": format!("{e:#}"),
+                        }),
+                    );
+                }
             }
         }
     }
@@ -1704,10 +2102,15 @@ async fn settle_batch(api: &Api, controls: &controls::Shared, cursor: &mut usize
             )),
         }
     }
-    let (bond_rev, due_bonds) = {
+    let (bond_rev, mut due_bonds) = {
         let c = controls.lock().unwrap();
         (c.revision, c.ledger.open_bonds_due(now()))
     };
+    static BOND_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = due_bonds.len();
+    if n > 8 {
+        due_bonds.rotate_left(BOND_CURSOR.fetch_add(8, std::sync::atomic::Ordering::Relaxed) % n);
+    }
     let mut bond_tasks = tokio::task::JoinSet::new();
     for b in due_bonds.into_iter().take(8) {
         let api = api.clone();
@@ -1723,10 +2126,7 @@ async fn settle_batch(api: &Api, controls: &controls::Shared, cursor: &mut usize
                 let settled = {
                     let mut c = controls.lock().unwrap();
                     if c.revision == bond_rev {
-                        c.ledger
-                            .settle_bond(&b.key, now(), outcome_yes)
-                            .ok()
-                            .flatten()
+                        c.ledger.settle_bond(&b.key, now(), outcome_yes)?
                     } else {
                         None
                     }
@@ -1746,6 +2146,49 @@ async fn settle_batch(api: &Api, controls: &controls::Shared, cursor: &mut usize
                 "Bond settlement pending Polymarket US {} {}: {:?}",
                 b.timeframe_label(),
                 b.market_id,
+                other
+            )),
+        }
+    }
+    let (lead_rev, due_leads) = {
+        let c = controls.lock().unwrap();
+        (c.revision, c.ledger.open_leads_due(now()))
+    };
+    let mut lead_tasks = tokio::task::JoinSet::new();
+    for l in due_leads.into_iter().take(8) {
+        let api = api.clone();
+        lead_tasks.spawn(async move {
+            let r = api.settlement_diagnostic(l.venue, &l.market_id).await;
+            (l, r)
+        });
+    }
+    while let Some(task) = lead_tasks.join_next().await {
+        let (l, r) = task?;
+        match r {
+            Ok(Some(outcome_yes)) => {
+                let settled = {
+                    let mut c = controls.lock().unwrap();
+                    if c.revision == lead_rev {
+                        c.ledger.settle_lead(&l.key, now(), outcome_yes)?
+                    } else {
+                        None
+                    }
+                };
+                if let Some(s) = settled {
+                    let tag = if s.won() { "WIN" } else { "LOSS" };
+                    let vname = if s.trade.venue == Venue::Kalshi { "Kalshi" } else { "Polymarket" };
+                    println!(
+                        "[LEAD SETTLED] {vname} {} {} | {tag} | net {} USD",
+                        s.trade.asset,
+                        if s.trade.side_yes { "YES" } else { "NO" },
+                        money(s.net())
+                    );
+                }
+            }
+            other => console::warning(&format!(
+                "Lead settlement pending {} {}: {:?}",
+                l.venue.name(),
+                l.market_id,
                 other
             )),
         }

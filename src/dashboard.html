@@ -320,7 +320,7 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
         <div class="metric-cell">
           <div class="label">Open P&amp;L</div>
           <strong id="paper-open-pnl">$0.00</strong>
-          <span class="small" id="paper-open-pnl-sub">No open trades</span>
+          <span class="small" id="paper-open-pnl-sub">No open trades</span><span class="small" id="execution-info"></span>
         </div>
         <div class="metric-cell">
           <div class="label">Awaiting results</div>
@@ -828,24 +828,23 @@ function renderPaper(p){
   $('paper-balance').textContent=usdPrecise(p.balance);$('paper-cash').textContent=usdPrecise(p.cash);
   const openRows=(p.trades||[]).filter(t=>t.closed==null);
   const markedOpen=openRows.filter(t=>Number.isFinite(t.current_net));
-  const bondOpen=openRows.filter(t=>t.strategy==='bond'&&Number.isFinite(t.estimated_net));
+const unpriced=openRows.length-markedOpen.length;
+const stats=p.execution||{};
+$('execution-info').textContent='Unhedged arb contracts '+(stats.unhedged??0)+' · Partial entries '+(stats.partial_entries??0)+' · Trading fees '+usdPrecise(stats.fees||0)+' · Arb slippage '+usdPrecise(stats.arb_slippage||0);
   const pnlEl=$('paper-open-pnl'),pnlSub=$('paper-open-pnl-sub');
   if(!openRows.length){
     pnlEl.textContent='$0.00';pnlEl.className='';pnlSub.textContent='No open trades';
-  }else if(markedOpen.length){
+}else if(!unpriced){
     const liveNet=markedOpen.reduce((s,t)=>s+t.current_net,0);
     const markedCost=markedOpen.reduce((s,t)=>s+(t.cost||0)+(t.fees||0)+(t.reserve||0),0);
     const livePct=markedCost>0?(liveNet/markedCost)*100:NaN;
     pnlEl.textContent=(liveNet>0?'+':'')+usdPrecise(liveNet);
     pnlEl.className=liveNet>0?'positive':liveNet<0?'negative':'';
     pnlSub.textContent=(Number.isFinite(livePct)?pct(livePct)+' · ':'')+'Locked '+usd(p.locked);
-  }else if(bondOpen.length){
-    const estNet=bondOpen.reduce((s,t)=>s+t.estimated_net,0);
-    pnlEl.textContent=(estNet>0?'+':'')+usdPrecise(estNet);
-    pnlEl.className=estNet>0?'positive':estNet<0?'negative':'';
-    pnlSub.textContent='Est. bond · Locked '+usd(p.locked);
-  }else{
-    pnlEl.textContent='—';pnlEl.className='';pnlSub.textContent='Mark pending · Locked '+usd(p.locked);
+}else{
+ pnlEl.textContent='—';pnlEl.className='';
+ const subtotal=markedOpen.reduce((s,t)=>s+t.current_net,0);
+ pnlSub.textContent=markedOpen.length+'/'+openRows.length+' priced · '+unpriced+' unpriced'+(markedOpen.length?' · Priced subtotal '+usdPrecise(subtotal):'');
   }
   $('kalshi-cash').textContent=usdPrecise(p.kalshi_cash);$('poly-cash').textContent=usdPrecise(p.poly_cash);
   const halfStart=p.starting>0?p.starting/2:0;
@@ -881,14 +880,14 @@ function paperTradeStatus(t){
   return t.closed!=null?'closed':t.awaiting_settlement===true?'awaiting':'open';
 }
 function paperTradeStrategy(t){
-  return t.strategy==='bond'?'bond':'arb';
+  return t.strategy==='bond'?'bond':t.strategy==='lead'?'lead':'arb';
 }
 function paperTradeNet(t){
   const value=t.closed!=null?t.net:t.current_net;
   return Number.isFinite(value)?value:null;
 }
 function matchesPaperFilter(t,name){
-  if(name==='arb'||name==='bond')return paperTradeStrategy(t)===name;
+  if(name==='arb'||name==='bond'||name==='lead')return paperTradeStrategy(t)===name;
   if(name==='positive'||name==='negative'){
     const n=paperTradeNet(t);
     return n!==null&&(name==='positive'?n>0:n<0);
@@ -896,7 +895,7 @@ function matchesPaperFilter(t,name){
   return paperTradeStatus(t)===name;
 }
 function filterPaperTrades(trades,selected){
-  const strategies=selected.filter(f=>['arb','bond'].includes(f));
+  const strategies=selected.filter(f=>['arb','bond','lead'].includes(f));
   const states=selected.filter(f=>['open','closed','awaiting'].includes(f));
   const signs=selected.filter(f=>['positive','negative'].includes(f));
   return trades.filter(t=>(!strategies.length||strategies.some(f=>matchesPaperFilter(t,f)))&&(!states.length||states.some(f=>matchesPaperFilter(t,f)))&&(!signs.length||signs.some(f=>matchesPaperFilter(t,f))));
@@ -927,10 +926,10 @@ function renderPaperRows(tb,trades,emptyMessage){
     if(!trades.length){const tr=el('tr',''),td=el('td',emptyMessage);td.colSpan=10;tr.append(td);tb.append(tr)}
     trades.forEach(t=>{
       const tr=el('tr','');
-      const isBond=t.strategy==='bond';
-      const cur=t.closed==null?(isBond?'—':(Number.isFinite(t.current_net)?usdPrecise(t.current_net)+' ('+pct(t.current_return_pct)+')':'Waiting')):'—';
-      const status=t.closed==null?(t.awaiting_settlement?(isBond?'AWAITING POLYMARKET RESULT':'AWAITING EXCHANGE RESULTS'):'OPEN - matures '+new Date(t.matures*1000).toLocaleTimeString()):(isBond?((t.won?'BOND WON ':'BOND LOST ')+pct(t.return_pct)+' - '+new Date(t.closed*1000).toLocaleString()):((t.settlement_source==='TAKE_PROFIT'?'TAKE PROFIT '+pct(t.return_pct)+' | target '+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees):'VENUE RESULTS')+' - '+new Date(t.closed*1000).toLocaleString()));
-      [new Date(t.opened*1000).toLocaleString(),t.asset+' | '+t.route,t.qty,usdPrecise(t.cost),usdPrecise(t.fees),usdPrecise(t.reserve),cur,usdPrecise(t.payout),usdPrecise(t.closed==null?t.estimated_net:t.net),status].forEach((v,i)=>{
+      const isBond=t.strategy==='bond',isLead=t.strategy==='lead',isSingle=isBond||isLead;
+      const cur=t.closed==null?(isSingle?'—':(Number.isFinite(t.current_net)?usdPrecise(t.current_net)+' ('+pct(t.current_return_pct)+')':'Waiting')):'—';
+      const status=t.closed==null?(t.awaiting_settlement?(isBond?'AWAITING POLYMARKET RESULT':isLead?'AWAITING VENUE RESULT':'AWAITING EXCHANGE RESULTS'):'OPEN - matures '+new Date(t.matures*1000).toLocaleTimeString()):(isBond?((t.won?'BOND WON ':'BOND LOST ')+pct(t.return_pct)+' - '+new Date(t.closed*1000).toLocaleString()):isLead?((t.won?'LEAD WON ':'LEAD LOST ')+pct(t.return_pct)+' - '+new Date(t.closed*1000).toLocaleString()):((t.settlement_source==='TAKE_PROFIT'?'TAKE PROFIT '+pct(t.return_pct)+' | target '+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees):(t.settlement_source||'VENUE RESULTS'))+' - '+new Date(t.closed*1000).toLocaleString()));
+      [new Date(t.opened*1000).toLocaleString(),t.asset+' | '+t.route+(t.execution?' · Filled K/P '+t.execution.filled.join('/')+(t.closed==null?' · Held '+t.execution.left.join('/'):''):''),t.qty,usdPrecise(t.cost),usdPrecise(t.fees),usdPrecise(t.reserve),cur,usdPrecise(t.payout),t.closed==null?(Number.isFinite(t.estimated_net)?(isSingle?'If won ':'If aligned ')+usdPrecise(t.estimated_net):'—'):usdPrecise(t.net),status].forEach((v,i)=>{
         const td=el('td',v);
         if(i===6&&t.closed==null&&Number.isFinite(t.current_net))td.className=t.current_net>0?'positive':t.current_net<0?'negative':'';
         if(i===8&&t.closed!=null)td.className=t.net>0?'positive':t.net<0?'negative':'';

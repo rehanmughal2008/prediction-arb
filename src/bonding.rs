@@ -189,7 +189,11 @@ impl Bond {
             "bonding is restricted to Polymarket US 5-minute and 15-minute markets"
         );
         let dur = self.window_secs();
-        let prefix = if dur == WINDOW_SECS_15M { "P15M" } else { "P5M" };
+        let prefix = if dur == WINDOW_SECS_15M {
+            "P15M"
+        } else {
+            "P5M"
+        };
         ensure!(
             markets::Asset::from_name(&self.asset).is_some()
                 && self.key == format!("{prefix}:{}:{}", self.asset, self.window_start),
@@ -285,7 +289,7 @@ pub fn evaluate_candidate(
     if market.venue != Venue::Poly || !supported_window_secs(duration) {
         return Err("INVALID_MARKET");
     }
-    if book.received.elapsed() > Duration::from_secs(2) {
+    if book.received.elapsed() > Duration::from_secs(1) {
         return Err("STALE_BOOK");
     }
     let secs_left = market.window_end.saturating_sub(now);
@@ -472,7 +476,10 @@ mod tests {
         .unwrap();
         assert!(cand15.is_15m());
         assert_eq!(cand15.key, format!("P15M:BTC:{start_15m}"));
-        assert_eq!(cand15.matures, start_15m + WINDOW_SECS_15M + SETTLEMENT_DELAY);
+        assert_eq!(
+            cand15.matures,
+            start_15m + WINDOW_SECS_15M + SETTLEMENT_DELAY
+        );
         assert!(cand15.validate().is_ok());
         let mut m60 = m.clone();
         m60.window_end = start + 3600;

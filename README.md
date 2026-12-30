@@ -82,4 +82,12 @@ node --test tests/dashboard-filters.test.cjs
 cargo build --release --locked
 ```
 
+### Execution simulation settings
+
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| `PRED_LATENCY_MS` | `250` | Additional delay before the IOC fill sample (`0`–`2000` ms) |
+| `PRED_SLIP_MICRO` | `1000` | Adverse price shift in microdollars per contract per leg (`0`–`50000`) |
+| `PRED_REQUIRE_EXCHANGE_TIMESTAMP` | `0` | Set to `1` to reject missing exchange timestamps, including Kalshi REST books |
+
 The [research paper](docs/prediction-arb-research-paper.tex) explains the rule changes, the trade-offs behind the two entry windows and the measurements still needed before drawing conclusions about profitability.

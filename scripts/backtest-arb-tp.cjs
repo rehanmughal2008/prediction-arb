@@ -169,6 +169,7 @@ function ingestTelemetryRecord(rec, state) {
   // 1. Priority events give exact entry estimates (qty, committed, est net)
   if (Array.isArray(rec.priority)) {
     for (const p of rec.priority) {
+      if(['PARTIAL_ENTRY','PARTIAL_EXIT','HEDGE_UNWIND','EXECUTION_EXIT'].includes(p.status))state.exclude.add(p.trade_key);
       if (p.action === 'ENTRY' && p.trade_key && p.status === 'OPENED') {
         const est = p.estimate || {};
         const qty = Number(p.qty);
@@ -310,7 +311,9 @@ function ingestPaperJournalIfUnlocked(root, state) {
       } catch {
         continue;
       }
-      if (ev.kind === 'open' && ev.trade?.key) {
+      if (ev.kind==='reduce') {state.exclude.add(ev.key);continue;}
+      if (['open','execution_open'].includes(ev.kind) && ev.trade?.key) {
+        if(ev.kind==='execution_open' && !ev.trade.exec?.left?.every(q=>q===ev.trade.qty)){state.exclude.add(ev.trade.key);continue;}
         const tr = ev.trade;
         const committed =
           (tr.kalshi_cost || 0) +
@@ -475,7 +478,7 @@ async function main() {
     maxTs: 0,
     totalMarks: 0,
     malformedLines: 0,
-    trades: new Map(),
+    trades: new Map(), exclude:new Set(),
     sourcesRead: [],
     warnings: [],
   };
@@ -490,6 +493,8 @@ async function main() {
     }
   }
   ingestPaperJournalIfUnlocked(ROOT, state);
+  for(const key of state.exclude)state.trades.delete(key);
+  if(state.exclude.size)state.warnings.push('Excluded '+state.exclude.size+' partial or recovery windows. Paired backtest results omit these risks.');
 
   const cutoffTs = opts.all || !Number.isFinite(state.maxTs) ? 0 : state.maxTs - opts.days * 86400;
   const eligibleTrades = [];
