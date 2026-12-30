@@ -323,7 +323,7 @@ fn check(
                         .bond_conflict(pair.kalshi.asset.name(), pair.kalshi.window_start),
                 "already traded or active bond"
             );
-            let fill = entry_fill(pair, *reverse, initial.qty, k, p, g.ledger.cash_by_venue())?;
+            let fill = entry_fill(pair, *reverse, initial.qty, k, p, g.ledger.arb_entry_cash())?;
             event["qty"] = json!(fill.qty);
             event["estimate"] = entry_details(fill);
             ensure!(

@@ -13,6 +13,12 @@ use std::time::Duration;
 pub const WINDOW_SECS_15M: u64 = 900;
 pub const SETTLEMENT_DELAY: u64 = 60;
 pub const CONFIRM_DELAY: Duration = Duration::from_millis(500);
+/// Minimum Take-Profit floor (15.0%) for unhedged Leading trades to avoid negative-skew scalping.
+pub const MIN_TP_BPS: u64 = 1500;
+/// Stop-Loss threshold (-25.0% of committed capital) for open Leading trades.
+pub const STOP_LOSS_BPS: u64 = 2500;
+/// Maximum downward price drop per contract (2.0c) allowed during the fill delay before aborting as a falling knife.
+pub const MAX_DROP_PER_CONTRACT_MICRO: i64 = 20_000;
 
 #[derive(Clone, Copy, Debug)]
 pub struct LeadPolicy {
@@ -23,6 +29,8 @@ pub struct LeadPolicy {
     pub pure_cross_gap_micro: u64,
     /// Minimum short-horizon Coinbase spot impulse (bps) confirming direction.
     pub min_spot_impulse_bps: i64,
+    /// Require confirming Coinbase spot impulse (blocks blind altcoin / stale-book cross-lag trades).
+    pub require_spot_impulse: bool,
     /// Allowed lagging-venue ask band (microdollars).
     pub min_price: u64,
     pub max_price: u64,
@@ -39,14 +47,15 @@ impl Default for LeadPolicy {
         Self {
             enabled: true,
             min_gap_micro: 40_000, // 4.0c lead-lag gap with spot confirmation
-            pure_cross_gap_micro: 60_000, // 6.0c pure cross-venue lag without spot impulse
-            min_spot_impulse_bps: 12, // 0.12% short-horizon spot impulse
-            min_price: 200_000,    // 20c floor
-            max_price: 850_000,    // 85c ceiling
-            min_secs_left: 120,    // stay clear of 120s near-expiry bonding window
-            max_secs_left: 840,    // skip first 60s of window discovery
+            pure_cross_gap_micro: 60_000, // 6.0c pure cross-venue lag when spot requirement is disabled
+            min_spot_impulse_bps: 12,     // 0.12% short-horizon spot impulse
+            require_spot_impulse: true,
+            min_price: 200_000,     // 20c floor
+            max_price: 650_000,     // 65c ceiling (balanced risk/reward)
+            min_secs_left: 120,     // stay clear of 120s near-expiry bonding window
+            max_secs_left: 840,     // skip first 60s of window discovery
             max_trade_usd: 5 * ONE, // $5.00 max commitment per lead event
-            max_venue_pct: 10,     // max 10% of lagging venue cash per trade
+            max_venue_pct: 10,      // max 10% of lagging venue cash per trade
         }
     }
 }
@@ -191,11 +200,18 @@ pub struct SettledLead {
     pub closed: u64,
     pub outcome_yes: bool,
     pub payout: u64,
+    pub source: &'static str,
+    pub exit_fee: u64,
+    pub target_bps: Option<u64>,
 }
 
 impl SettledLead {
     pub fn won(&self) -> bool {
-        self.outcome_yes == self.trade.side_yes
+        if self.source == "TAKE_PROFIT" || self.source == "STOP_LOSS" {
+            self.net() > 0
+        } else {
+            self.outcome_yes == self.trade.side_yes
+        }
     }
     pub fn net(&self) -> i128 {
         i128::from(self.payout) - i128::from(self.trade.total())
@@ -292,6 +308,9 @@ pub fn evaluate_pair(
                 bps <= -policy.min_spot_impulse_bps
             }
         });
+        if policy.require_spot_impulse && !spot_agrees {
+            continue;
+        }
         let required_gap = if spot_agrees {
             policy.min_gap_micro
         } else {
@@ -458,6 +477,42 @@ mod tests {
                 1000,
                 &kb,
                 &pb_tight,
+                (50 * ONE, 50 * ONE),
+                LeadPolicy::default(),
+                start + 400,
+                Some(18),
+            )
+            .unwrap_err(),
+            "NO_LEAD_SIGNAL"
+        );
+        // Missing or neutral spot impulse -> rejected by default guardrail
+        assert_eq!(
+            evaluate_pair(
+                &km,
+                &pm,
+                true,
+                1000,
+                &kb,
+                &pb,
+                (50 * ONE, 50 * ONE),
+                LeadPolicy::default(),
+                start + 400,
+                None,
+            )
+            .unwrap_err(),
+            "NO_LEAD_SIGNAL"
+        );
+        // High-price entry (>65c) -> rejected by max_price cap
+        let kb_hi = sample_book(820_000, 200_000, 20);
+        let pb_hi = sample_book(760_000, 260_000, 20);
+        assert_eq!(
+            evaluate_pair(
+                &km,
+                &pm,
+                true,
+                1000,
+                &kb_hi,
+                &pb_hi,
                 (50 * ONE, 50 * ONE),
                 LeadPolicy::default(),
                 start + 400,

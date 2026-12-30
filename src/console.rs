@@ -5,6 +5,7 @@ use std::io::{self, IsTerminal, Write};
 #[derive(Clone, Copy)]
 enum Tone {
     Neutral,
+    Blue,
     Cyan,
     Green,
     Yellow,
@@ -14,6 +15,7 @@ impl Tone {
     fn code(self) -> &'static str {
         match self {
             Self::Neutral => "0",
+            Self::Blue => "94",
             Self::Cyan => "96",
             Self::Green => "92",
             Self::Yellow => "93",
@@ -325,12 +327,12 @@ pub fn priority(event: &Value) {
                     ));
                 }
             }
-            trade_box(
-                &format!("{}  {label}", timestamp()),
-                &rows,
-                Tone::Green,
-                color,
-            )
+            let box_tone = if status == "OPENED" {
+                Tone::Blue
+            } else {
+                sign_tone(n)
+            };
+            trade_box(&format!("{}  {label}", timestamp()), &rows, box_tone, color)
         } else {
             let tone = if status == "REJECTED" {
                 Tone::Yellow
@@ -378,6 +380,186 @@ pub fn settled(t: &paper::Trade, kalshi_yes: bool, poly_yes: bool) {
                 (format!("Realized modeled P/L: {}", amount(net)), tone),
                 (
                     format!("Combined venue payout: ${:.4}", (k + p) as f64 / ONE as f64),
+                    Tone::Neutral,
+                ),
+            ],
+            tone,
+            color,
+        )
+    });
+}
+pub fn bond_open(b: &crate::bonding::Bond) {
+    let side = if b.side_yes { "YES" } else { "NO" };
+    let avg = b.cost as f64 / (b.qty as f64 * ONE as f64) * 100.0;
+    let est = b.est_net() as f64 / ONE as f64;
+    let mv = b
+        .spot_move_bps
+        .map(|m| format!("{:+.2}%", m as f64 / 100.0))
+        .unwrap_or_else(|| "n/a".into());
+    emit(|color| {
+        trade_box(
+            &format!("{}  PAPER BOND OPENED", timestamp()),
+            &[
+                (
+                    format!(
+                        "{} | T{} Polymarket US {} {} {side} x{} @ {avg:.1}c",
+                        safe(&b.key),
+                        b.tier,
+                        b.timeframe_label(),
+                        safe(&b.asset),
+                        b.qty
+                    ),
+                    Tone::Neutral,
+                ),
+                (
+                    format!("{}s left | Spot move: {mv}", b.secs_left),
+                    Tone::Neutral,
+                ),
+                (
+                    format!("Estimated profit if won: {}", amount(est)),
+                    sign_tone(est),
+                ),
+                (
+                    format!(
+                        "Committed: ${:.4} (cost ${:.4} + fee ${:.4})",
+                        b.total() as f64 / ONE as f64,
+                        b.cost as f64 / ONE as f64,
+                        b.fee as f64 / ONE as f64
+                    ),
+                    Tone::Neutral,
+                ),
+            ],
+            Tone::Blue,
+            color,
+        )
+    });
+}
+pub fn bond_settled(st: &crate::bonding::SettledBond) {
+    let b = &st.bond;
+    let side = if b.side_yes { "YES" } else { "NO" };
+    let net = st.net() as f64 / ONE as f64;
+    let tone = sign_tone(net);
+    let tag = if st.won() { "WIN" } else { "LOSS" };
+    emit(|color| {
+        trade_box(
+            &format!("{}  PAPER BOND SETTLED ({tag})", timestamp()),
+            &[
+                (
+                    format!(
+                        "{} | Polymarket US {} {} {side} x{}",
+                        safe(&b.key),
+                        b.timeframe_label(),
+                        safe(&b.asset),
+                        b.qty
+                    ),
+                    Tone::Neutral,
+                ),
+                (format!("Realized modeled P/L: {}", amount(net)), tone),
+                (
+                    format!(
+                        "Payout: ${:.4} | Committed: ${:.4}",
+                        st.payout as f64 / ONE as f64,
+                        b.total() as f64 / ONE as f64
+                    ),
+                    Tone::Neutral,
+                ),
+            ],
+            tone,
+            color,
+        )
+    });
+}
+pub fn lead_open(l: &crate::leading::LeadTrade) {
+    let vname = if l.venue == markets::Venue::Kalshi {
+        "Kalshi"
+    } else {
+        "Polymarket US"
+    };
+    let side = if l.side_yes { "YES" } else { "NO" };
+    let avg = l.cost as f64 / (l.qty as f64 * ONE as f64) * 100.0;
+    let gap_c = l.lead_gap_micro as f64 / 10_000.0;
+    let est = l.est_net() as f64 / ONE as f64;
+    emit(|color| {
+        trade_box(
+            &format!("{}  PAPER LEAD OPENED", timestamp()),
+            &[
+                (
+                    format!(
+                        "{} | {} -> {vname} {} {side} x{} @ {avg:.1}c",
+                        safe(&l.key),
+                        safe(&l.lead_source),
+                        safe(&l.asset),
+                        l.qty
+                    ),
+                    Tone::Neutral,
+                ),
+                (
+                    format!("+{gap_c:.1}c lag | {}s left", l.secs_left),
+                    Tone::Neutral,
+                ),
+                (
+                    format!("Estimated profit if won: {}", amount(est)),
+                    sign_tone(est),
+                ),
+                (
+                    format!(
+                        "Committed: ${:.4} (cost ${:.4} + fee ${:.4})",
+                        l.total() as f64 / ONE as f64,
+                        l.cost as f64 / ONE as f64,
+                        l.fee as f64 / ONE as f64
+                    ),
+                    Tone::Neutral,
+                ),
+            ],
+            Tone::Blue,
+            color,
+        )
+    });
+}
+pub fn lead_closed(st: &crate::leading::SettledLead) {
+    let l = &st.trade;
+    let vname = if l.venue == markets::Venue::Kalshi {
+        "Kalshi"
+    } else {
+        "Polymarket US"
+    };
+    let side = if l.side_yes { "YES" } else { "NO" };
+    let net = st.net() as f64 / ONE as f64;
+    let tone = sign_tone(net);
+    let ret_pct = if l.total() > 0 {
+        net / (l.total() as f64 / ONE as f64) * 100.0
+    } else {
+        0.0
+    };
+    let title = match st.source {
+        "TAKE_PROFIT" => "PAPER LEAD TAKE-PROFIT",
+        "STOP_LOSS" => "PAPER LEAD STOP-LOSS",
+        _ if st.won() => "PAPER LEAD SETTLED (WIN)",
+        _ => "PAPER LEAD SETTLED (LOSS)",
+    };
+    emit(|color| {
+        trade_box(
+            &format!("{}  {title}", timestamp()),
+            &[
+                (
+                    format!(
+                        "{} | {vname} {} {side} x{}",
+                        safe(&l.key),
+                        safe(&l.asset),
+                        l.qty
+                    ),
+                    Tone::Neutral,
+                ),
+                (
+                    format!("Realized modeled P/L: {} ({ret_pct:+.2}%)", amount(net)),
+                    tone,
+                ),
+                (
+                    format!(
+                        "Payout: ${:.4} | Committed: ${:.4}",
+                        st.payout as f64 / ONE as f64,
+                        l.total() as f64 / ONE as f64
+                    ),
                     Tone::Neutral,
                 ),
             ],

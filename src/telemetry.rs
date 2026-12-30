@@ -216,6 +216,88 @@ pub fn market_fields(m: &crate::markets::Market, at: u64) -> Value {
     json!({"asset":m.asset.name(),"venue":m.venue.name(),"market_id":m.id,"window_start":m.window_start,
         "window_end":m.window_end,"seconds_remaining":left,"phase":phase(left),"observed":at})
 }
+pub fn config_tag(
+    bond: crate::bonding::BondPolicy,
+    lead: crate::leading::LeadPolicy,
+    arb_tp_bps: u64,
+    delay_ms: u64,
+    slip_micro: u64,
+) -> String {
+    format!(
+        "v{}|delay={}ms|slip={}|bond={}s/{}-{}c/{}bps/early={}|lead={}-{}c/gap{}/spot{}/tp{}/sl{}|arbtp={}",
+        env!("CARGO_PKG_VERSION"),
+        delay_ms,
+        slip_micro,
+        bond.window_secs,
+        bond.min_price / 10_000,
+        bond.max_price / 10_000,
+        bond.min_move_bps,
+        u8::from(bond.early_tier_enabled),
+        lead.min_price / 10_000,
+        lead.max_price / 10_000,
+        lead.min_gap_micro / 10_000,
+        lead.min_spot_impulse_bps,
+        crate::leading::MIN_TP_BPS,
+        crate::leading::STOP_LOSS_BPS,
+        arb_tp_bps,
+    )
+}
+pub fn log_session_start(
+    revision: u64,
+    scan_secs: u64,
+    bond: crate::bonding::BondPolicy,
+    lead: crate::leading::LeadPolicy,
+    arb_enabled: bool,
+    lead_enabled: bool,
+    arb_tp_bps: u64,
+    delay_ms: u64,
+    slip_micro: u64,
+) -> Result<()> {
+    append(&json!({
+        "schema": 1,
+        "version": env!("CARGO_PKG_VERSION"),
+        "kind": "session_start",
+        "time": crate::now(),
+        "revision": revision,
+        "config_tag": config_tag(bond, lead, arb_tp_bps, delay_ms, slip_micro),
+        "config": {
+            "scan_secs": scan_secs,
+            "delay_ms": delay_ms,
+            "slip_micro": slip_micro,
+            "arb_enabled": arb_enabled,
+            "arb_tp_bps": arb_tp_bps,
+            "lead_enabled": lead_enabled,
+            "bond_policy": {
+                "enabled": bond.enabled,
+                "window_secs": bond.window_secs,
+                "min_price_micro": bond.min_price,
+                "max_price_micro": bond.max_price,
+                "max_poly_alloc_pct": bond.max_poly_alloc_pct,
+                "min_move_bps": bond.min_move_bps,
+                "early_tier_enabled": bond.early_tier_enabled,
+                "early_tier_window_secs": crate::bonding::EARLY_TIER_WINDOW_SECS,
+                "early_tier_min_price_micro": crate::bonding::EARLY_TIER_MIN_PRICE,
+                "early_tier_max_price_micro": crate::bonding::EARLY_TIER_MAX_PRICE,
+            },
+            "lead_policy": {
+                "enabled": lead.enabled,
+                "min_gap_micro": lead.min_gap_micro,
+                "pure_cross_gap_micro": lead.pure_cross_gap_micro,
+                "min_spot_impulse_bps": lead.min_spot_impulse_bps,
+                "require_spot_impulse": lead.require_spot_impulse,
+                "min_price_micro": lead.min_price,
+                "max_price_micro": lead.max_price,
+                "min_secs_left": lead.min_secs_left,
+                "max_secs_left": lead.max_secs_left,
+                "max_trade_usd_micro": lead.max_trade_usd,
+                "max_venue_pct": lead.max_venue_pct,
+                "min_tp_bps": crate::leading::MIN_TP_BPS,
+                "stop_loss_bps": crate::leading::STOP_LOSS_BPS,
+                "max_drop_per_contract_micro": crate::leading::MAX_DROP_PER_CONTRACT_MICRO,
+            },
+        },
+    }))
+}
 pub struct ScanAudit {
     start: Instant,
     pub value: Value,
@@ -226,7 +308,7 @@ impl ScanAudit {
         Self {
             start: Instant::now(),
             done: false,
-            value: json!({"schema":1,"kind":"scan",
+            value: json!({"schema":1,"version":env!("CARGO_PKG_VERSION"),"kind":"scan",
             "scan_id":format!("{}-{}-{}",crate::now(),std::process::id(),NEXT_ID.fetch_add(1,Ordering::Relaxed)),
             "started":crate::now(),"revision":revision,"books":[],"slots":[],"decisions":[],"marks":[],"forward":[],"priority":[],"bonds":[],"leads":[]}),
         }

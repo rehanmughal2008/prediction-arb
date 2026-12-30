@@ -149,14 +149,20 @@ fn apply_action(
             Some(v) => Some(v.as_bool().context("bond_enabled must be a boolean")?),
             None => None,
         };
-        c.set_strategies(arb_enabled, bond_enabled)?;
+        let lead_enabled = match value.get("lead_enabled") {
+            Some(v) => Some(v.as_bool().context("lead_enabled must be a boolean")?),
+            None => None,
+        };
+        c.set_strategies(arb_enabled, bond_enabled, lead_enabled)?;
         let arb_now = c.ledger.arb_enabled();
         let bond_now = c.ledger.bond_policy().enabled;
+        let lead_now = c.ledger.lead_enabled();
         json!({
             "ok":true,
             "arb_enabled":arb_now,
             "bond_enabled":bond_now,
-            "message":format!("15m Arb {} · 5m Bonding {}", if arb_now {"running"} else {"paused"}, if bond_now {"running"} else {"paused"})
+            "lead_enabled":lead_now,
+            "message":format!("15m Arb {} · Bonding {} · Leading {}", if arb_now {"running"} else {"paused"}, if bond_now {"running"} else {"paused"}, if lead_now {"running"} else {"paused"})
         })
     } else if path == "POST /api/scanner HTTP/1.1" {
         let value: Value = serde_json::from_str(body)?;
@@ -553,18 +559,26 @@ mod tests {
         assert!(apply_action(route, r#"{"arb_enabled":false}"#, &controls, &live).is_ok());
         assert_eq!(controls.lock().unwrap().ledger.arb_enabled(), false);
         assert_eq!(controls.lock().unwrap().ledger.bond_policy().enabled, true);
-        assert!(apply_action(route, r#"{"bond_enabled":false}"#, &controls, &live).is_ok());
-        assert_eq!(controls.lock().unwrap().ledger.arb_enabled(), false);
-        assert_eq!(controls.lock().unwrap().ledger.bond_policy().enabled, false);
         assert!(apply_action(
             route,
-            r#"{"arb_enabled":true,"bond_enabled":true}"#,
+            r#"{"bond_enabled":false,"lead_enabled":false}"#,
+            &controls,
+            &live
+        )
+        .is_ok());
+        assert_eq!(controls.lock().unwrap().ledger.arb_enabled(), false);
+        assert_eq!(controls.lock().unwrap().ledger.bond_policy().enabled, false);
+        assert_eq!(controls.lock().unwrap().ledger.lead_enabled(), false);
+        assert!(apply_action(
+            route,
+            r#"{"arb_enabled":true,"bond_enabled":true,"lead_enabled":true}"#,
             &controls,
             &live
         )
         .is_ok());
         assert_eq!(controls.lock().unwrap().ledger.arb_enabled(), true);
         assert_eq!(controls.lock().unwrap().ledger.bond_policy().enabled, true);
+        assert_eq!(controls.lock().unwrap().ledger.lead_enabled(), true);
         assert!(apply_action(route, r#"{}"#, &controls, &live).is_err());
         let scan_route = "POST /api/scanner HTTP/1.1";
         assert!(apply_action(scan_route, r#"{"running":false}"#, &controls, &live).is_ok());

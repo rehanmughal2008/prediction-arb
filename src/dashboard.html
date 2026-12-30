@@ -366,6 +366,13 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
             </div>
             <button type="button" id="strat-bond-btn" class="strategy-btn secondary">Stop</button>
           </div>
+          <div class="strategy-row">
+            <div class="strategy-info">
+              <span class="strategy-name">Cross-venue Leading</span>
+              <span id="strat-lead-state" class="small">Running</span>
+            </div>
+            <button type="button" id="strat-lead-btn" class="strategy-btn secondary">Stop</button>
+          </div>
         </div>
         <p id="strategy-message" class="small" role="status"></p>
         <div class="controls" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
@@ -460,6 +467,7 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
               <legend>Strategy</legend>
               <label class="paper-filter-option"><input type="checkbox" data-paper-filter="arb">Arbitrage <span class="filter-count" id="filter-arb-count">0</span></label>
               <label class="paper-filter-option"><input type="checkbox" data-paper-filter="bond">Bonding <span class="filter-count" id="filter-bond-count">0</span></label>
+              <label class="paper-filter-option"><input type="checkbox" data-paper-filter="lead">Leading <span class="filter-count" id="filter-lead-count">0</span></label>
             </fieldset>
             <button type="button" class="paper-filter-clear" id="paper-filter-clear" disabled>Clear filters</button>
           </div>
@@ -856,6 +864,7 @@ $('execution-info').textContent='Unhedged arb contracts '+(stats.unhedged??0)+' 
   ['paper-cash','paper-profit','paper-return'].forEach(id=>$(id).className=p.profit>0?'positive':p.profit<0?'negative':'');
   const scanOn=p.scanner_running!==false;
   const arbOn=p.arb_enabled!==false;
+  const leadOn=p.lead_enabled!==false;
   $('scanner-state').textContent=scanOn?'Scanning & entries active':'Paused';
   $('scanner-state').className='small'+(scanOn?' positive':'');
   $('scanner-btn').textContent=scanOn?'Stop':'Start';
@@ -867,6 +876,10 @@ $('execution-info').textContent='Unhedged arb contracts '+(stats.unhedged??0)+' 
   $('strat-arb-state').className='small'+(rebalActive?' warn':(arbOn?' positive':''));
   $('strat-arb-btn').textContent=arbOn?'Stop':'Start';
   $('strat-arb-btn').className='strategy-btn'+(arbOn?' secondary':'');
+  $('strat-lead-state').textContent=rebalActive?'Rebalancing':(leadOn?'Running':'Paused');
+  $('strat-lead-state').className='small'+(rebalActive?' warn':(leadOn?' positive':''));
+  $('strat-lead-btn').textContent=leadOn?'Stop':'Start';
+  $('strat-lead-btn').className='strategy-btn'+(leadOn?' secondary':'');
   renderRebalance(rb);
   const wins=p.wins||0,losses=p.losses||0,decided=wins+losses+(p.breakeven||0),opened=p.total_opened||(p.open_count+(p.closed_count??p.settled_count));
   $('paper-exit-count').textContent=(p.take_profit_count||0)+' / '+(p.settled_count||0);
@@ -914,7 +927,7 @@ function renderPaperTrades(p){
   const countText='Showing '+filtered.length+' of '+matched.length+(filters.length?' matching trades':' recent trades');
   $('paper-table-count').textContent=countText;
   $('paper-filter-clear').disabled=filters.length===0;
-  for(const name of ['open','closed','awaiting','positive','negative','arb','bond']){
+  for(const name of ['open','closed','awaiting','positive','negative','arb','bond','lead']){
     $('filter-'+name+'-count').textContent=all.filter(t=>matchesPaperFilter(t,name)).length;
   }
   renderPaperRows(tb,filtered,all.length?'No trades match the selected filters.':'No qualifying paper trades yet. Waiting for profitable matched pairs.');
@@ -928,7 +941,7 @@ function renderPaperRows(tb,trades,emptyMessage){
       const tr=el('tr','');
       const isBond=t.strategy==='bond',isLead=t.strategy==='lead',isSingle=isBond||isLead;
       const cur=t.closed==null?(Number.isFinite(t.current_net)?usdPrecise(t.current_net)+' ('+pct(t.current_return_pct)+')':(isBond?'—':'Waiting')):'—';
-      const status=t.closed==null?(t.awaiting_settlement?(isBond?'AWAITING POLYMARKET RESULT':isLead?'AWAITING VENUE RESULT':'AWAITING EXCHANGE RESULTS'):'OPEN - matures '+new Date(t.matures*1000).toLocaleTimeString()):(isBond?((t.won?'BOND WON ':'BOND LOST ')+pct(t.return_pct)+' - '+new Date(t.closed*1000).toLocaleString()):isLead?((t.won?'LEAD WON ':'LEAD LOST ')+pct(t.return_pct)+' - '+new Date(t.closed*1000).toLocaleString()):((t.settlement_source==='TAKE_PROFIT'?'TAKE PROFIT '+pct(t.return_pct)+' | target '+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees):(t.settlement_source||'VENUE RESULTS'))+' - '+new Date(t.closed*1000).toLocaleString()));
+      const status=t.closed==null?(t.awaiting_settlement?(isBond?'AWAITING POLYMARKET RESULT':isLead?'AWAITING VENUE RESULT':'AWAITING EXCHANGE RESULTS'):'OPEN - matures '+new Date(t.matures*1000).toLocaleTimeString()):(isBond?((t.won?'BOND WON ':'BOND LOST ')+pct(t.return_pct)+' - '+new Date(t.closed*1000).toLocaleString()):isLead?(t.settlement_source==='TAKE_PROFIT'?'LEAD TP '+pct(t.return_pct)+' | target '+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees)+' - '+new Date(t.closed*1000).toLocaleString():t.settlement_source==='STOP_LOSS'?'LEAD SL '+pct(t.return_pct)+' | stop -'+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees)+' - '+new Date(t.closed*1000).toLocaleString():((t.won?'LEAD WON ':'LEAD LOST ')+pct(t.return_pct)+' - '+new Date(t.closed*1000).toLocaleString())):((t.settlement_source==='TAKE_PROFIT'?'TAKE PROFIT '+pct(t.return_pct)+' | target '+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees):(t.settlement_source||'VENUE RESULTS'))+' - '+new Date(t.closed*1000).toLocaleString()));
       [new Date(t.opened*1000).toLocaleString(),t.asset+' | '+t.route+(t.execution?' · Filled K/P '+t.execution.filled.join('/')+(t.closed==null?' · Held '+t.execution.left.join('/'):''):''),t.qty,usdPrecise(t.cost),usdPrecise(t.fees),usdPrecise(t.reserve),cur,usdPrecise(t.payout),t.closed==null?(Number.isFinite(t.estimated_net)?(isSingle?'If won ':'If aligned ')+usdPrecise(t.estimated_net):'—'):usdPrecise(t.net),status].forEach((v,i)=>{
         const td=el('td',v);
         if(i===6&&t.closed==null&&Number.isFinite(t.current_net))td.className=t.current_net>0?'positive':t.current_net<0?'negative':'';
@@ -1128,6 +1141,7 @@ $('scanner-btn').onclick=async()=>{
 };
 $('strat-arb-btn').onclick=()=>toggleStrategy({arb_enabled:!(current?.paper?.arb_enabled!==false)},$('strat-arb-btn'));
 $('strat-bond-btn').onclick=()=>toggleStrategy({bond_enabled:!(current?.bonding?.policy?.enabled===true)},$('strat-bond-btn'));
+$('strat-lead-btn').onclick=()=>toggleStrategy({lead_enabled:!(current?.paper?.lead_enabled!==false)},$('strat-lead-btn'));
 $('tp-save').onclick=async()=>{
   const b=$('tp-save');b.disabled=true;
   try{const r=await fetch('/api/take-profit',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('tp-enabled').checked,percent:$('tp-percent').value})});const x=await r.json();$('tp-message').textContent=x.message;if(x.ok){tpEditing=false;await update()}}

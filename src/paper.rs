@@ -13,7 +13,7 @@ use std::{
 pub const FILE: &str = "paper-trades-v2.jsonl";
 const MIN_NET: i128 = 20_000;
 const SETTLEMENT_DELAY: u64 = 60;
-const MARK_TTL: u64 = 2;
+const MARK_TTL: u64 = 5;
 pub const DEFAULT_TAKE_PROFIT_BPS: u64 = 300;
 pub const MAX_TAKE_PROFIT_BPS: u64 = 10_000;
 
@@ -354,6 +354,23 @@ enum Event {
         time: u64,
         outcome_yes: bool,
     },
+    LeadPolicy {
+        enabled: bool,
+    },
+    LeadTakeProfit {
+        key: String,
+        time: u64,
+        gross: u64,
+        fee: u64,
+        bps: u64,
+    },
+    LeadStopLoss {
+        key: String,
+        time: u64,
+        gross: u64,
+        fee: u64,
+        bps: u64,
+    },
 }
 impl Event {
     fn to_json(&self) -> Value {
@@ -465,6 +482,38 @@ impl Event {
                 "key":key,
                 "time":time,
                 "outcome_yes":outcome_yes
+            }),
+            Self::LeadPolicy { enabled } => json!({
+                "kind":"lead_policy",
+                "enabled":enabled
+            }),
+            Self::LeadTakeProfit {
+                key,
+                time,
+                gross,
+                fee,
+                bps,
+            } => json!({
+                "kind":"lead_take_profit",
+                "key":key,
+                "time":time,
+                "gross":gross,
+                "fee":fee,
+                "bps":bps
+            }),
+            Self::LeadStopLoss {
+                key,
+                time,
+                gross,
+                fee,
+                bps,
+            } => json!({
+                "kind":"lead_stop_loss",
+                "key":key,
+                "time":time,
+                "gross":gross,
+                "fee":fee,
+                "bps":bps
             }),
         }
     }
@@ -632,6 +681,23 @@ impl Event {
                 time: n(&v, "time")?,
                 outcome_yes: b(&v, "outcome_yes")?,
             }),
+            Some("lead_policy") => Ok(Self::LeadPolicy {
+                enabled: b(&v, "enabled")?,
+            }),
+            Some("lead_take_profit") => Ok(Self::LeadTakeProfit {
+                key: s(&v, "key")?,
+                time: n(&v, "time")?,
+                gross: n(&v, "gross")?,
+                fee: n(&v, "fee")?,
+                bps: n(&v, "bps")?,
+            }),
+            Some("lead_stop_loss") => Ok(Self::LeadStopLoss {
+                key: s(&v, "key")?,
+                time: n(&v, "time")?,
+                gross: n(&v, "gross")?,
+                fee: n(&v, "fee")?,
+                bps: n(&v, "bps")?,
+            }),
             _ => anyhow::bail!("unknown v2 journal event"),
         }
     }
@@ -663,6 +729,7 @@ struct State {
     rebalance_policy: RebalancePolicy,
     rebalances: Vec<RebalanceRecord>,
     arb_disabled: bool,
+    lead_disabled: bool,
     run_secs: u64,
 }
 impl State {
@@ -780,6 +847,7 @@ impl State {
             bond_policy: self.bond_policy,
             rebalance_policy: self.rebalance_policy,
             arb_disabled: self.arb_disabled,
+            lead_disabled: self.lead_disabled,
             run_secs: self.run_secs,
             ..Default::default()
         };
@@ -832,6 +900,9 @@ impl State {
             }
             Event::ArbPolicy { enabled } => {
                 self.arb_disabled = !*enabled;
+            }
+            Event::LeadPolicy { enabled } => {
+                self.lead_disabled = !*enabled;
             }
             Event::Runtime { secs } => {
                 self.run_secs = self.run_secs.saturating_add(*secs);
@@ -999,6 +1070,7 @@ impl State {
                     bond_policy: self.bond_policy,
                     rebalance_policy: self.rebalance_policy,
                     arb_disabled: self.arb_disabled,
+                    lead_disabled: self.lead_disabled,
                     ..Default::default()
                 };
             }
@@ -1195,6 +1267,89 @@ impl State {
                     closed: *time,
                     outcome_yes: *outcome_yes,
                     payout,
+                    source: "LEAD_LAG",
+                    exit_fee: 0,
+                    target_bps: None,
+                });
+                self.history.push((*time, self.equity()));
+            }
+            Event::LeadTakeProfit {
+                key,
+                time,
+                gross,
+                fee,
+                bps,
+            } => {
+                let i = self
+                    .leads_open
+                    .iter()
+                    .position(|l| &l.key == key)
+                    .context("open lead trade absent")?;
+                let trade = self.leads_open.remove(i);
+                ensure!(*fee <= *gross, "lead exit fee exceeds gross");
+                let payout = *gross - *fee;
+                match trade.venue {
+                    Venue::Kalshi => {
+                        self.kalshi_cash = self
+                            .kalshi_cash
+                            .checked_add(payout)
+                            .context("Kalshi cash overflow")?;
+                    }
+                    Venue::Poly => {
+                        self.poly_cash = self
+                            .poly_cash
+                            .checked_add(payout)
+                            .context("Polymarket cash overflow")?;
+                    }
+                }
+                self.leads_settled.push(SettledLead {
+                    trade,
+                    closed: *time,
+                    outcome_yes: false,
+                    payout,
+                    source: "TAKE_PROFIT",
+                    exit_fee: *fee,
+                    target_bps: Some(*bps),
+                });
+                self.history.push((*time, self.equity()));
+            }
+            Event::LeadStopLoss {
+                key,
+                time,
+                gross,
+                fee,
+                bps,
+            } => {
+                let i = self
+                    .leads_open
+                    .iter()
+                    .position(|l| &l.key == key)
+                    .context("open lead trade absent")?;
+                let trade = self.leads_open.remove(i);
+                ensure!(*fee <= *gross, "lead exit fee exceeds gross");
+                let payout = *gross - *fee;
+                match trade.venue {
+                    Venue::Kalshi => {
+                        self.kalshi_cash = self
+                            .kalshi_cash
+                            .checked_add(payout)
+                            .context("Kalshi cash overflow")?;
+                    }
+                    Venue::Poly => {
+                        self.poly_cash = self
+                            .poly_cash
+                            .checked_add(payout)
+                            .context("Polymarket cash overflow")?;
+                    }
+                }
+                self.leads_settled.push(SettledLead {
+                    trade,
+                    closed: *time,
+                    outcome_yes: false,
+                    payout,
+                    source: "STOP_LOSS",
+                    exit_fee: *fee,
+                    target_bps: Some(*bps),
                 });
                 self.history.push((*time, self.equity()));
             }
@@ -1334,6 +1489,12 @@ impl Ledger {
     pub fn cash_by_venue(&self) -> (u64, u64) {
         (self.state.kalshi_cash, self.state.poly_cash)
     }
+    /// Caps each 15m arb entry to 30% of available venue cash (with a $5 floor for small accounts)
+    /// so a single stale-cache unwind cannot risk the entire venue balance.
+    pub fn arb_entry_cash(&self) -> (u64, u64) {
+        let cap = |c: u64| (c.saturating_mul(30) / 100).max(5 * ONE).min(c);
+        (cap(self.state.kalshi_cash), cap(self.state.poly_cash))
+    }
     pub fn seen(&self, key: &str) -> bool {
         self.state.seen(key)
     }
@@ -1468,6 +1629,12 @@ impl Ledger {
     pub fn set_arb_enabled(&mut self, enabled: bool) -> Result<()> {
         self.commit(Event::ArbPolicy { enabled })
     }
+    pub fn lead_enabled(&self) -> bool {
+        !self.state.lead_disabled
+    }
+    pub fn set_lead_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.commit(Event::LeadPolicy { enabled })
+    }
     pub fn bond_policy(&self) -> BondPolicy {
         self.state.bond_policy
     }
@@ -1549,6 +1716,42 @@ impl Ledger {
             key: key.to_owned(),
             time,
             outcome_yes,
+        })?;
+        self.live_marks.remove(key);
+        Ok(self.state.leads_settled.last().cloned())
+    }
+    pub fn take_profit_lead(
+        &mut self,
+        key: &str,
+        time: u64,
+        gross: u64,
+        fee: u64,
+        bps: u64,
+    ) -> Result<Option<SettledLead>> {
+        self.commit(Event::LeadTakeProfit {
+            key: key.to_owned(),
+            time,
+            gross,
+            fee,
+            bps,
+        })?;
+        self.live_marks.remove(key);
+        Ok(self.state.leads_settled.last().cloned())
+    }
+    pub fn stop_loss_lead(
+        &mut self,
+        key: &str,
+        time: u64,
+        gross: u64,
+        fee: u64,
+        bps: u64,
+    ) -> Result<Option<SettledLead>> {
+        self.commit(Event::LeadStopLoss {
+            key: key.to_owned(),
+            time,
+            gross,
+            fee,
+            bps,
         })?;
         self.live_marks.remove(key);
         Ok(self.state.leads_settled.last().cloned())
@@ -1661,7 +1864,7 @@ impl Ledger {
                 let mark = self
                     .live_marks
                     .get(&t.key)
-.filter(|(at,_)| !t.impaired() && now<t.window_start+900 && now.saturating_sub(*at)<MARK_TTL)
+.filter(|(at,_)| !t.impaired() && now<t.window_start+900 && now.saturating_sub(*at)<=MARK_TTL)
                     .map(|(_, n)| usdi(*n));
                 json!({"execution":t.exec.json(),"strategy":"arb","asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":Value::Null,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":Value::Null,"net":Value::Null,"estimated_net":(!t.impaired()).then(||usdi(i128::from(t.payout())-i128::from(t.total()))),"current_net":mark,"current_return_pct":mark.map(|n| n / usd(t.total()) * 100.0),"settlement_source":Value::Null,"awaiting_settlement":now>=t.matures})
             })
@@ -1687,7 +1890,7 @@ impl Ledger {
             let mark = self
                 .live_marks
                 .get(&l.key)
-                .filter(|(at, _)| now < l.window_start + 900 && now.saturating_sub(*at) < MARK_TTL)
+                .filter(|(at, _)| now < l.window_start + 900 && now.saturating_sub(*at) <= MARK_TTL)
                 .map(|(_, n)| usdi(*n));
             json!({"strategy":"lead","asset":l.asset,"route":lead_route(l),"opened":l.opened,"matures":l.matures,"closed":Value::Null,"qty":l.qty,"cost":usd(l.cost),"fees":usd(l.fee),"reserve":0.0,"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(l.est_net()),"current_net":mark,"current_return_pct":mark.map(|n| n / usd(l.total()) * 100.0),"settlement_source":Value::Null,"awaiting_settlement":now>=l.window_start+900,"won":Value::Null})
         }));
@@ -1707,7 +1910,7 @@ impl Ledger {
         }));
         settled.extend(s.leads_settled.iter().map(|st| {
             let l = &st.trade;
-            json!({"strategy":"lead","asset":l.asset,"route":lead_route(l),"opened":l.opened,"matures":l.matures,"closed":st.closed,"qty":l.qty,"cost":usd(l.cost),"fees":usd(l.fee),"reserve":0.0,"payout":usd(st.payout),"net":usdi(st.net()),"current_net":Value::Null,"settlement_source":"LEAD_LAG","return_pct":usdi(st.net())/usd(l.total())*100.0,"won":st.won()})
+            json!({"strategy":"lead","asset":l.asset,"route":lead_route(l),"opened":l.opened,"matures":l.matures,"closed":st.closed,"qty":l.qty,"cost":usd(l.cost),"fees":usd(l.fee),"reserve":0.0,"payout":usd(st.payout),"net":usdi(st.net()),"current_net":Value::Null,"settlement_source":st.source,"exit_fees":usd(st.exit_fee),"target_pct":st.target_bps.map(|v|v as f64/100.0),"return_pct":usdi(st.net())/usd(l.total())*100.0,"won":st.won()})
         }));
         settled.sort_by(|a, b| {
             b["closed"]
@@ -1778,7 +1981,21 @@ impl Ledger {
             )
         };
         let bond_settlement_profit = usdi(s.bonds_settled.iter().map(SettledBond::net).sum());
-        let lead_settlement_profit = usdi(s.leads_settled.iter().map(SettledLead::net).sum());
+        let lead_tp_profit = usdi(
+            s.leads_settled
+                .iter()
+                .filter(|l| l.source == "TAKE_PROFIT")
+                .map(SettledLead::net)
+                .sum(),
+        );
+        let lead_settlement_profit = usdi(
+            s.leads_settled
+                .iter()
+                .filter(|l| l.source != "TAKE_PROFIT")
+                .map(SettledLead::net)
+                .sum(),
+        );
+        let lead_total_profit = lead_tp_profit + lead_settlement_profit;
         let mut history = s
             .history
             .iter()
@@ -1823,16 +2040,22 @@ impl Ledger {
             "wins": lead_wins,
             "losses": lead_losses,
             "locked": usd(s.leads_locked()),
-            "realized_profit": lead_settlement_profit,
+            "realized_profit": lead_total_profit,
             "win_rate": (!s.leads_settled.is_empty()).then(|| lead_wins as f64 / s.leads_settled.len() as f64 * 100.0)
         });
         let arb = s.open.iter().chain(s.settled.iter().map(|x| &x.trade));
         let stats = json!({"unhedged":s.open.iter().map(|t|t.exec.left[0].abs_diff(t.exec.left[1])).sum::<u64>(),
 "partial_entries":arb.clone().filter(|t|t.exec.filled!=[t.qty;2]).count(),
 "execution_pnl":realized_by_source("HEDGE_UNWIND")+realized_by_source("EXECUTION_EXIT"),
-"fees":usd(arb.clone().map(|t|t.fees()).sum::<u64>()+s.open.iter().flat_map(|t|t.exec.fees).sum::<u64>()+s.settled.iter().map(|x|x.exit_fee).sum::<u64>()+s.bonds_open.iter().map(|b|b.fee).sum::<u64>()+s.bonds_settled.iter().map(|x|x.bond.fee).sum::<u64>()+s.leads_open.iter().map(|l|l.fee).sum::<u64>()+s.leads_settled.iter().map(|x|x.trade.fee).sum::<u64>()),
+"fees":usd(arb.clone().map(|t|t.fees()).sum::<u64>()+s.open.iter().flat_map(|t|t.exec.fees).sum::<u64>()+s.settled.iter().map(|x|x.exit_fee).sum::<u64>()+s.bonds_open.iter().map(|b|b.fee).sum::<u64>()+s.bonds_settled.iter().map(|x|x.bond.fee).sum::<u64>()+s.leads_open.iter().map(|l|l.fee).sum::<u64>()+s.leads_settled.iter().map(|x|x.trade.fee+x.exit_fee).sum::<u64>()),
 "arb_slippage":usdi(arb.map(|t|i128::from(t.exec.slip)).sum())});
-        json!({"execution":stats,"leading":leading,"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len()+s.bonds_open.len()+s.leads_open.len(),"pending_count":s.open.iter().filter(|t|sampled_at>=t.matures).count()+s.bonds_open.iter().filter(|b|sampled_at>=b.matures).count()+s.leads_open.iter().filter(|l|sampled_at>=l.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count()+s.bonds_settled.len()+s.leads_settled.len(),"closed_count":s.settled.len()+s.bonds_settled.len()+s.leads_settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT"||t.source=="REBALANCE_EXIT").count(),"take_profit_profit":realized_by_source("TAKE_PROFIT")+realized_by_source("REBALANCE_EXIT"),"settlement_profit":realized_by_source("VENUE_RESULTS")+bond_settlement_profit+lead_settlement_profit,"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"arb_enabled":!s.arb_disabled,"scanner_running":self.running,"run_secs":self.active_run_secs(sampled_at),"run_sampled_at":sampled_at,"rebalance":rebalance,"total_opened":s.open.len()+s.settled.len()+s.bonds_open.len()+s.bonds_settled.len()+s.leads_open.len()+s.leads_settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
+        let lead_tp_count = s
+            .leads_settled
+            .iter()
+            .filter(|l| l.source == "TAKE_PROFIT")
+            .count();
+        let lead_settled_count = s.leads_settled.len() - lead_tp_count;
+        json!({"execution":stats,"leading":leading,"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len()+s.bonds_open.len()+s.leads_open.len(),"pending_count":s.open.iter().filter(|t|sampled_at>=t.matures).count()+s.bonds_open.iter().filter(|b|sampled_at>=b.matures).count()+s.leads_open.iter().filter(|l|sampled_at>=l.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count()+s.bonds_settled.len()+lead_settled_count,"closed_count":s.settled.len()+s.bonds_settled.len()+s.leads_settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT"||t.source=="REBALANCE_EXIT").count()+lead_tp_count,"take_profit_profit":realized_by_source("TAKE_PROFIT")+realized_by_source("REBALANCE_EXIT")+lead_tp_profit,"settlement_profit":realized_by_source("VENUE_RESULTS")+bond_settlement_profit+lead_settlement_profit,"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"arb_enabled":!s.arb_disabled,"lead_enabled":!s.lead_disabled,"scanner_running":self.running,"run_secs":self.active_run_secs(sampled_at),"run_sampled_at":sampled_at,"rebalance":rebalance,"total_opened":s.open.len()+s.settled.len()+s.bonds_open.len()+s.bonds_settled.len()+s.leads_open.len()+s.leads_settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
     }
     pub fn bonding_snapshot(&self) -> Value {
         let s = &self.state;
@@ -1941,6 +2164,7 @@ fn history_matches(row: &Value, filters: &[&str]) -> bool {
     let closed = !row["closed"].is_null();
     let strategy = match row["strategy"].as_str() {
         Some("bond") => "bond",
+        Some("lead") => "lead",
         _ => "arb",
     };
     let state = if closed {
@@ -1955,7 +2179,9 @@ fn history_matches(row: &Value, filters: &[&str]) -> bool {
     } else {
         row["current_net"].as_f64()
     };
-    let strategy_filter = filters.iter().any(|f| matches!(*f, "arb" | "bond"));
+    let strategy_filter = filters
+        .iter()
+        .any(|f| matches!(*f, "arb" | "bond" | "lead"));
     let status_filter = filters
         .iter()
         .any(|f| matches!(*f, "open" | "closed" | "awaiting"));

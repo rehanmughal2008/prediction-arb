@@ -77,10 +77,11 @@ impl Controls {
         &mut self,
         arb_enabled: Option<bool>,
         bond_enabled: Option<bool>,
+        lead_enabled: Option<bool>,
     ) -> Result<()> {
         ensure!(
-            arb_enabled.is_some() || bond_enabled.is_some(),
-            "Specify arb_enabled and/or bond_enabled"
+            arb_enabled.is_some() || bond_enabled.is_some() || lead_enabled.is_some(),
+            "Specify arb_enabled, bond_enabled, and/or lead_enabled"
         );
         let next = self.revision.checked_add(1).context("revision overflow")?;
         if let Some(enabled) = arb_enabled {
@@ -90,6 +91,9 @@ impl Controls {
             let mut policy = self.ledger.bond_policy();
             policy.enabled = enabled;
             self.ledger.set_bond_policy(policy)?;
+        }
+        if let Some(enabled) = lead_enabled {
+            self.ledger.set_lead_enabled(enabled)?;
         }
         self.revision = next;
         Ok(())
