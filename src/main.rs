@@ -366,7 +366,7 @@ fn utc_seconds(s: &str) -> Option<u64> {
 fn strict_exchange_timestamps() -> bool {
     env::var("PRED_REQUIRE_EXCHANGE_TIMESTAMP").is_ok_and(|v| v == "1")
 }
-fn source_fresh(s: &str) -> bool {
+fn source_fresh_within(s: &str, max_age_ms: u128) -> bool {
     let Some(sec) = utc_seconds(s) else {
         return false;
     };
@@ -385,7 +385,13 @@ fn source_fresh(s: &str) -> bool {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    at <= local + 1500 && local <= at + 10_000
+    at <= local + 1500 && local <= at + max_age_ms
+}
+fn source_fresh(s: &str) -> bool {
+    source_fresh_within(s, 10_000)
+}
+fn arb_source_fresh(s: &str) -> bool {
+    source_fresh_within(s, 2_000)
 }
 fn fresh_book(b: &Book, venue: Venue) -> bool {
     b.elapsed <= 1000
@@ -395,7 +401,23 @@ fn fresh_book(b: &Book, venue: Venue) -> bool {
             source_fresh,
         )
 }
+fn arb_fresh_book(b: &Book, venue: Venue) -> bool {
+    b.elapsed <= 1000
+        && b.received.elapsed() <= Duration::from_secs(1)
+        && b.server_time.as_deref().map_or(
+            venue == Venue::Kalshi && !strict_exchange_timestamps(),
+            arb_source_fresh,
+        )
+}
 fn timing(k: &Book, p: &Book) -> bool {
+    k.received
+        .max(p.received)
+        .duration_since(k.received.min(p.received))
+        <= Duration::from_millis(500)
+        && arb_fresh_book(k, Venue::Kalshi)
+        && arb_fresh_book(p, Venue::Poly)
+}
+fn leading_timing(k: &Book, p: &Book) -> bool {
     k.received
         .max(p.received)
         .duration_since(k.received.min(p.received))
@@ -2051,7 +2073,7 @@ impl Scanner {
             let (Some(kb), Some(pb)) = (kb, pb) else {
                 continue;
             };
-            if !timing(kb, pb) {
+            if !leading_timing(kb, pb) {
                 continue;
             }
             let ks = execution::stressed(kb);
