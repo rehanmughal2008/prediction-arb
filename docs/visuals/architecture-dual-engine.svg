@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="340" viewBox="0 0 1000 340">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#101827"/>
+      <stop offset="100%" stop-color="#162c40"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#5e7a96"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#48d6b1"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#80aaff"/>
+    </marker>
+  </defs>
+
+  <rect width="1000" height="340" rx="18" fill="url(#bg)"/>
+
+  <g font-family="system-ui,Segoe UI,sans-serif">
+    <text x="34" y="38" fill="#48d6b1" font-size="12" font-weight="700" letter-spacing="2.5">SYSTEM ARCHITECTURE  •  DUAL-ENGINE PAPER PLATFORM</text>
+    <text x="34" y="65" fill="#f4f7fb" font-size="22" font-weight="700">Discovery, Execution Engines &amp; Unified Telemetry</text>
+  </g>
+
+  <!-- Column 1: Market Feeds & Discovery -->
+  <g font-family="system-ui,Segoe UI,sans-serif">
+    <rect x="30" y="90" width="235" height="68" rx="10" fill="#0d1524" stroke="#2f455c"/>
+    <text x="46" y="114" fill="#80aaff" font-size="13" font-weight="700">Kalshi 15m Series</text>
+    <text x="46" y="133" fill="#9fb2c7" font-size="11.5">KXBTC15M · KXETH15M</text>
+    <text x="46" y="149" fill="#9fb2c7" font-size="11.5">KXSOL15M · KXHYPE15M</text>
+
+    <rect x="30" y="172" width="235" height="72" rx="10" fill="#0d1524" stroke="#48d6b1" stroke-opacity="0.7"/>
+    <text x="46" y="196" fill="#48d6b1" font-size="13" font-weight="700">Polymarket US (5m &amp; 15m)</text>
+    <text x="46" y="215" fill="#9fb2c7" font-size="11.5">Catalog + /v1/search + Direct</text>
+    <text x="46" y="231" fill="#9af0d5" font-size="11.5" font-weight="600">Deterministic Slug Fallback</text>
+
+    <rect x="30" y="258" width="235" height="54" rx="10" fill="#0d1524" stroke="#2f455c"/>
+    <text x="46" y="281" fill="#f4f7fb" font-size="13" font-weight="700">Live Spot Feeds</text>
+    <text x="46" y="299" fill="#9fb2c7" font-size="11.5">Coinbase + Hyperliquid (HYPE)</text>
+  </g>
+
+  <!-- Arrows Col 1 -> Col 2 -->
+  <path d="M 265 124 L 316 142" stroke="#80aaff" stroke-width="2" fill="none" marker-end="url(#arrowBlue)"/>
+  <path d="M 265 198 L 316 158" stroke="#80aaff" stroke-width="2" fill="none" marker-end="url(#arrowBlue)"/>
+  <path d="M 265 216 L 316 244" stroke="#48d6b1" stroke-width="2" fill="none" marker-end="url(#arrowTeal)"/>
+  <path d="M 265 284 L 316 266" stroke="#48d6b1" stroke-width="2" fill="none" marker-end="url(#arrowTeal)"/>
+
+  <!-- Column 2: Dual Engines -->
+  <g font-family="system-ui,Segoe UI,sans-serif">
+    <rect x="324" y="96" width="308" height="104" rx="12" fill="#111d30" stroke="#80aaff" stroke-width="1.5"/>
+    <rect x="340" y="109" width="110" height="20" rx="5" fill="#1d3557"/>
+    <text x="350" y="123" fill="#a8c4ff" font-size="10.5" font-weight="700">ENGINE 1 · 15M ARB</text>
+    <text x="340" y="148" fill="#f4f7fb" font-size="14" font-weight="700">Cross-Venue Arbitrage</text>
+    <text x="340" y="168" fill="#b9c9db" font-size="11.5">• Schema-3 CF Benchmarks RTI parity</text>
+    <text x="340" y="185" fill="#b9c9db" font-size="11.5">• 2-step confirm (+1s), downsizing, $0.005 reserve</text>
+
+    <rect x="324" y="212" width="308" height="100" rx="12" fill="#102527" stroke="#48d6b1" stroke-width="1.5"/>
+    <rect x="340" y="225" width="136" height="20" rx="5" fill="#1b433b"/>
+    <text x="350" y="239" fill="#9af0d5" font-size="10.5" font-weight="700">ENGINE 2 · 5M BONDING</text>
+    <text x="340" y="264" fill="#f4f7fb" font-size="14" font-weight="700">Late-Window TWAP Bonding</text>
+    <text x="340" y="284" fill="#b9c9db" font-size="11.5">• Final 60s window · 10+ bps spot floor</text>
+    <text x="340" y="301" fill="#b9c9db" font-size="11.5">• 10s partial-catalog retry · PM cash cap</text>
+  </g>
+
+  <!-- Arrows Col 2 -> Col 3 -->
+  <path d="M 632 148 L 686 148" stroke="#5e7a96" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M 632 256 L 686 176" stroke="#5e7a96" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+  <path d="M 632 268 L 686 258" stroke="#48d6b1" stroke-width="2" fill="none" marker-end="url(#arrowTeal)"/>
+
+  <!-- Column 3: Storage, Dashboard & Research -->
+  <g font-family="system-ui,Segoe UI,sans-serif">
+    <rect x="694" y="96" width="276" height="114" rx="12" fill="#0d1524" stroke="#2f455c"/>
+    <text x="710" y="121" fill="#f4f7fb" font-size="14" font-weight="700">Unified Ledger &amp; Dashboard</text>
+    <text x="710" y="142" fill="#9fb2c7" font-size="11.5">• paper-trades-v2.jsonl (Arb + 5m Bonds)</text>
+    <text x="710" y="160" fill="#9fb2c7" font-size="11.5">• Strategy filter &amp; paginated history</text>
+    <text x="710" y="178" fill="#9fb2c7" font-size="11.5">• SQLite WAL (research-logs.db)</text>
+    <text x="710" y="196" fill="#9fb2c7" font-size="11.5">• Rotating telemetry (25 MiB / 24h gzip)</text>
+
+    <rect x="694" y="222" width="276" height="90" rx="12" fill="#0d1524" stroke="#48d6b1" stroke-opacity="0.55"/>
+    <text x="710" y="246" fill="#48d6b1" font-size="13.5" font-weight="700">Offline Backtester &amp; Paper</text>
+    <text x="710" y="266" fill="#9fb2c7" font-size="11.5">• scripts/backtest-bonds.cjs (0.6s cached)</text>
+    <text x="710" y="284" fill="#9fb2c7" font-size="11.5">• Zero look-ahead 1m candle calibration</text>
+    <text x="710" y="302" fill="#9fb2c7" font-size="11.5">• docs/prediction-arb-research-paper.tex</text>
+  </g>
+</svg>

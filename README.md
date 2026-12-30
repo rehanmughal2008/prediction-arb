@@ -1,46 +1,45 @@
 <p align="center"><img src="docs/visuals/banner.svg" alt="Prediction Arb — cross-venue paper trading research" width="100%"></p>
 
-<p align="center"><strong>Market microstructure · Execution research · Portfolio simulation</strong></p>
-<p align="center"><code>Rust</code> &nbsp; <code>v0.2.9</code> &nbsp; <code>BTC · ETH · SOL · HYPE</code> &nbsp; <code>SQLite</code> &nbsp; <code>Paper trading only</code></p>
+<p align="center"><strong>Market microstructure · Cross-venue 15m arbitrage · 5m TWAP bonding · Portfolio simulation</strong></p>
+<p align="center"><code>Rust</code> &nbsp; <code>v0.2.10</code> &nbsp; <code>BTC · ETH · SOL · HYPE</code> &nbsp; <code>15m Arb + 5m Bonding</code> &nbsp; <code>SQLite WAL</code> &nbsp; <code>Paper trading only</code></p>
 
 ## Overview
 
-Prediction Arb is a local quantitative research platform comparing 15-minute directional contracts on Kalshi and Polymarket US. It combines fee-aware opportunity discovery, staged quote verification, a virtual portfolio and persistent research telemetry.
+Prediction Arb is a local quantitative research platform for short-horizon cryptocurrency prediction markets across **Kalshi** (15-minute) and **Polymarket US** (5-minute and 15-minute). It combines fee-aware cross-venue arbitrage discovery, late-window 5-minute TWAP bonding, a unified paper portfolio, persistent SQLite/JSONL telemetry, and a zero-look-ahead historical backtester.
+
+<p align="center"><img src="docs/visuals/architecture-dual-engine.svg" alt="Dual-engine architecture — 15m arbitrage and 5m TWAP bonding" width="100%"></p>
 
 | Market research | Paper portfolio | Infrastructure |
 | :--- | :--- | :--- |
-| 4 24/7 crypto markets (BTC, ETH, SOL, HYPE) | Independent venue balances | Adaptive 5–10s polling (core-scoped) |
-| Complementary pricing & depth-aware fees | Configurable 3% take-profit | Bundled SQLite WAL research DB |
-| Exact settlement-rule matching | Verified binary settlement | Rotating telemetry archives |
-| One-hour price charts | Paginated trade history | API usage and latency metrics |
+| 4 24/7 crypto markets (BTC, ETH, SOL, HYPE) | Unified ledger for 15m Arb + 5m Bonds | Adaptive 5–10s polling (core-scoped) |
+| Complementary pricing & depth-aware fees | Strategy filter & paginated trade history | Direct Polymarket US slug fallback |
+| Exact CF Benchmarks RTI rule matching | Configurable take-profit & PM cash cap | Bundled SQLite WAL + rotating gzip logs |
+| 7-day zero-look-ahead bonding backtester | Verified official binary settlement | API usage, latency & bonding telemetry |
 
-## How it works
+## Recent Updates & Research Findings
 
-```mermaid
-flowchart TD
-    K[Kalshi] --> S[Market discovery]
-    P[Polymarket US] --> S
-    S --> M[Match rules, window and target]
-    M --> Q[Fresh books and net profit]
-    Q --> V{Eligible opportunity?}
-    V -->|No| S
-    V -->|Yes| C["+1s: confirm"]
-    C --> E["+2s: final quote"]
-    E --> L[Simulated fill if all checks pass]
-    L --> J[Durable paper journal]
-    J --> D[Local dashboard]
-    L --> X[Take-profit or verified settlement]
-    X --> J
-```
+- **5-Minute Late-Window TWAP Bonding (`60s` window, `10+ bps` floor)**: Added Polymarket US 5m late-window bonding calibrated against **8,064 settled contracts** (`scripts/backtest-bonds.cjs`). Because CF Benchmarks RTI settles on the final 60-second simple average, entering at `T-60s` with a `10+ bps` spot lead achieved **99.85% directional survival** (`3,424W / 5L`, `98.5c` fee-adjusted Max Ask) and **100.00%** at `15+ bps` (`2,134W / 0L`). Full methodology and derivations are in [`docs/prediction-arb-research-paper.tex`](docs/prediction-arb-research-paper.tex).
+- **Direct Polymarket US Slug Fallback & Partial-Catalog Retry**: Fixed rollover `MISSING_CATALOG` dropouts (up to 4m 35s on HYPE) by falling back to deterministic `GET /v1/market/slug/{slug}` lookups in `src/markets.rs` for both 15m and 5m markets, plus a 10-second retry in `src/main.rs` whenever fewer than 4 active 5m contracts are cached.
+- **Unified Paper Trades Table with Strategy Filter**: Merged 5m bonding trades into the main Paper Trades table and paginated history with a **Strategy** filter (`Arbitrage` / `5m Bonding`), backed by 22 dashboard unit tests (`tests/dashboard-filters.test.cjs`).
+- **15-Minute Arbitrage Execution Refinements**: Relaxed overly rigid recheck attrition by allowing quantity downsizing (`1..=max_qty`), 2-observation confirmation (`t=0` + `1s`), and a `$0.005/pair` safety reserve (`PAIR_RESERVE = 5_000`).
+- **Fast Standalone Historical Backtester**: Added `scripts/backtest-bonds.cjs` (Node, zero dependencies) with zero-look-ahead 1m candle open lookups, parallel HTTP fetching, and local disk caching (`0.6s` for cached 7-day sweeps).
+
+<p align="center"><img src="docs/visuals/bonding-calibration-7d.svg" alt="7-day zero-look-ahead 5m bonding calibration — 60s TWAP vs 120s" width="100%"></p>
 
 ## Quick start
 
 ```powershell
+# Build and launch the live scanner + local dashboard
 cargo build --release --locked
 cargo run --release -- --dashboard
 ```
 
-Open **http://127.0.0.1:8788**. Use `cargo run --release -- --diagnose` to check live market connectivity without creating trades.
+Open **http://127.0.0.1:8788**. Use `cargo run --release -- --diagnose` for read-only live connectivity checks, or run the standalone 5-minute bonding backtester:
+
+```powershell
+# 7-day zero-look-ahead calibration (cached after first run)
+node scripts/backtest-bonds.cjs --hours=168 --window=60 --min-move-bps=10
+```
 
 > [!IMPORTANT]
 > Research and paper trading only. Simulated fills are not actual executions, and results do not establish real-world profitability.
@@ -56,7 +55,7 @@ Stop any older dashboard (Ctrl+C), then run:
     cargo build --release --locked
     .\target\release\prediction-arb.exe --dashboard
 
-Alternatively double-click Start Dashboard.cmd after building. The dashboard listens only on http://127.0.0.1:8788.
+Alternatively double-click `start.cmd` after building. The dashboard listens only on http://127.0.0.1:8788.
 
 - --dashboard: scanner and dashboard (also the default with no arguments).
 - --dashboard-only: display saved simulation without fetching books or settling positions.

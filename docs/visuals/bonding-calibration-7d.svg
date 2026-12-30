@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="420" viewBox="0 0 1000 420">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#101827"/>
+      <stop offset="100%" stop-color="#162c40"/>
+    </linearGradient>
+    <linearGradient id="sweet" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#48d6b1" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#48d6b1" stop-opacity="0.03"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1000" height="420" rx="18" fill="url(#bg)"/>
+
+  <!-- Header -->
+  <g font-family="system-ui,Segoe UI,sans-serif">
+    <text x="36" y="40" fill="#48d6b1" font-size="12" font-weight="700" letter-spacing="2.5">7-DAY ZERO-LOOK-AHEAD CALIBRATION  •  8,064 SETTLED 5M CONTRACTS</text>
+    <text x="36" y="68" fill="#f4f7fb" font-size="24" font-weight="700">60s TWAP Window vs. 120s Window — Directional Survival</text>
+    <text x="36" y="89" fill="#9fb2c7" font-size="13">Dec 23–30, 2026  •  BTC, ETH, SOL, HYPE  •  Spot-only survival (exact PM taker fees)</text>
+  </g>
+
+  <!-- Left Panel: Win Rate vs Min Move (bps) -->
+  <rect x="30" y="108" width="560" height="282" rx="12" fill="#0c1320" fill-opacity="0.65" stroke="#25364a"/>
+
+  <g font-family="system-ui,Segoe UI,sans-serif">
+    <text x="50" y="133" fill="#e5eef8" font-size="14" font-weight="700">Win Rate (%) by Minimum Spot Move (bps)</text>
+    <!-- Legend -->
+    <circle cx="388" cy="128" r="5" fill="#48d6b1"/>
+    <text x="399" y="132" fill="#b9c9db" font-size="12">T-60s (TWAP)</text>
+    <circle cx="496" cy="128" r="5" fill="#80aaff"/>
+    <text x="507" y="132" fill="#b9c9db" font-size="12">T-120s</text>
+  </g>
+
+  <!-- Sweet spot highlight (10-15 bps: x=260 to x=350) -->
+  <rect x="242" y="150" width="124" height="190" rx="6" fill="url(#sweet)" stroke="#48d6b1" stroke-opacity="0.35" stroke-dasharray="4 3"/>
+  <text x="304" y="165" text-anchor="middle" fill="#48d6b1" font-family="system-ui,Segoe UI,sans-serif" font-size="10.5" font-weight="700">LIVE FLOOR (10+ bps)</text>
+
+  <!-- Horizontal Grid: y=155 (100%), y=202.5 (95%), y=250 (90%), y=297.5 (85%), y=345 (80%) -->
+  <!-- Formula: y = 155 + (100 - pct) * 9.5 -->
+  <g stroke="#243447" stroke-width="1">
+    <line x1="86" y1="155" x2="564" y2="155"/>
+    <line x1="86" y1="202.5" x2="564" y2="202.5"/>
+    <line x1="86" y1="250" x2="564" y2="250"/>
+    <line x1="86" y1="297.5" x2="564" y2="297.5"/>
+    <line x1="86" y1="345" x2="564" y2="345"/>
+  </g>
+
+  <g font-family="system-ui,Segoe UI,sans-serif" font-size="11" fill="#8fa3b8" text-anchor="end">
+    <text x="78" y="159">100%</text>
+    <text x="78" y="206">95%</text>
+    <text x="78" y="254">90%</text>
+    <text x="78" y="301">85%</text>
+    <text x="78" y="349">80%</text>
+  </g>
+
+  <!-- X-axis positions: 0->104, 5->190, 10->276, 15->362, 25->448, 40->534 -->
+  <g font-family="system-ui,Segoe UI,sans-serif" font-size="11.5" fill="#9fb2c7" text-anchor="middle">
+    <text x="104" y="368">0</text>
+    <text x="190" y="368">5</text>
+    <text x="276" y="368" fill="#48d6b1" font-weight="700">10</text>
+    <text x="362" y="368" fill="#48d6b1" font-weight="700">15</text>
+    <text x="448" y="368">25</text>
+    <text x="534" y="368">40 bps</text>
+  </g>
+
+  <!-- T-120s curve: 83.05->316.0, 92.13->229.8, 96.85->184.9, 98.69->167.4, 99.31->161.6, 99.37->161.0 -->
+  <polyline fill="none" stroke="#80aaff" stroke-width="3" stroke-linejoin="round"
+    points="104,316.0 190,229.8 276,184.9 362,167.4 448,161.6 534,161.0"/>
+  <g fill="#80aaff">
+    <circle cx="104" cy="316.0" r="4.5"/>
+    <circle cx="190" cy="229.8" r="4.5"/>
+    <circle cx="276" cy="184.9" r="4.5"/>
+    <circle cx="362" cy="167.4" r="4.5"/>
+    <circle cx="448" cy="161.6" r="4.5"/>
+    <circle cx="534" cy="161.0" r="4.5"/>
+  </g>
+
+  <!-- T-60s curve: 91.80->232.9, 98.84->166.0, 99.85->156.4, 100.0->155.0, 100.0->155.0, 100.0->155.0 -->
+  <polyline fill="none" stroke="#48d6b1" stroke-width="3.5" stroke-linejoin="round"
+    points="104,232.9 190,166.0 276,156.4 362,155.0 448,155.0 534,155.0"/>
+  <g fill="#48d6b1">
+    <circle cx="104" cy="232.9" r="5"/>
+    <circle cx="190" cy="166.0" r="5"/>
+    <circle cx="276" cy="156.4" r="5.5" stroke="#101827" stroke-width="1.5"/>
+    <circle cx="362" cy="155.0" r="5.5" stroke="#101827" stroke-width="1.5"/>
+    <circle cx="448" cy="155.0" r="5"/>
+    <circle cx="534" cy="155.0" r="5"/>
+  </g>
+
+  <!-- Callout value labels -->
+  <g font-family="system-ui,Segoe UI,sans-serif" font-size="10.5" font-weight="600">
+    <text x="108" y="224" fill="#48d6b1">91.8%</text>
+    <text x="190" y="156" text-anchor="middle" fill="#48d6b1">98.8%</text>
+    <text x="276" y="148" text-anchor="middle" fill="#9af0d5">99.85%</text>
+    <text x="362" y="148" text-anchor="middle" fill="#9af0d5">100%</text>
+    <text x="108" y="331" fill="#80aaff">83.1%</text>
+    <text x="196" y="242" fill="#80aaff">92.1%</text>
+    <text x="276" y="201" text-anchor="middle" fill="#80aaff">96.9%</text>
+    <text x="362" y="184" text-anchor="middle" fill="#80aaff">98.7%</text>
+  </g>
+
+  <!-- Right Panel: Per-Asset Comparison -->
+  <rect x="608" y="108" width="362" height="282" rx="12" fill="#0c1320" fill-opacity="0.65" stroke="#25364a"/>
+
+  <g font-family="system-ui,Segoe UI,sans-serif">
+    <text x="628" y="133" fill="#e5eef8" font-size="14" font-weight="700">Per-Asset Survival &amp; Max Ask</text>
+    <text x="628" y="151" fill="#8fa3b8" font-size="11.5">T-60s @ 10 bps (teal) vs. T-120s @ 15 bps (blue)</text>
+
+    <!-- Column headers -->
+    <text x="628" y="177" fill="#7c93ab" font-size="11" font-weight="700">ASSET</text>
+    <text x="692" y="177" fill="#48d6b1" font-size="11" font-weight="700">T-60s (10 bps)</text>
+    <text x="832" y="177" fill="#80aaff" font-size="11" font-weight="700">T-120s (15 bps)</text>
+    <line x1="628" y1="184" x2="950" y2="184" stroke="#243447"/>
+
+    <!-- BTC -->
+    <text x="628" y="211" fill="#f4f7fb" font-size="13" font-weight="700">BTC</text>
+    <rect x="692" y="197" width="112" height="20" rx="5" fill="#183a34"/>
+    <text x="700" y="211" fill="#9af0d5" font-size="11.5" font-weight="600">100.0% · 98.5¢</text>
+    <rect x="832" y="197" width="112" height="20" rx="5" fill="#1b2c47"/>
+    <text x="840" y="211" fill="#a8c4ff" font-size="11.5" font-weight="600">98.7% · 97.5¢</text>
+
+    <!-- ETH -->
+    <text x="628" y="249" fill="#f4f7fb" font-size="13" font-weight="700">ETH</text>
+    <rect x="692" y="235" width="112" height="20" rx="5" fill="#183a34"/>
+    <text x="700" y="249" fill="#9af0d5" font-size="11.5" font-weight="600">99.6% · 98.5¢</text>
+    <rect x="832" y="235" width="112" height="20" rx="5" fill="#1b2c47"/>
+    <text x="840" y="249" fill="#a8c4ff" font-size="11.5" font-weight="600">99.3% · 98.0¢</text>
+
+    <!-- SOL -->
+    <text x="628" y="287" fill="#f4f7fb" font-size="13" font-weight="700">SOL</text>
+    <rect x="692" y="273" width="112" height="20" rx="5" fill="#183a34"/>
+    <text x="700" y="287" fill="#9af0d5" font-size="11.5" font-weight="600">100.0% · 98.5¢</text>
+    <rect x="832" y="273" width="112" height="20" rx="5" fill="#1b2c47"/>
+    <text x="840" y="287" fill="#a8c4ff" font-size="11.5" font-weight="600">100.0% · 98.5¢</text>
+
+    <!-- HYPE -->
+    <text x="628" y="325" fill="#f4f7fb" font-size="13" font-weight="700">HYPE</text>
+    <rect x="692" y="311" width="112" height="20" rx="5" fill="#183a34"/>
+    <text x="700" y="325" fill="#9af0d5" font-size="11.5" font-weight="600">99.8% · 98.5¢</text>
+    <rect x="832" y="311" width="112" height="20" rx="5" fill="#442525" stroke="#ef4444" stroke-opacity="0.5"/>
+    <text x="840" y="325" fill="#fca5a5" font-size="11.5" font-weight="600">97.2% · 96.0¢</text>
+
+    <!-- Takeaway footer -->
+    <rect x="628" y="345" width="322" height="32" rx="6" fill="#132235"/>
+    <text x="638" y="365" fill="#b9c9db" font-size="11">HYPE caused 15/23 losses at 120s — 60s TWAP cuts it to 2/999.</text>
+  </g>
+</svg>
