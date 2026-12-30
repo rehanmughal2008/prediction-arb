@@ -1221,7 +1221,10 @@ mod tests {
         assert!(kalshi_market(&k(Asset::Btc, start + 900), Asset::Eth, now).is_none());
         assert!(kalshi_market(&k(Asset::Btc, start + 900), Asset::Btc, start + 900).is_none());
         assert!(poly_market(&p("eth", start, start + 900, 100000.25), now).is_some());
-        assert!(poly_market(&p("sol", start, start + 900, 100000.25), now).is_none());
+        assert!(poly_market(&p("sol", start, start + 900, 100000.25), now).is_some());
+        assert!(poly_market(&p("xrp", start, start + 900, 100000.25), now).is_some());
+        assert!(poly_market(&p("bnb", start, start + 900, 100000.25), now).is_some());
+        assert!(poly_market(&p("doge", start, start + 900, 100000.25), now).is_none());
         assert!(poly_market(&p("btc", start, start + 300, 100000.25), now).is_none());
         assert!(poly_market(&p("btc", start, start + 3600, 100000.25), now).is_none());
         assert!(poly_market(&p("btc", start + 900, start + 1800, 100000.25), now).is_none());
