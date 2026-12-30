@@ -1521,6 +1521,9 @@ impl Ledger {
     pub fn open_lead(&mut self, trade: LeadTrade) -> Result<()> {
         self.commit(Event::LeadOpen { trade })
     }
+    pub fn open_leads(&self) -> Vec<LeadTrade> {
+        self.state.leads_open.clone()
+    }
     pub fn open_leads_due(&self, time: u64) -> Vec<LeadTrade> {
         self.state
             .leads_open
@@ -1540,6 +1543,7 @@ impl Ledger {
             time,
             outcome_yes,
         })?;
+        self.live_marks.remove(key);
         Ok(self.state.leads_settled.last().cloned())
     }
     pub fn take_profit_close(
@@ -1666,7 +1670,12 @@ impl Ledger {
             format!("Lead ({}) -> {v} {side} @ {avg_cents:.1}c (+{gap_cents:.1}c lag)", l.lead_source)
         };
         open.extend(s.leads_open.iter().map(|l| {
-            json!({"strategy":"lead","asset":l.asset,"route":lead_route(l),"opened":l.opened,"matures":l.matures,"closed":Value::Null,"qty":l.qty,"cost":usd(l.cost),"fees":usd(l.fee),"reserve":0.0,"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(l.est_net()),"current_net":Value::Null,"current_return_pct":Value::Null,"settlement_source":Value::Null,"awaiting_settlement":now>=l.window_start+900,"won":Value::Null})
+            let mark = self
+                .live_marks
+                .get(&l.key)
+                .filter(|(at, _)| now < l.window_start + 900 && now.saturating_sub(*at) < MARK_TTL)
+                .map(|(_, n)| usdi(*n));
+            json!({"strategy":"lead","asset":l.asset,"route":lead_route(l),"opened":l.opened,"matures":l.matures,"closed":Value::Null,"qty":l.qty,"cost":usd(l.cost),"fees":usd(l.fee),"reserve":0.0,"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(l.est_net()),"current_net":mark,"current_return_pct":mark.map(|n| n / usd(l.total()) * 100.0),"settlement_source":Value::Null,"awaiting_settlement":now>=l.window_start+900,"won":Value::Null})
         }));
         let mut settled: Vec<Value> = s
             .settled

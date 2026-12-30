@@ -130,6 +130,8 @@ function ensureTrade(trades, key, meta = {}) {
       liveTargetPct: null,
       committedMicro: null,
       qty: null,
+      kalshiSideYes: null,
+      polySideYes: null,
       entryEstNetMicro: null,
       marks: [],
       _markTs: new Set(),
@@ -151,6 +153,12 @@ function ensureTrade(trades, key, meta = {}) {
   }
   if (Number.isFinite(meta.qty) && meta.qty > 0) {
     t.qty = meta.qty;
+  }
+  if (typeof meta.kalshiSideYes === 'boolean') {
+    t.kalshiSideYes = meta.kalshiSideYes;
+  }
+  if (typeof meta.polySideYes === 'boolean') {
+    t.polySideYes = meta.polySideYes;
   }
   if (Number.isFinite(meta.entryEstNetMicro)) {
     t.entryEstNetMicro = meta.entryEstNetMicro;
@@ -327,6 +335,8 @@ function ingestPaperJournalIfUnlocked(root, state) {
           asset: tr.asset,
           opened: tr.opened,
           qty: tr.qty,
+          kalshiSideYes: tr.kalshi_side_yes,
+          polySideYes: tr.poly_side_yes,
           committedMicro: committed,
           entryEstNetMicro: estNet,
         });
@@ -345,9 +355,23 @@ function ingestPaperJournalIfUnlocked(root, state) {
       } else if (ev.kind === 'settle' && ev.key) {
         const t = state.trades.get(ev.key);
         if (t) {
+          let liveNetMicro = null;
+          if (
+            Number.isFinite(t.qty) &&
+            Number.isFinite(t.committedMicro) &&
+            typeof t.kalshiSideYes === 'boolean' &&
+            typeof t.polySideYes === 'boolean' &&
+            typeof ev.kalshi_yes === 'boolean' &&
+            typeof ev.poly_yes === 'boolean'
+          ) {
+            const kp = ev.kalshi_yes === t.kalshiSideYes ? t.qty * ONE : 0;
+            const pp = ev.poly_yes === t.polySideYes ? t.qty * ONE : 0;
+            liveNetMicro = kp + pp - t.committedMicro;
+          }
           ensureTrade(state.trades, ev.key, {
             closed: ev.time,
             liveSource: 'VENUE_RESULTS',
+            liveNetMicro,
           });
         }
       }

@@ -1130,6 +1130,29 @@ impl Scanner {
                 }
             }
         }
+        // Mark open cross-venue leading trades against their live venue bids.
+        for l in guard.ledger.open_leads() {
+            if let Some((_, b)) = books
+                .iter()
+                .find(|(m, _)| m.venue == l.venue && m.id == l.market_id)
+            {
+                if !fresh_book(b, l.venue) {
+                    audit.push("marks",json!({"trade_key":l.key,"asset":l.asset,"status":"FRESHNESS_REJECTED","seconds_remaining":l.window_start.saturating_add(900).saturating_sub(now())}));
+                    continue;
+                }
+                let opp = if l.side_yes { &b.no } else { &b.yes };
+                if opp.is_empty() {
+                    audit.push("marks",json!({"trade_key":l.key,"asset":l.asset,"status":"INSUFFICIENT_EXIT_LIQUIDITY","net_micro":Value::Null,"exit_levels":0}));
+                    continue;
+                }
+                let adj = execution::adjust(opp);
+                if let Some(exit) = markets::exit_quote(&adj, l.qty, l.venue, l.kmult) {
+                    let current_net = exit.net() - i128::from(l.total());
+                    guard.ledger.update_mark(l.key.clone(), current_net);
+                    audit.push("marks",json!({"trade_key":l.key,"asset":l.asset,"status":"MARKED","seconds_remaining":l.window_start.saturating_add(900).saturating_sub(now()),"net_micro":current_net,"committed_micro":l.total(),"return_pct":current_net as f64/l.total() as f64*100.0,"exit_gross":exit.gross,"exit_fee":exit.fee}));
+                }
+            }
+        }
         // Ensure an unavailable market never appears as a zero-valued mark.
         for t in guard.ledger.open_trades() {
             if !audit.value["marks"]
@@ -1137,6 +1160,14 @@ impl Scanner {
                 .is_some_and(|a| a.iter().any(|m| m["trade_key"] == t.key))
             {
                 audit.push("marks",json!({"trade_key":t.key,"asset":t.asset,"status":"BOOK_OR_DEPTH_UNAVAILABLE","seconds_remaining":t.window_start.saturating_add(900).saturating_sub(now()),"net_micro":Value::Null}));
+            }
+        }
+        for l in guard.ledger.open_leads() {
+            if !audit.value["marks"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|m| m["trade_key"] == l.key))
+            {
+                audit.push("marks",json!({"trade_key":l.key,"asset":l.asset,"status":"BOOK_OR_DEPTH_UNAVAILABLE","seconds_remaining":l.window_start.saturating_add(900).saturating_sub(now()),"net_micro":Value::Null}));
             }
         }
         for pair in &self.pairs {

@@ -844,7 +844,7 @@ $('execution-info').textContent='Unhedged arb contracts '+(stats.unhedged??0)+' 
 }else{
  pnlEl.textContent='—';pnlEl.className='';
  const subtotal=markedOpen.reduce((s,t)=>s+t.current_net,0);
- pnlSub.textContent=markedOpen.length+'/'+openRows.length+' priced · '+unpriced+' unpriced'+(markedOpen.length?' · Priced subtotal '+usdPrecise(subtotal):'');
+ pnlSub.textContent=markedOpen.length+'/'+openRows.length+' priced · '+unpriced+' unpriced'+(markedOpen.length?' · Priced subtotal '+usdPrecise(subtotal):'')+' · Locked '+usd(p.locked);
   }
   $('kalshi-cash').textContent=usdPrecise(p.kalshi_cash);$('poly-cash').textContent=usdPrecise(p.poly_cash);
   const halfStart=p.starting>0?p.starting/2:0;
@@ -927,7 +927,7 @@ function renderPaperRows(tb,trades,emptyMessage){
     trades.forEach(t=>{
       const tr=el('tr','');
       const isBond=t.strategy==='bond',isLead=t.strategy==='lead',isSingle=isBond||isLead;
-      const cur=t.closed==null?(isSingle?'—':(Number.isFinite(t.current_net)?usdPrecise(t.current_net)+' ('+pct(t.current_return_pct)+')':'Waiting')):'—';
+      const cur=t.closed==null?(Number.isFinite(t.current_net)?usdPrecise(t.current_net)+' ('+pct(t.current_return_pct)+')':(isBond?'—':'Waiting')):'—';
       const status=t.closed==null?(t.awaiting_settlement?(isBond?'AWAITING POLYMARKET RESULT':isLead?'AWAITING VENUE RESULT':'AWAITING EXCHANGE RESULTS'):'OPEN - matures '+new Date(t.matures*1000).toLocaleTimeString()):(isBond?((t.won?'BOND WON ':'BOND LOST ')+pct(t.return_pct)+' - '+new Date(t.closed*1000).toLocaleString()):isLead?((t.won?'LEAD WON ':'LEAD LOST ')+pct(t.return_pct)+' - '+new Date(t.closed*1000).toLocaleString()):((t.settlement_source==='TAKE_PROFIT'?'TAKE PROFIT '+pct(t.return_pct)+' | target '+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees):(t.settlement_source||'VENUE RESULTS'))+' - '+new Date(t.closed*1000).toLocaleString()));
       [new Date(t.opened*1000).toLocaleString(),t.asset+' | '+t.route+(t.execution?' · Filled K/P '+t.execution.filled.join('/')+(t.closed==null?' · Held '+t.execution.left.join('/'):''):''),t.qty,usdPrecise(t.cost),usdPrecise(t.fees),usdPrecise(t.reserve),cur,usdPrecise(t.payout),t.closed==null?(Number.isFinite(t.estimated_net)?(isSingle?'If won ':'If aligned ')+usdPrecise(t.estimated_net):'—'):usdPrecise(t.net),status].forEach((v,i)=>{
         const td=el('td',v);
