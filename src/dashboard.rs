@@ -169,9 +169,18 @@ fn paper_history_query(line: &str) -> Option<(usize, Vec<&str>)> {
                 } else {
                     value.split(',').collect()
                 };
-                if f.len() > 5
+                if f.len() > 7
                     || f.iter().any(|v| {
-                        !matches!(*v, "open" | "closed" | "awaiting" | "positive" | "negative")
+                        !matches!(
+                            *v,
+                            "open"
+                                | "closed"
+                                | "awaiting"
+                                | "positive"
+                                | "negative"
+                                | "arb"
+                                | "bond"
+                        )
                     })
                 {
                     return None;

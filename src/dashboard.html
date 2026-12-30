@@ -95,6 +95,10 @@
     <label class="paper-filter-option"><input type="checkbox" data-paper-filter="positive">Positive <span class="filter-count" id="filter-positive-count">0</span></label>
     <label class="paper-filter-option"><input type="checkbox" data-paper-filter="negative">Negative <span class="filter-count" id="filter-negative-count">0</span></label>
   </fieldset>
+  <fieldset class="paper-filter-group"><legend>Strategy</legend>
+    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="arb">Arbitrage <span class="filter-count" id="filter-arb-count">0</span></label>
+    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="bond">5m Bonding <span class="filter-count" id="filter-bond-count">0</span></label>
+  </fieldset>
   <button type="button" class="paper-filter-clear" id="paper-filter-clear" disabled>Clear filters</button>
 </div>
 <p class="small paper-filter-note">Shows the latest 10 matching closed trades plus all matching open and awaiting-results trades. Profit filters use current exit estimates or realized net; unavailable or zero P/L is excluded.</p><div class="scroll"><table class="paper-table"><thead><tr><th>Opened</th><th>Asset / route</th><th>Pairs</th><th>Cost</th><th>Fees</th><th>Reserve</th><th>Current profit</th><th>Net proceeds</th><th>Entry estimate / Realized net</th><th>Status</th></tr></thead><tbody id="paper-trades"></tbody></table></div>
@@ -114,7 +118,7 @@
 </div>
 </section>
 <section class="panel"><div class="paper-heading"><h2>Polymarket 5m late-window bonding (Main balance)</h2><span class="tag" id="bond-status">Paper only · Main PM cash</span></div>
-<div class="controls"><label class="small"><input id="bond-enabled" type="checkbox" style="width:auto"> Enable bonding</label><label class="small">Final window (s)<br><input id="bond-window" type="number" min="10" max="120" step="5" value="45" style="width:82px"></label><label class="small">Min price (¢)<br><input id="bond-min" type="number" min="80" max="99" step="0.5" value="93" style="width:78px"></label><label class="small">Max price (¢)<br><input id="bond-max" type="number" min="80" max="99" step="0.5" value="98" style="width:78px"></label><label class="small">Min move (%)<br><input id="bond-move" type="number" min="0" max="5" step="0.05" value="0.25" style="width:78px"></label><label class="small">PM cash cap (%)<br><input id="bond-stake" type="number" min="1" max="80" step="1" value="25" style="width:78px"></label><button id="bond-save">Save bonding</button><span id="bond-message" class="small" role="status"></span></div>
+<div class="controls"><label class="small"><input id="bond-enabled" type="checkbox" style="width:auto"> Enable bonding</label><label class="small">Final window (s)<br><input id="bond-window" type="number" min="10" max="120" step="5" value="60" style="width:82px"></label><label class="small">Min price (¢)<br><input id="bond-min" type="number" min="80" max="99" step="0.5" value="93" style="width:78px"></label><label class="small">Max price (¢)<br><input id="bond-max" type="number" min="80" max="99" step="0.5" value="98" style="width:78px"></label><label class="small">Min move (%)<br><input id="bond-move" type="number" min="0" max="5" step="0.01" value="0.10" style="width:78px"></label><label class="small">PM cash cap (%)<br><input id="bond-stake" type="number" min="1" max="80" step="1" value="25" style="width:78px"></label><button id="bond-save">Save bonding</button><span id="bond-message" class="small" role="status"></span></div>
 <p class="small">Runs on the main paper ledger (<code>paper-trades-v2.jsonl</code>) using only Polymarket US 5-minute crypto markets in the final seconds (stopping 5s before expiry) when live spot clears the breakeven strike. Capped at the configured % of Polymarket virtual cash so the rest remains reserved for cross-venue arbitrage.</p>
 <div class="grid paper-grid">
 <div class="panel"><div class="label">Main PM cash (free)</div><strong id="bond-pm-cash">-</strong><span class="small" id="bond-arb-reserve">Arb reserve: -</span></div>
@@ -123,7 +127,7 @@
 <div class="panel"><div class="label">Bonding realized P&amp;L</div><strong id="bond-profit">-</strong><span class="small">Credited to main PM cash</span></div>
 <div class="panel"><div class="label">Win / Loss</div><strong id="bond-wl">0W / 0L</strong><span class="small" id="bond-wr">Win rate: -</span></div>
 </div>
-<div class="scroll" style="margin-top:12px"><table class="paper-table"><thead><tr><th>Opened</th><th>Market</th><th>Asset</th><th>Side</th><th>Entry ¢</th><th>Move vs strike</th><th>Time left</th><th>Qty</th><th>Cost + Fee</th><th>Est. / Realized net</th><th>Status</th></tr></thead><tbody id="bond-rows"></tbody></table></div>
+<p class="small" style="margin-top:10px">Opened and settled 5m bonding trades appear in the Paper Trades table above (use the <strong>5m Bonding</strong> strategy filter to isolate them).</p>
 </section>
 <section class="panel"><h2>API usage</h2><p class="small">Actual HTTP attempts since program start; includes retries and settlement requests. Cooldown and last success sampled on scans.</p><div class="scroll"><table><thead><tr><th>Venue</th><th>Last 60s</th><th>Total</th><th>OK / Failed</th><th>429</th><th>Retries / Cache rejected</th><th>Avg / Peak ms</th><th>Cooldown</th><th>Last success</th></tr></thead><tbody id="api-usage"></tbody></table></div><p id="storage-health" class="small"></p></section><section class="panel"><h2>Scan reliability and paper valuation</h2><p id="telemetry-sample" class="small">Waiting for scan telemetry</p><div class="paper-graphs"><div><h3>Two-sided books by venue</h3><div id="telemetry-venues"></div><h3>Liquidity and availability limits</h3><div id="telemetry-reasons"></div></div><div><h3>Two-sided books by contract phase</h3><div id="telemetry-phases"></div></div></div><p id="telemetry-valuation" class="small"></p><h3>Priority verification (recent scans)</h3><div id="priority-counts" class="small"></div><p class="small">Two-sided availability is sampled, not continuous uptime; one-sided books may still support a valid route. Missing quotes stay blank; missing marks are excluded from recent drawdown. Kalshi exchange quote age may be unknown.</p></section>
 <section class="panel"><div class="paper-heading"><h2>Exchange YES / NO price history — past hour</h2><label class="small">Asset <select id="price-asset"><option value="BTC">BTC</option><option value="ETH">ETH</option><option value="SOL">SOL</option><option value="HYPE">HYPE</option></select></label></div>
@@ -229,11 +233,15 @@ function renderPaper(p){
 function paperTradeStatus(t){
   return t.closed!=null?'closed':t.awaiting_settlement===true?'awaiting':'open';
 }
+function paperTradeStrategy(t){
+  return t.strategy==='bond'?'bond':'arb';
+}
 function paperTradeNet(t){
   const value=t.closed!=null?t.net:t.current_net;
   return Number.isFinite(value)?value:null;
 }
 function matchesPaperFilter(t,name){
+  if(name==='arb'||name==='bond')return paperTradeStrategy(t)===name;
   if(name==='positive'||name==='negative'){
     const n=paperTradeNet(t);
     return n!==null&&(name==='positive'?n>0:n<0);
@@ -241,9 +249,10 @@ function matchesPaperFilter(t,name){
   return paperTradeStatus(t)===name;
 }
 function filterPaperTrades(trades,selected){
+  const strategies=selected.filter(f=>['arb','bond'].includes(f));
   const states=selected.filter(f=>['open','closed','awaiting'].includes(f));
   const signs=selected.filter(f=>['positive','negative'].includes(f));
-  return trades.filter(t=>(!states.length||states.some(f=>matchesPaperFilter(t,f)))&&(!signs.length||signs.some(f=>matchesPaperFilter(t,f))));
+  return trades.filter(t=>(!strategies.length||strategies.some(f=>matchesPaperFilter(t,f)))&&(!states.length||states.some(f=>matchesPaperFilter(t,f)))&&(!signs.length||signs.some(f=>matchesPaperFilter(t,f))));
 }
 function limitPaperTrades(trades){
   const active=trades.filter(t=>t.closed==null).sort((a,b)=>(b.opened??0)-(a.opened??0));
@@ -259,7 +268,7 @@ function renderPaperTrades(p){
   const countText='Showing '+filtered.length+' of '+matched.length+(filters.length?' matching trades':' recent trades');
   $('paper-table-count').textContent=countText;
   $('paper-filter-clear').disabled=filters.length===0;
-  for(const name of ['open','closed','awaiting','positive','negative']){
+  for(const name of ['open','closed','awaiting','positive','negative','arb','bond']){
     $('filter-'+name+'-count').textContent=all.filter(t=>matchesPaperFilter(t,name)).length;
   }
   renderPaperRows(tb,filtered,all.length?'No trades match the selected filters.':'No qualifying paper trades yet. Waiting for profitable matched pairs.');
@@ -271,8 +280,9 @@ function renderPaperRows(tb,trades,emptyMessage){
     if(!trades.length){const tr=el('tr',''),td=el('td',emptyMessage);td.colSpan=10;tr.append(td);tb.append(tr)}
     trades.forEach(t=>{
       const tr=el('tr','');
-      const cur=t.closed==null?(Number.isFinite(t.current_net)?usdPrecise(t.current_net)+' ('+pct(t.current_return_pct)+')':'Waiting'):'—';
-      const status=t.closed==null?(t.awaiting_settlement?'AWAITING EXCHANGE RESULTS':'OPEN - matures '+new Date(t.matures*1000).toLocaleTimeString()):((t.settlement_source==='TAKE_PROFIT'?'TAKE PROFIT '+pct(t.return_pct)+' | target '+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees):'VENUE RESULTS')+' - '+new Date(t.closed*1000).toLocaleString());
+      const isBond=t.strategy==='bond';
+      const cur=t.closed==null?(isBond?'—':(Number.isFinite(t.current_net)?usdPrecise(t.current_net)+' ('+pct(t.current_return_pct)+')':'Waiting')):'—';
+      const status=t.closed==null?(t.awaiting_settlement?(isBond?'AWAITING POLYMARKET RESULT':'AWAITING EXCHANGE RESULTS'):'OPEN - matures '+new Date(t.matures*1000).toLocaleTimeString()):(isBond?((t.won?'BOND WON ':'BOND LOST ')+pct(t.return_pct)+' - '+new Date(t.closed*1000).toLocaleString()):((t.settlement_source==='TAKE_PROFIT'?'TAKE PROFIT '+pct(t.return_pct)+' | target '+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees):'VENUE RESULTS')+' - '+new Date(t.closed*1000).toLocaleString()));
       [new Date(t.opened*1000).toLocaleString(),t.asset+' | '+t.route,t.qty,usdPrecise(t.cost),usdPrecise(t.fees),usdPrecise(t.reserve),cur,usdPrecise(t.payout),usdPrecise(t.closed==null?t.estimated_net:t.net),status].forEach((v,i)=>{
         const td=el('td',v);
         if(i===6&&t.closed==null&&Number.isFinite(t.current_net))td.className=t.current_net>0?'positive':t.current_net<0?'negative':'';
@@ -401,10 +411,10 @@ function renderBonding(b,rev){
   $('bond-status').textContent=p.enabled?'Active · Polymarket 5m (Main PM cash)':'Paused · Polymarket 5m';
   if(!bondEditing&&lastRevision!==rev){
     $('bond-enabled').checked=!!p.enabled;
-    $('bond-window').value=p.window_secs??45;
+    $('bond-window').value=p.window_secs??60;
     $('bond-min').value=p.min_cents??93;
     $('bond-max').value=p.max_cents??98;
-    $('bond-move').value=p.min_move_pct??0.25;
+    $('bond-move').value=p.min_move_pct??0.10;
     $('bond-stake').value=p.max_poly_alloc_pct??25;
   }
   $('bond-pm-cash').textContent=usd(b.poly_cash);
@@ -417,21 +427,6 @@ function renderBonding(b,rev){
   $('bond-profit').className=b.profit>0?'positive':b.profit<0?'negative':'';
   $('bond-wl').textContent=(b.wins||0)+'W / '+(b.losses||0)+'L';
   $('bond-wr').textContent='Win rate: '+(b.win_rate==null?'—':b.win_rate.toFixed(1)+'%');
-  const rows=(b.bonds||[]).map(x=>{
-    const tr=el('tr','');
-    const netVal=x.closed==null?x.est_net:x.net;
-    const moveTxt=x.move_pct==null?'—':(x.move_pct>=0?'+':'')+x.move_pct.toFixed(2)+'%';
-    const status=x.closed==null?(x.awaiting_settlement?'AWAITING RESULT':'OPEN ('+x.secs_left+'s)'):(x.won?'WON':'LOST');
-    [new Date(x.opened*1000).toLocaleTimeString(),x.venue,x.asset,x.side,(x.entry_price*100).toFixed(1)+'¢',moveTxt,x.secs_left+'s',x.qty,usdPrecise(x.cost+x.fee),usdPrecise(netVal)+(x.closed==null?' (est)':''),status].forEach((v,i)=>{
-      const td=el('td',String(v));
-      if(i===9)td.className=netVal>0?'positive':netVal<0?'negative':'';
-      if(i===10&&x.closed!=null)td.className=x.won?'positive':'negative';
-      tr.append(td);
-    });
-    return tr;
-  });
-  if(!rows.length){const tr=el('tr',''),td=el('td','No Polymarket 5m bonds opened yet.');td.colSpan=11;tr.append(td);rows.push(tr)}
-  $('bond-rows').replaceChildren(...rows);
 }
 ['bond-enabled','bond-window','bond-min','bond-max','bond-move','bond-stake'].forEach(id=>$(id).addEventListener('input',()=>bondEditing=true));
 $('bond-enabled').addEventListener('change',()=>bondEditing=true);

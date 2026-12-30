@@ -3,9 +3,9 @@ use anyhow::{ensure, Result};
 use std::time::Duration;
 
 pub const WINDOW_SECS: u64 = 300;
-pub const DEFAULT_WINDOW_SECS: u64 = 45;
+pub const DEFAULT_WINDOW_SECS: u64 = 60;
 pub const DEFAULT_MAX_POLY_ALLOC_PCT: u64 = 25;
-pub const DEFAULT_MIN_MOVE_BPS: u64 = 25;
+pub const DEFAULT_MIN_MOVE_BPS: u64 = 10;
 pub const SETTLEMENT_DELAY: u64 = 60;
 const MIN_NET: i128 = 10_000;
 const MIN_SECS_FLOOR: u64 = 5;
@@ -112,7 +112,10 @@ impl Bond {
             self.window_start.is_multiple_of(WINDOW_SECS)
                 && self.window_start <= self.opened
                 && self.opened < self.window_start.saturating_add(WINDOW_SECS)
-                && self.matures == self.window_start.saturating_add(WINDOW_SECS + SETTLEMENT_DELAY),
+                && self.matures
+                    == self
+                        .window_start
+                        .saturating_add(WINDOW_SECS + SETTLEMENT_DELAY),
             "invalid 5-minute bond maturity"
         );
         ensure!(
@@ -162,6 +165,7 @@ pub fn spot_move_bps(market: &Market, spot_usd: Option<f64>) -> Option<i64> {
     Some(bps as i64)
 }
 
+#[cfg(test)]
 pub fn find_candidate(
     market: &Market,
     book: &Book,
@@ -171,39 +175,65 @@ pub fn find_candidate(
     now: u64,
     spot_usd: Option<f64>,
 ) -> Option<Bond> {
-    if !policy.enabled
-        || market.venue != Venue::Poly
+    evaluate_candidate(market, book, poly_cash, bonds_locked, policy, now, spot_usd).ok()
+}
+
+pub fn evaluate_candidate(
+    market: &Market,
+    book: &Book,
+    poly_cash: u64,
+    bonds_locked: u64,
+    policy: BondPolicy,
+    now: u64,
+    spot_usd: Option<f64>,
+) -> std::result::Result<Bond, &'static str> {
+    if !policy.enabled {
+        return Err("BOND_DISABLED");
+    }
+    if market.venue != Venue::Poly
         || market.window_end.saturating_sub(market.window_start) != WINDOW_SECS
-        || book.received.elapsed() > Duration::from_secs(2)
     {
-        return None;
+        return Err("INVALID_MARKET");
+    }
+    if book.received.elapsed() > Duration::from_secs(2) {
+        return Err("STALE_BOOK");
     }
     let secs_left = market.window_end.saturating_sub(now);
     if secs_left < MIN_SECS_FLOOR || secs_left > policy.window_secs {
-        return None;
+        return Err("OUTSIDE_WINDOW");
     }
     let max_spend = policy.available_budget(poly_cash, bonds_locked);
     if max_spend < ONE {
-        return None;
+        return Err("INSUFFICIENT_BUDGET");
     }
     let move_bps = spot_move_bps(market, spot_usd);
     if policy.min_move_bps > 0 && move_bps.is_none() {
-        return None;
+        return Err("SPOT_OR_TARGET_MISSING");
     }
 
     let mut best: Option<Bond> = None;
+    let mut reject_rank: u8 = 0;
+    let mut reject_reason = "NO_TOP_OF_BOOK";
     for (side_yes, levels) in [(true, &book.yes), (false, &book.no)] {
         let Some(top) = levels.first() else {
             continue;
         };
         if top.price < policy.min_price || top.price > policy.max_price {
+            if reject_rank < 1 {
+                reject_rank = 1;
+                reject_reason = "PRICE_OUT_OF_BAND";
+            }
             continue;
         }
         if policy.min_move_bps > 0 {
             let req = policy.min_move_bps as i64;
-            let m = move_bps?;
+            let m = move_bps.ok_or("SPOT_OR_TARGET_MISSING")?;
             let clear = if side_yes { m >= req } else { m <= -req };
             if !clear {
+                if reject_rank < 2 {
+                    reject_rank = 2;
+                    reject_reason = "MOVE_BELOW_THRESHOLD";
+                }
                 continue;
             }
         }
@@ -214,7 +244,9 @@ pub fn find_candidate(
             else {
                 break;
             };
-            let total = cost.checked_add(fee)?;
+            let Some(total) = cost.checked_add(fee) else {
+                break;
+            };
             if total > max_spend {
                 break;
             }
@@ -239,12 +271,18 @@ pub fn find_candidate(
                 fee,
                 spot_move_bps: move_bps,
             };
-            if best.as_ref().is_none_or(|b| candidate.est_net() > b.est_net()) {
+            if best
+                .as_ref()
+                .is_none_or(|b| candidate.est_net() > b.est_net())
+            {
                 best = Some(candidate);
             }
+        } else if reject_rank < 3 {
+            reject_rank = 3;
+            reject_reason = "INSUFFICIENT_DEPTH_OR_BUDGET";
         }
     }
-    best
+    best.ok_or(reject_reason)
 }
 
 #[cfg(test)]
@@ -287,15 +325,20 @@ mod tests {
     fn finds_poly_5m_bond_in_final_window_and_rejects_kalshi_or_15m() {
         let start = 1_798_581_600;
         let m = sample_poly_5m(start);
-        let policy = BondPolicy::default(); // 45s window, 25% PM cash cap, 0.25% min move
+        let policy = BondPolicy::default(); // 60s window, 25% PM cash cap, 0.10% (10 bps) min move
         let b = sample_book(950_000, 60_000);
 
         // Too early (100s left)
-        assert!(find_candidate(&m, &b, 50 * ONE, 0, policy, start + 200, Some(100_350.0)).is_none());
+        assert!(
+            find_candidate(&m, &b, 50 * ONE, 0, policy, start + 200, Some(100_350.0)).is_none()
+        );
         // Too late (3s left)
-        assert!(find_candidate(&m, &b, 50 * ONE, 0, policy, start + 297, Some(100_350.0)).is_none());
-        // Inside final 45s (30s left) with $50 PM cash -> 25% cap = $12.50 -> buys 13 @ 95c? (13*0.95=12.35 + fee)
-        let cand = find_candidate(&m, &b, 50 * ONE, 0, policy, start + 270, Some(100_350.0)).unwrap();
+        assert!(
+            find_candidate(&m, &b, 50 * ONE, 0, policy, start + 297, Some(100_350.0)).is_none()
+        );
+        // Inside final 60s (30s left) with $50 PM cash -> 25% cap = $12.50 -> buys 13 @ 95c (13*0.95=12.35 + fee)
+        let cand =
+            find_candidate(&m, &b, 50 * ONE, 0, policy, start + 270, Some(100_350.0)).unwrap();
         assert!(cand.side_yes);
         assert!(cand.total() <= 12_500_000);
         assert_eq!(cand.spot_move_bps, Some(35));
@@ -304,10 +347,21 @@ mod tests {
         // Rejects Kalshi and 15m markets
         let mut kalshi = m.clone();
         kalshi.venue = Venue::Kalshi;
-        assert!(find_candidate(&kalshi, &b, 50 * ONE, 0, policy, start + 270, Some(100_350.0)).is_none());
+        assert!(find_candidate(
+            &kalshi,
+            &b,
+            50 * ONE,
+            0,
+            policy,
+            start + 270,
+            Some(100_350.0)
+        )
+        .is_none());
         let mut m15 = m.clone();
         m15.window_end = start + 900;
-        assert!(find_candidate(&m15, &b, 50 * ONE, 0, policy, start + 870, Some(100_350.0)).is_none());
+        assert!(
+            find_candidate(&m15, &b, 50 * ONE, 0, policy, start + 870, Some(100_350.0)).is_none()
+        );
     }
 
     #[test]
@@ -321,11 +375,29 @@ mod tests {
         let b = sample_book(950_000, 60_000);
 
         // $40 free PM cash + $10 already locked in bonds = $50 pool -> cap $12.50 -> only $2.50 left
-        let cand = find_candidate(&m, &b, 40 * ONE, 10 * ONE, policy, start + 270, Some(100_350.0)).unwrap();
+        let cand = find_candidate(
+            &m,
+            &b,
+            40 * ONE,
+            10 * ONE,
+            policy,
+            start + 270,
+            Some(100_350.0),
+        )
+        .unwrap();
         assert!(cand.total() <= 2_500_000);
 
         // $38 free PM cash + $12 already locked in bonds = $50 pool -> cap $12.50 -> only $0.50 left (< $1) -> blocked
-        assert!(find_candidate(&m, &b, 38 * ONE, 12 * ONE, policy, start + 270, Some(100_350.0)).is_none());
+        assert!(find_candidate(
+            &m,
+            &b,
+            38 * ONE,
+            12 * ONE,
+            policy,
+            start + 270,
+            Some(100_350.0)
+        )
+        .is_none());
     }
 
     #[test]
@@ -336,13 +408,51 @@ mod tests {
         let yes_book = sample_book(950_000, 60_000);
         let no_book = sample_book(60_000, 950_000);
 
-        assert!(find_candidate(&m, &yes_book, 50 * ONE, 0, policy, start + 270, Some(100_100.0)).is_none());
-        assert!(find_candidate(&m, &yes_book, 50 * ONE, 0, policy, start + 270, Some(99_600.0)).is_none());
-        let no_cand = find_candidate(&m, &no_book, 50 * ONE, 0, policy, start + 270, Some(99_600.0)).unwrap();
+        // Below 10 bps (+5 bps) is rejected
+        assert!(find_candidate(
+            &m,
+            &yes_book,
+            50 * ONE,
+            0,
+            policy,
+            start + 270,
+            Some(100_050.0)
+        )
+        .is_none());
+        // 10, 11, 12, 13, 14, 15+ bps are all valid under the default 10 bps floor
+        for bps in 10..=15 {
+            let spot = 100_000.0 * (1.0 + bps as f64 / 10_000.0);
+            let c = find_candidate(&m, &yes_book, 50 * ONE, 0, policy, start + 270, Some(spot))
+                .unwrap();
+            assert_eq!(c.spot_move_bps, Some(bps));
+        }
+        assert!(find_candidate(
+            &m,
+            &yes_book,
+            50 * ONE,
+            0,
+            policy,
+            start + 270,
+            Some(99_600.0)
+        )
+        .is_none());
+        let no_cand = find_candidate(
+            &m,
+            &no_book,
+            50 * ONE,
+            0,
+            policy,
+            start + 270,
+            Some(99_600.0),
+        )
+        .unwrap();
         assert!(!no_cand.side_yes);
         assert_eq!(no_cand.spot_move_bps, Some(-40));
         assert!(find_candidate(&m, &yes_book, 50 * ONE, 0, policy, start + 270, None).is_none());
-        let no_filter = BondPolicy { min_move_bps: 0, ..policy };
+        let no_filter = BondPolicy {
+            min_move_bps: 0,
+            ..policy
+        };
         assert!(find_candidate(&m, &yes_book, 50 * ONE, 0, no_filter, start + 270, None).is_some());
     }
 }

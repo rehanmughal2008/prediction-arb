@@ -11,19 +11,21 @@ const context = vm.createContext({});
 vm.runInContext(helpers[0], context);
 const filter = context.filterPaperTrades;
 const trades = [
-  {id:1,closed:null,awaiting_settlement:false,current_net:1,estimated_net:99},
-  {id:2,closed:null,awaiting_settlement:false,current_net:-1,estimated_net:1},
-  {id:3,closed:null,awaiting_settlement:true,current_net:null,estimated_net:1},
-  {id:4,closed:100,net:2,current_net:-10},
-  {id:5,closed:101,net:-2,current_net:10},
-  {id:6,closed:102,net:0},
+  {id:1,strategy:'arb',closed:null,awaiting_settlement:false,current_net:1,estimated_net:99},
+  {id:2,strategy:'arb',closed:null,awaiting_settlement:false,current_net:-1,estimated_net:1},
+  {id:3,strategy:'bond',closed:null,awaiting_settlement:true,current_net:null,estimated_net:1},
+  {id:4,strategy:'bond',closed:100,net:2,current_net:-10},
+  {id:5,strategy:'arb',closed:101,net:-2,current_net:10},
+  {id:6,strategy:'bond',closed:102,net:0},
   {id:7,closed:null,current_net:null,estimated_net:100},
-  {id:8,closed:null,awaiting_settlement:true,current_net:-1},
+  {id:8,strategy:'arb',closed:null,awaiting_settlement:true,current_net:-1},
 ];
 const cases = [
   [[],[1,2,3,4,5,6,7,8]],
   [['open'],[1,2,7]], [['closed'],[4,5,6]], [['awaiting'],[3,8]],
   [['positive'],[1,4]], [['negative'],[2,5,8]],
+  [['arb'],[1,2,5,7,8]], [['bond'],[3,4,6]], [['arb','bond'],[1,2,3,4,5,6,7,8]],
+  [['bond','closed','positive'],[4]], [['arb','negative'],[2,5,8]],
   [['open','positive'],[1]], [['closed','negative'],[5]],
   [['open','awaiting','negative'],[2,8]], [['positive','negative'],[1,2,4,5,8]],
   [['awaiting','positive'],[]],

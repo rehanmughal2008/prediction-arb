@@ -80,6 +80,25 @@ impl Asset {
             Self::Hype => "HYPE Up or Down 5m",
         }
     }
+    fn poly_slug_prefix(self) -> &'static str {
+        match self {
+            Self::Btc => "cpc-btc-updown",
+            Self::Eth => "cpceth-eth-updown",
+            Self::Sol => "cpcsol-sol-updown",
+            Self::Hype => "cpchype-hype-updown",
+        }
+    }
+    pub(crate) fn poly_slug(self, window_start: u64, window_secs: u64) -> String {
+        let mins = window_secs / 60;
+        let ts = utc_format(window_start);
+        format!(
+            "{}-{mins}m-{}-{}{}z",
+            self.poly_slug_prefix(),
+            &ts[0..10],
+            &ts[11..13],
+            &ts[14..16]
+        )
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Market {
@@ -770,6 +789,22 @@ impl Api {
         }
         Ok(out)
     }
+    async fn poly_by_slug(
+        &self,
+        asset: Asset,
+        window_start: u64,
+        window_secs: u64,
+    ) -> Result<Option<Market>> {
+        let slug = asset.poly_slug(window_start, window_secs);
+        let url = format!("{P}/market/slug/{slug}");
+        let Some(body) = self.get_optional(&url, 0, false).await? else {
+            return Ok(None);
+        };
+        let Some(market_val) = body.get("market") else {
+            return Ok(None);
+        };
+        Ok(poly_market_window(market_val, crate::now(), window_secs))
+    }
     pub async fn poly_5m_catalog(&self) -> Result<Vec<Market>> {
         let mut out = vec![];
         let mut ok_count = 0usize;
@@ -796,10 +831,57 @@ impl Api {
                 Err(e) => last_err = Some(e),
             }
         }
+        let now = crate::now();
+        out.retain(|m| m.active_at(now));
+        // Direct deterministic slug fallback for any asset missing from search indexing.
+        let window_start = (now / 300) * 300;
+        let need_btc = !out.iter().any(|m| m.asset == Asset::Btc);
+        let need_eth = !out.iter().any(|m| m.asset == Asset::Eth);
+        let need_sol = !out.iter().any(|m| m.asset == Asset::Sol);
+        let need_hype = !out.iter().any(|m| m.asset == Asset::Hype);
+        let (fb_btc, fb_eth, fb_sol, fb_hype) = tokio::join!(
+            async {
+                if need_btc {
+                    self.poly_by_slug(Asset::Btc, window_start, 300).await
+                } else {
+                    Ok(None)
+                }
+            },
+            async {
+                if need_eth {
+                    self.poly_by_slug(Asset::Eth, window_start, 300).await
+                } else {
+                    Ok(None)
+                }
+            },
+            async {
+                if need_sol {
+                    self.poly_by_slug(Asset::Sol, window_start, 300).await
+                } else {
+                    Ok(None)
+                }
+            },
+            async {
+                if need_hype {
+                    self.poly_by_slug(Asset::Hype, window_start, 300).await
+                } else {
+                    Ok(None)
+                }
+            }
+        );
+        for r in [fb_btc, fb_eth, fb_sol, fb_hype] {
+            match r {
+                Ok(Some(m)) => {
+                    ok_count += 1;
+                    out.push(m);
+                }
+                Ok(None) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
         if ok_count == 0 {
-            return Err(last_err.unwrap_or_else(|| {
-                anyhow::anyhow!("all Polymarket 5m catalog requests failed")
-            }));
+            return Err(last_err
+                .unwrap_or_else(|| anyhow::anyhow!("all Polymarket 5m catalog requests failed")));
         }
         out.retain(|m| m.active_at(crate::now()));
         let mut selected = select_current(out);
@@ -866,6 +948,60 @@ impl Api {
                         }
                         Err(e) => notes.push(format!("{q} search error: {e:#}")),
                     }
+                }
+            }
+            // Direct deterministic slug fallback for any 15m asset not yet indexed by /v1/search.
+            let now = crate::now();
+            out.retain(|m| m.active_at(now));
+            let window_start = (now / 900) * 900;
+            let need_btc = !out.iter().any(|m| m.asset == Asset::Btc);
+            let need_eth = !out.iter().any(|m| m.asset == Asset::Eth);
+            let need_sol = !out.iter().any(|m| m.asset == Asset::Sol);
+            let need_hype = !out.iter().any(|m| m.asset == Asset::Hype);
+            let (fb_btc, fb_eth, fb_sol, fb_hype) = tokio::join!(
+                async {
+                    if need_btc {
+                        self.poly_by_slug(Asset::Btc, window_start, 900).await
+                    } else {
+                        Ok(None)
+                    }
+                },
+                async {
+                    if need_eth {
+                        self.poly_by_slug(Asset::Eth, window_start, 900).await
+                    } else {
+                        Ok(None)
+                    }
+                },
+                async {
+                    if need_sol {
+                        self.poly_by_slug(Asset::Sol, window_start, 900).await
+                    } else {
+                        Ok(None)
+                    }
+                },
+                async {
+                    if need_hype {
+                        self.poly_by_slug(Asset::Hype, window_start, 900).await
+                    } else {
+                        Ok(None)
+                    }
+                }
+            );
+            for (asset, r) in [
+                (Asset::Btc, fb_btc),
+                (Asset::Eth, fb_eth),
+                (Asset::Sol, fb_sol),
+                (Asset::Hype, fb_hype),
+            ] {
+                let q = asset.name();
+                match r {
+                    Ok(Some(m)) => {
+                        notes.push(format!("{q} slug fallback: 1"));
+                        out.push(m);
+                    }
+                    Ok(None) => {}
+                    Err(e) => notes.push(format!("{q} slug fallback error: {e:#}")),
                 }
             }
         }
@@ -1421,6 +1557,26 @@ mod tests {
         for x in [0, 86400, START, 1798581601, 1800000000] {
             assert_eq!(crate::utc_seconds(&utc_format(x)), Some(x));
         }
+    }
+    #[test]
+    fn poly_slug_matches_polymarket_us_format() {
+        let start = crate::utc_seconds("2026-12-30T08:00:00Z").unwrap();
+        assert_eq!(
+            Asset::Btc.poly_slug(start, 900),
+            "cpc-btc-updown-15m-2026-12-30-0800z"
+        );
+        assert_eq!(
+            Asset::Eth.poly_slug(start, 900),
+            "cpceth-eth-updown-15m-2026-12-30-0800z"
+        );
+        assert_eq!(
+            Asset::Sol.poly_slug(start, 300),
+            "cpcsol-sol-updown-5m-2026-12-30-0800z"
+        );
+        assert_eq!(
+            Asset::Hype.poly_slug(start, 300),
+            "cpchype-hype-updown-5m-2026-12-30-0800z"
+        );
     }
     #[test]
     fn explicitly_empty_book_sides_preserve_only_real_quotes() {

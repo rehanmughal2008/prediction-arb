@@ -20,3 +20,5 @@
 /research-logs.db-wal
 /research-logs.db-shm
 /paper-bonds-v1.jsonl
+/scripts/.backtest-bonds-cache.json
+/scripts/.backtest-bonds-cache.json.tmp

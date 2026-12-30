@@ -225,7 +225,7 @@ impl ScanAudit {
             done: false,
             value: json!({"schema":1,"kind":"scan",
             "scan_id":format!("{}-{}-{}",crate::now(),std::process::id(),NEXT_ID.fetch_add(1,Ordering::Relaxed)),
-            "started":crate::now(),"revision":revision,"books":[],"slots":[],"decisions":[],"marks":[],"forward":[],"priority":[]}),
+            "started":crate::now(),"revision":revision,"books":[],"slots":[],"decisions":[],"marks":[],"forward":[],"priority":[],"bonds":[]}),
         }
     }
     pub fn push(&mut self, key: &str, value: Value) {

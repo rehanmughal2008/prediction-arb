@@ -203,7 +203,7 @@ async fn fetch(
 fn entry_fill(
     pair: &Match,
     reverse: bool,
-    qty: u64,
+    max_qty: u64,
     k: &Book,
     p: &Book,
     available: (u64, u64),
@@ -218,19 +218,27 @@ fn entry_fill(
     } else {
         available
     };
-    markets::estimate_exact_with_caps(
-        y,
-        n,
-        v1,
-        v2,
-        pair.kmult,
-        available.0 + available.1,
-        10_000,
-        qty,
-        cap1,
-        cap2,
-    )
-    .context("insufficient depth or venue cash for original quantity")
+    let mut best: Option<Estimate> = None;
+    for q in 1..=max_qty {
+        let Some(e) = markets::estimate_exact_with_caps(
+            y,
+            n,
+            v1,
+            v2,
+            pair.kmult,
+            available.0 + available.1,
+            PAIR_RESERVE,
+            q,
+            cap1,
+            cap2,
+        ) else {
+            break;
+        };
+        if best.is_none_or(|b| e.net >= b.net) {
+            best = Some(e);
+        }
+    }
+    best.context("insufficient depth or venue cash")
 }
 fn book_health(books: &[(Market, Result<Book>)], m: &Market) -> Value {
     match fetch_market(books, m) {
@@ -284,12 +292,13 @@ fn check(
             let key = c.key();
             ensure!(!g.ledger.seen(&key), "already traded this asset/window");
             let fill = entry_fill(pair, *reverse, initial.qty, k, p, g.ledger.cash_by_venue())?;
+            event["qty"] = json!(fill.qty);
             event["estimate"] = entry_details(fill);
             ensure!(
                 fill.net >= MIN_NET,
                 "net below entry threshold after fees/reserve"
             );
-            if stage == 2 {
+            if stage == 1 {
                 before_deadline(deadline)?;
                 ensure!(
                     timing(k, p)
@@ -351,7 +360,7 @@ fn check(
                 ke.net() >= 0 && pe.net() >= 0 && policy.meets(trade.total(), net),
                 "take-profit threshold or venue proceeds rejected"
             );
-            if stage == 2 {
+            if stage == 1 {
                 before_deadline(deadline)?;
                 ensure!(
                     timing(k, p) && now() < trade.window_start + 900,
@@ -399,70 +408,59 @@ pub async fn run(
     }
     let mut opened = 0;
     let mut closed = 0;
-    for stage in [1, 2] {
-        if candidates.is_empty() {
-            break;
-        }
-        let (start, deadline) = stage_times(anchor, stage);
-        show(
-            live,
-            format!(
-                "Priority stage {stage}/2: {} candidate(s)",
-                candidates.len()
-            ),
-        );
-        tokio::time::sleep_until(tokio::time::Instant::from_std(start)).await;
-        let books = if Instant::now() < deadline {
-            fetch(api, &candidates, deadline).await
-        } else {
-            vec![]
-        };
-        let mut survivors = vec![];
-        for c in candidates {
-            let mut event = c.event(stage);
-            let (km, pm) = c.markets();
-            event["kalshi_book"] = book_health(&books, &km);
-            event["poly_book"] = book_health(&books, &pm);
-            let result = (|| {
-                before_deadline(deadline)?;
-                let k = fetch_market(&books, &km)?;
-                let p = fetch_market(&books, &pm)?;
-                check(&c, stage, k, p, control, revision, deadline, &mut event)
-            })();
-            event["evaluated_at"] = json!(now());
-            event["evaluated_elapsed_ms"] = json!(c.at().elapsed().as_millis() as u64);
-            match result {
-                Ok(()) => {
-                    let status = if stage == 1 {
-                        "CONFIRMED"
-                    } else if matches!(&c, Candidate::Entry { .. }) {
-                        opened += 1;
-                        "OPENED"
-                    } else {
-                        closed += 1;
-                        "TAKE_PROFIT_CLOSED"
-                    };
-                    event["status"] = json!(status);
-                    if stage == 1 {
-                        survivors.push(c);
-                    }
-                }
-                Err(e) => {
-                    event["status"] = json!("REJECTED");
-                    event["error"] = json!(format!("{e:#}"));
-                    // A rejected quote/deadline must not leave a stale exit mark.
-                    if let Candidate::Exit { trade, .. } = &c {
-                        if event["estimate"].is_null() {
-                            if let Ok(mut g) = controls::lock_revision(control, revision) {
-                                g.ledger.remove_mark(&trade.key);
-                            }
+    let stage = 1u8;
+    let (start, deadline) = stage_times(anchor, stage);
+    show(
+        live,
+        format!(
+            "Priority confirmation (1s): {} candidate(s)",
+            candidates.len()
+        ),
+    );
+    tokio::time::sleep_until(tokio::time::Instant::from_std(start)).await;
+    let books = if Instant::now() < deadline {
+        fetch(api, &candidates, deadline).await
+    } else {
+        vec![]
+    };
+    for c in candidates {
+        let mut event = c.event(stage);
+        let (km, pm) = c.markets();
+        event["kalshi_book"] = book_health(&books, &km);
+        event["poly_book"] = book_health(&books, &pm);
+        let result = (|| {
+            before_deadline(deadline)?;
+            let k = fetch_market(&books, &km)?;
+            let p = fetch_market(&books, &pm)?;
+            check(&c, stage, k, p, control, revision, deadline, &mut event)
+        })();
+        event["evaluated_at"] = json!(now());
+        event["evaluated_elapsed_ms"] = json!(c.at().elapsed().as_millis() as u64);
+        match result {
+            Ok(()) => {
+                let status = if matches!(&c, Candidate::Entry { .. }) {
+                    opened += 1;
+                    "OPENED"
+                } else {
+                    closed += 1;
+                    "TAKE_PROFIT_CLOSED"
+                };
+                event["status"] = json!(status);
+            }
+            Err(e) => {
+                event["status"] = json!("REJECTED");
+                event["error"] = json!(format!("{e:#}"));
+                // A rejected quote/deadline must not leave a stale exit mark.
+                if let Candidate::Exit { trade, .. } = &c {
+                    if event["estimate"].is_null() {
+                        if let Ok(mut g) = controls::lock_revision(control, revision) {
+                            g.ledger.remove_mark(&trade.key);
                         }
                     }
                 }
             }
-            stage_event(audit, event)?;
         }
-        candidates = survivors;
+        stage_event(audit, event)?;
     }
     show(
         live,
@@ -510,17 +508,20 @@ mod tests {
         assert!(!timing(&stale, &timestamped));
         let e = entry_fill(&pair, false, 5, &k, &p, (5 * ONE, 5 * ONE)).unwrap();
         assert_eq!(e.qty, 5);
-        assert!(e.net >= MIN_NET && e.fees > 0 && e.buffer == 50_000);
-        assert!(entry_fill(
+        assert!(e.net >= MIN_NET && e.fees > 0 && e.buffer == 5 * PAIR_RESERVE);
+        let downsized = entry_fill(
             &pair,
             false,
             5,
             &k,
             &book(600_000, 400_000, 4),
-            (5 * ONE, 5 * ONE)
+            (5 * ONE, 5 * ONE),
         )
-        .is_err());
-        assert!(entry_fill(&pair, false, 5, &k, &p, (ONE, 5 * ONE)).is_err());
+        .unwrap();
+        assert_eq!(downsized.qty, 4);
+        let cash_capped = entry_fill(&pair, false, 5, &k, &p, (ONE, 5 * ONE)).unwrap();
+        assert_eq!(cash_capped.qty, 2);
+        assert!(entry_fill(&pair, false, 5, &k, &p, (100_000, 5 * ONE)).is_err());
         let repriced = entry_fill(
             &pair,
             false,

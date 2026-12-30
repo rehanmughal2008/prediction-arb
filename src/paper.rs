@@ -391,7 +391,10 @@ impl State {
             ensure!(!self.seen(&trade.key), "duplicate or uninitialized trade");
         }
         if let Event::BondOpen { bond } = event {
-            ensure!(!self.seen_bond(&bond.key), "duplicate or uninitialized bond");
+            ensure!(
+                !self.seen_bond(&bond.key),
+                "duplicate or uninitialized bond"
+            );
         }
         let mut probe = Self {
             starting: self.starting,
@@ -832,7 +835,12 @@ impl Ledger {
             .cloned()
             .collect()
     }
-    pub fn settle_bond(&mut self, key: &str, time: u64, outcome_yes: bool) -> Result<Option<SettledBond>> {
+    pub fn settle_bond(
+        &mut self,
+        key: &str,
+        time: u64,
+        outcome_yes: bool,
+    ) -> Result<Option<SettledBond>> {
         self.commit(Event::BondSettle {
             key: key.to_owned(),
             time,
@@ -865,17 +873,60 @@ impl Ledger {
     }
     fn trade_rows(&self, closed_limit: Option<usize>) -> Vec<Value> {
         let s = &self.state;
+        let now = crate::now();
         let usd = |x: u64| x as f64 / ONE as f64;
         let usdi = |x: i128| x as f64 / ONE as f64;
-        let open=s.open.iter().map(|t|{
-            let mark=self.live_marks.get(&t.key).filter(|(at,_)|crate::now().saturating_sub(*at)<=MARK_TTL).map(|(_,n)|usdi(*n));
-            json!({"asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":Value::Null,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(i128::from(t.payout())-i128::from(t.total())),"current_net":mark,"current_return_pct":mark.map(|n| n / usd(t.total()) * 100.0),"settlement_source":Value::Null,"awaiting_settlement":crate::now()>=t.matures})
+        let bond_route = |b: &Bond| {
+            let side = if b.side_yes { "YES" } else { "NO" };
+            let avg_cents = b.cost as f64 / (b.qty as f64 * ONE as f64) * 100.0;
+            let mv = b
+                .spot_move_bps
+                .map(|m| format!(", move {:+.2}%", m as f64 / 100.0))
+                .unwrap_or_default();
+            format!(
+                "Polymarket 5m {side} @ {avg_cents:.1}c ({}s left{mv})",
+                b.secs_left
+            )
+        };
+        let mut open: Vec<Value> = s
+            .open
+            .iter()
+            .map(|t| {
+                let mark = self
+                    .live_marks
+                    .get(&t.key)
+                    .filter(|(at, _)| now.saturating_sub(*at) <= MARK_TTL)
+                    .map(|(_, n)| usdi(*n));
+                json!({"strategy":"arb","asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":Value::Null,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(i128::from(t.payout())-i128::from(t.total())),"current_net":mark,"current_return_pct":mark.map(|n| n / usd(t.total()) * 100.0),"settlement_source":Value::Null,"awaiting_settlement":now>=t.matures})
+            })
+            .collect();
+        open.extend(s.bonds_open.iter().map(|b| {
+            json!({"strategy":"bond","asset":b.asset,"route":bond_route(b),"opened":b.opened,"matures":b.matures,"closed":Value::Null,"qty":b.qty,"cost":usd(b.cost),"fees":usd(b.fee),"reserve":0.0,"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(b.est_net()),"current_net":Value::Null,"current_return_pct":Value::Null,"settlement_source":Value::Null,"awaiting_settlement":now>=b.window_start+bonding::WINDOW_SECS,"won":Value::Null})
+        }));
+        let mut settled: Vec<Value> = s
+            .settled
+            .iter()
+            .map(|st| {
+                let t = &st.trade;
+                let payout = st.kalshi_payout + st.poly_payout;
+                json!({"strategy":"arb","asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":st.closed,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":usd(payout),"net":usdi(i128::from(payout)-i128::from(t.total())),"current_net":Value::Null,"settlement_source":st.source,"exit_fees":usd(st.exit_fee),"target_pct":st.target_bps.map(|v|v as f64/100.0),"return_pct":usdi(i128::from(payout)-i128::from(t.total()))/usd(t.total())*100.0})
+            })
+            .collect();
+        settled.extend(s.bonds_settled.iter().map(|st| {
+            let b = &st.bond;
+            json!({"strategy":"bond","asset":b.asset,"route":bond_route(b),"opened":b.opened,"matures":b.matures,"closed":st.closed,"qty":b.qty,"cost":usd(b.cost),"fees":usd(b.fee),"reserve":0.0,"payout":usd(st.payout),"net":usdi(st.net()),"current_net":Value::Null,"settlement_source":"POLY_5M_BOND","return_pct":usdi(st.net())/usd(b.total())*100.0,"won":st.won()})
+        }));
+        settled.sort_by(|a, b| {
+            b["closed"]
+                .as_u64()
+                .cmp(&a["closed"].as_u64())
+                .then_with(|| b["opened"].as_u64().cmp(&a["opened"].as_u64()))
         });
-        let settled=s.settled.iter().rev().take(closed_limit.unwrap_or(usize::MAX)).map(|st|{
-            let t=&st.trade;let payout=st.kalshi_payout+st.poly_payout;
-            json!({"asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":st.closed,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":usd(payout),"net":usdi(i128::from(payout)-i128::from(t.total())),"current_net":Value::Null,"settlement_source":st.source,"exit_fees":usd(st.exit_fee),"target_pct":st.target_bps.map(|v|v as f64/100.0),"return_pct":usdi(i128::from(payout)-i128::from(t.total()))/usd(t.total())*100.0})
-        });
-        open.chain(settled).collect()
+        if let Some(limit) = closed_limit {
+            settled.truncate(limit);
+        }
+        open.extend(settled);
+        open
     }
 
     /// Read-only pagination of the current simulation, independent of the recent-trades snapshot.
@@ -1024,6 +1075,10 @@ impl Ledger {
 }
 fn history_matches(row: &Value, filters: &[&str]) -> bool {
     let closed = !row["closed"].is_null();
+    let strategy = match row["strategy"].as_str() {
+        Some("bond") => "bond",
+        _ => "arb",
+    };
     let state = if closed {
         "closed"
     } else if row["awaiting_settlement"].as_bool() == Some(true) {
@@ -1036,13 +1091,15 @@ fn history_matches(row: &Value, filters: &[&str]) -> bool {
     } else {
         row["current_net"].as_f64()
     };
+    let strategy_filter = filters.iter().any(|f| matches!(*f, "arb" | "bond"));
     let status_filter = filters
         .iter()
         .any(|f| matches!(*f, "open" | "closed" | "awaiting"));
     let sign_filter = filters
         .iter()
         .any(|f| matches!(*f, "positive" | "negative"));
-    (!status_filter || filters.contains(&state))
+    (!strategy_filter || filters.contains(&strategy))
+        && (!status_filter || filters.contains(&state))
         && (!sign_filter
             || net.is_some_and(|v| {
                 (v > 0.0 && filters.contains(&"positive"))

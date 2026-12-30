@@ -409,10 +409,11 @@ fn sides<'a>(
         )
     }
 }
+const PAIR_RESERVE: u64 = 5_000;
 fn cross_directions(k: &Book, p: &Book, m: &Match, budget: u64) -> [Option<Estimate>; 2] {
     [false, true].map(|reverse| {
         let (y, n, v1, v2) = sides(k, p, m, reverse);
-        markets::optimize(y, n, v1, v2, m.kmult, budget, 10_000)
+        markets::optimize(y, n, v1, v2, m.kmult, budget, PAIR_RESERVE)
     })
 }
 fn paper_directions(k: &Book, p: &Book, m: &Match, cash: (u64, u64)) -> [Option<Estimate>; 2] {
@@ -426,7 +427,7 @@ fn paper_directions(k: &Book, p: &Book, m: &Match, cash: (u64, u64)) -> [Option<
             v2,
             m.kmult,
             cash.0 + cash.1,
-            10_000,
+            PAIR_RESERVE,
             first,
             second,
         )
@@ -674,7 +675,7 @@ impl Scanner {
             )
             .await;
         if result.is_ok() && !force {
-            self.scan_bonds(api, control, revision).await;
+            self.scan_bonds(api, control, revision, &mut audit).await;
             let candidates = std::mem::take(&mut self.priority);
             result = priority::run(api, control, revision, live, candidates, &mut audit).await;
         }
@@ -967,7 +968,7 @@ impl Scanner {
                         v2,
                         pending.pair.kmult,
                         budget,
-                        10_000,
+                        PAIR_RESERVE,
                         pending.qty,
                     )
                     .map(|e| e.net)
@@ -1024,7 +1025,7 @@ impl Scanner {
                     .max()
                     .unwrap_or(1000),
                 budget,
-                10_000,
+                PAIR_RESERVE,
             ) {
                 record(
                     batch,
@@ -1253,7 +1254,13 @@ impl Scanner {
         );
         Ok(())
     }
-    async fn scan_bonds(&mut self, api: &Api, control: &controls::Shared, revision: u64) {
+    async fn scan_bonds(
+        &mut self,
+        api: &Api,
+        control: &controls::Shared,
+        revision: u64,
+        audit: &mut telemetry::ScanAudit,
+    ) {
         if !auto_paper_enabled() {
             return;
         }
@@ -1277,6 +1284,10 @@ impl Scanner {
                 .poly_5m
                 .iter()
                 .any(|m| m.window_end != current_5m_end || !m.active_at(at_now))
+            || (self.poly_5m.len() < markets::Asset::ALL.len()
+                && self
+                    .poly_5m_refreshed
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10)))
             || self
                 .poly_5m_refreshed
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
@@ -1287,24 +1298,41 @@ impl Scanner {
                     self.poly_5m_refreshed = Some(Instant::now());
                 }
                 Err(e) => {
-                    console::warning(&format!("Polymarket 5m catalog refresh failed: {e:#}"))
+                    let msg = format!("{e:#}");
+                    console::warning(&format!("Polymarket 5m catalog refresh failed: {msg}"));
+                    audit.push(
+                        "bonds",
+                        json!({"status":"CATALOG_ERROR","error":msg,"seconds_remaining":secs_left_5m}),
+                    );
                 }
             }
         }
         let at_bond = now();
-        let eligible_5m: Vec<Market> = {
+        let (eligible_5m, seen_count): (Vec<Market>, usize) = {
             let g = control.lock().unwrap();
-            self.poly_5m
-                .iter()
-                .filter(|m| {
-                    !g.ledger.seen_bond(&bonding::bond_key(m))
-                        && (5..=bond_policy.window_secs)
-                            .contains(&m.window_end.saturating_sub(at_bond))
-                })
-                .cloned()
-                .collect()
+            let mut seen = 0usize;
+            let mut eligible = Vec::new();
+            for m in &self.poly_5m {
+                if g.ledger.seen_bond(&bonding::bond_key(m)) {
+                    seen += 1;
+                } else if (5..=bond_policy.window_secs)
+                    .contains(&m.window_end.saturating_sub(at_bond))
+                {
+                    eligible.push(m.clone());
+                }
+            }
+            (eligible, seen)
         };
         if eligible_5m.is_empty() {
+            let status = if !self.poly_5m.is_empty() && seen_count == self.poly_5m.len() {
+                "ALL_5M_ALREADY_TRADED"
+            } else {
+                "NO_ELIGIBLE_5M_MARKETS"
+            };
+            audit.push(
+                "bonds",
+                json!({"status":status,"catalog_count":self.poly_5m.len(),"seen_count":seen_count,"seconds_remaining":secs_left_5m}),
+            );
             return;
         }
         let mut bond_books = tokio::task::JoinSet::new();
@@ -1322,8 +1350,22 @@ impl Scanner {
         };
         let mut fetched_5m = Vec::new();
         while let Some(res) = bond_books.join_next().await {
-            if let Ok((m, Ok(b))) = res {
-                fetched_5m.push((m, b));
+            match res {
+                Ok((m, Ok(b))) => fetched_5m.push((m, b)),
+                Ok((m, Err(e))) => audit.push(
+                    "bonds",
+                    json!({
+                        "asset": m.asset.name(),
+                        "poly": m.id,
+                        "status": "BOOK_REJECTED",
+                        "error": format!("{e:#}"),
+                        "seconds_remaining": m.window_end.saturating_sub(now()),
+                    }),
+                ),
+                Err(e) => audit.push(
+                    "bonds",
+                    json!({"status": "TASK_ERROR", "error": e.to_string()}),
+                ),
             }
         }
         let mut guard = control.lock().unwrap();
@@ -1336,8 +1378,36 @@ impl Scanner {
                 }
                 let (_, poly_cash) = guard.ledger.cash_by_venue();
                 let bonds_locked = guard.ledger.bonds_locked();
+                let available_budget = bond_policy.available_budget(poly_cash, bonds_locked);
                 let spot = spots.get(&market.asset).copied();
-                if let Some(bond) = bonding::find_candidate(
+                let target_usd = market
+                    .target
+                    .map(|t| t as f64 / markets::TARGET_SCALE as f64);
+                let move_bps = bonding::spot_move_bps(market, spot);
+                let yes_ask = book.yes.first().map(|l| l.price);
+                let no_ask = book.no.first().map(|l| l.price);
+                let secs_left = market.window_end.saturating_sub(at);
+                let mut entry = json!({
+                    "asset": market.asset.name(),
+                    "poly": market.id,
+                    "seconds_remaining": secs_left,
+                    "yes_ask_micro": yes_ask,
+                    "no_ask_micro": no_ask,
+                    "yes_levels": book.yes.len(),
+                    "no_levels": book.no.len(),
+                    "latency_ms": book.elapsed,
+                    "server_time": book.server_time,
+                    "target_usd": target_usd,
+                    "spot_usd": spot,
+                    "spot_move_bps": move_bps,
+                    "poly_cash_micro": poly_cash,
+                    "bonds_locked_micro": bonds_locked,
+                    "available_budget_micro": available_budget,
+                    "policy_min_price_micro": bond_policy.min_price,
+                    "policy_max_price_micro": bond_policy.max_price,
+                    "policy_min_move_bps": bond_policy.min_move_bps,
+                });
+                match bonding::evaluate_candidate(
                     market,
                     book,
                     poly_cash,
@@ -1346,24 +1416,40 @@ impl Scanner {
                     at,
                     spot,
                 ) {
-                    let side = if bond.side_yes { "YES" } else { "NO" };
-                    let avg = bond.cost as f64 / (bond.qty as f64 * markets::ONE as f64) * 100.0;
-                    let est = money(bond.est_net());
-                    let secs = bond.secs_left;
-                    let move_str = bond
-                        .spot_move_bps
-                        .map(|m| format!("{:+.2}%", m as f64 / 100.0))
-                        .unwrap_or_else(|| "n/a".into());
-                    let asset_name = bond.asset.clone();
-                    let qty = bond.qty;
-                    if let Err(e) = guard.ledger.open_bond(bond) {
-                        console::warning(&format!("Bond open failed: {e:#}"));
-                    } else {
-                        println!(
-                            "[BOND OPEN] Polymarket US 5m {asset_name} {side} x{qty} @ {avg:.1}c ({secs}s left, move {move_str}) | est net {est} USD"
-                        );
+                    Ok(bond) => {
+                        let side = if bond.side_yes { "YES" } else { "NO" };
+                        let avg =
+                            bond.cost as f64 / (bond.qty as f64 * markets::ONE as f64) * 100.0;
+                        let est = money(bond.est_net());
+                        let secs = bond.secs_left;
+                        let move_str = bond
+                            .spot_move_bps
+                            .map(|m| format!("{:+.2}%", m as f64 / 100.0))
+                            .unwrap_or_else(|| "n/a".into());
+                        let asset_name = bond.asset.clone();
+                        let qty = bond.qty;
+                        entry["side"] = json!(side);
+                        entry["qty"] = json!(qty);
+                        entry["cost_micro"] = json!(bond.cost);
+                        entry["fee_micro"] = json!(bond.fee);
+                        entry["est_net_micro"] = json!(bond.est_net());
+                        if let Err(e) = guard.ledger.open_bond(bond) {
+                            let msg = format!("{e:#}");
+                            console::warning(&format!("Bond open failed: {msg}"));
+                            entry["status"] = json!("OPEN_FAILED");
+                            entry["error"] = json!(msg);
+                        } else {
+                            entry["status"] = json!("OPENED");
+                            println!(
+                                "[BOND OPEN] Polymarket US 5m {asset_name} {side} x{qty} @ {avg:.1}c ({secs}s left, move {move_str}) | est net {est} USD"
+                            );
+                        }
+                    }
+                    Err(reason) => {
+                        entry["status"] = json!(reason);
                     }
                 }
+                audit.push("bonds", entry);
             }
         }
     }
@@ -1469,7 +1555,10 @@ async fn settle_batch(api: &Api, controls: &controls::Shared, cursor: &mut usize
                 let settled = {
                     let mut c = controls.lock().unwrap();
                     if c.revision == bond_rev {
-                        c.ledger.settle_bond(&b.key, now(), outcome_yes).ok().flatten()
+                        c.ledger
+                            .settle_bond(&b.key, now(), outcome_yes)
+                            .ok()
+                            .flatten()
                     } else {
                         None
                     }
@@ -1486,8 +1575,7 @@ async fn settle_batch(api: &Api, controls: &controls::Shared, cursor: &mut usize
             }
             other => console::warning(&format!(
                 "Bond settlement pending Polymarket US 5m {}: {:?}",
-                b.market_id,
-                other
+                b.market_id, other
             )),
         }
     }
