@@ -85,7 +85,7 @@
   </fieldset>
   <button type="button" class="paper-filter-clear" id="paper-filter-clear" disabled>Clear filters</button>
 </div>
-<p class="small paper-filter-note">Select statuses and/or profit filters to combine them. Profit uses current exit estimates for open trades and realized net for closed trades. Unavailable or zero P/L is not positive or negative.</p><div class="scroll"><table class="paper-table"><thead><tr><th>Opened</th><th>Asset / route</th><th>Pairs</th><th>Cost</th><th>Fees</th><th>Reserve</th><th>Current profit</th><th>Net proceeds</th><th>Entry estimate / Realized net</th><th>Status</th></tr></thead><tbody id="paper-trades"></tbody></table></div>
+<p class="small paper-filter-note">Shows the latest 10 matching closed trades plus all matching open and awaiting-results trades. Profit filters use current exit estimates or realized net; unavailable or zero P/L is excluded.</p><div class="scroll"><table class="paper-table"><thead><tr><th>Opened</th><th>Asset / route</th><th>Pairs</th><th>Cost</th><th>Fees</th><th>Reserve</th><th>Current profit</th><th>Net proceeds</th><th>Entry estimate / Realized net</th><th>Status</th></tr></thead><tbody id="paper-trades"></tbody></table></div>
 <div style="margin-top:18px"><div class="paper-graphs"><div><h2>Balance over time (USD)</h2><canvas id="paper-balance-chart" width="650" height="240" aria-label="Simulated balance history"></canvas></div><div><h2>Profit over time (%)</h2><canvas id="paper-return-chart" width="650" height="240" aria-label="Simulated percentage return history"></canvas></div></div>
 <p class="small paper-note">Open-position exit estimates include modeled fees and expire when quotes are stale. Early take-profit exits are simulated using full-depth quotes from both venues; otherwise, paper settlement requires reported binary outcomes from both venues. If results are unavailable, funds remain locked. Each venue has its own virtual cash balance. Fills are simulated, not real.</p>
 </div>
@@ -210,13 +210,18 @@ function filterPaperTrades(trades,selected){
   const signs=selected.filter(f=>['positive','negative'].includes(f));
   return trades.filter(t=>(!states.length||states.some(f=>matchesPaperFilter(t,f)))&&(!signs.length||signs.some(f=>matchesPaperFilter(t,f))));
 }
+function limitPaperTrades(trades){
+  const active=trades.filter(t=>t.closed==null).sort((a,b)=>(b.opened??0)-(a.opened??0));
+  const closed=trades.filter(t=>t.closed!=null).sort((a,b)=>b.closed-a.closed||(b.opened??0)-(a.opened??0)).slice(0,10);
+  return active.concat(closed);
+}
 function selectedPaperFilters(){
   return [...document.querySelectorAll('[data-paper-filter]:checked')].map(input=>input.dataset.paperFilter);
 }
 function renderPaperTrades(p){
-  const all=p?.trades||[],filters=selectedPaperFilters(),filtered=filterPaperTrades(all,filters);
+  const all=p?.trades||[],filters=selectedPaperFilters(),matched=filterPaperTrades(all,filters),filtered=limitPaperTrades(matched);
   const tb=$('paper-trades'),fingerprint=JSON.stringify(filtered);
-  const countText='Showing '+filtered.length+' of '+all.length+' recent trades';
+  const countText='Showing '+filtered.length+' of '+matched.length+(filters.length?' matching trades':' recent trades');
   $('paper-table-count').textContent=countText;
   $('paper-filter-clear').disabled=filters.length===0;
   for(const name of ['open','closed','awaiting','positive','negative']){
