@@ -18,5 +18,15 @@
     "review_note": "Paper-only review of supplied 2026-12-29 diagnostic: corrected to match the explicit ETHUSD_RTI observation wording in the subsequent diagnostic; both specify CF Benchmarks real-time index, matching 60-second averages, cents rounding, and tie YES/Up. ETH alias corroborated by CF Benchmarks index page identifying Kalshi settlement. Modeled Kalshi multiplier 1000 retained from prior review; not verified live actual fees or exceptional cancellation outcomes. Actual binary results required for settlement.",
     "poly_long_matches_kalshi_yes": true,
     "kalshi_fee_multiplier_milli": 1000
+  },
+  {
+    "schema_version": 3,
+    "asset": "SOL",
+    "kalshi_template": "If the simple average of the sixty seconds of CF Benchmarks' SOLUSDRTI before <END_ET> is at least the simple average of the sixty seconds of CF Benchmarks' SOLUSDRTI before <START_ET>, then the market resolves to Yes.\nNot all cryptocurrency price data is the same. While checking a source like Google or Coinbase may help guide your decision, the price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). At the last minute before expiration, 60 RTI prices are collected. The official and final value is the average of these prices, rounded to the nearest 4 decimal places.\nSeries: KXSOL15M; UTC window: <WINDOW>; target (USD micro): <TARGET>",
+    "poly_template": "This market will settle to Up if the Solana price at <END_ET> is greater than or equal to the price at <START_ET>. Otherwise, this market will settle to Down. Outcome sourced from CF Benchmarks' Solana-Dollar Real-Time Index (SOLUSD_RTI), available at https://www.cfbenchmarks.com/data/indices/SOLUSD_RTI. The price at the beginning and at the end of the time range is determined the same way: in the last minute before each of those two times, 60 SOLUSD_RTI prices are collected. The official value for that time is the simple average of these prices, rounded to the nearest 4 decimal places. Please note that this market is about the price according to CF Benchmarks' SOLUSD_RTI, not according to other sources or spot markets.\nAsset: SOL; UTC window: <WINDOW>; target (USD micro): <TARGET>; index: SOLUSD_RTI; direction: ASSET_PRICE_DIRECTION_UNSPECIFIED; market type: ASSET_PRICE_MARKET_TYPE_UP_DOWN",
+    "reviewed_binary_payout": true,
+    "review_note": "Paper-only review of live 2026-12-30 diagnostic: both venues specify CF Benchmarks Solana-Dollar Real-Time Index (SOLUSDRTI / SOLUSD_RTI), matching 60-second simple averages, 4-decimal rounding, and tie YES/Up. Modeled Kalshi multiplier 1000 retained from BTC/ETH review; actual binary results required for settlement.",
+    "poly_long_matches_kalshi_yes": true,
+    "kalshi_fee_multiplier_milli": 1000
   }
 ]
