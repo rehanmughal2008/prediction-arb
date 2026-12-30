@@ -3,15 +3,62 @@
 .title-clip{display:block;max-width:min(100%,42ch);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;cursor:help;outline-offset:3px}.title-clip:focus-visible{outline:1px solid #79d7bd;border-radius:3px}.event-cell{width:24%;max-width:350px}.event-cell .title-clip{max-width:100%}.venue-label{display:block;font-size:11px;color:#a3b3c6;margin-bottom:3px}.candidate-heading{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:12px;padding-left:8px}.candidate-heading .title-clip{max-width:100%}.candidate-label{display:block;font-size:11px;color:#a3b3c6}.candidate-heading .small{white-space:normal}.cross-card{border:1px solid #344458;border-radius:8px;padding:12px;margin-bottom:10px}table{table-layout:fixed;min-width:1240px}th:nth-child(2){width:24%}th:nth-child(11){width:15%}th:nth-child(3){width:5%}th:nth-child(10){width:6%}.route-breakdown{font-size:12px;color:#a3b3c6;margin-top:3px;line-height:1.6}#full-title-tooltip{position:fixed;z-index:9999;max-width:min(620px,calc(100vw - 24px));padding:12px 15px;border:1px solid #52657b;border-radius:8px;background:#0b1119;color:#e8edf4;box-shadow:0 8px 25px #0009;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;pointer-events:none;font-size:13px}#full-title-tooltip[hidden]{display:none}@media(max-width:700px){.candidate-heading{grid-template-columns:minmax(0,1fr)}.candidate-heading .title-clip{max-width:100%}main{padding:15px}}
 .paper-grid{grid-template-columns:repeat(auto-fit,minmax(145px,1fr));margin:0 0 16px}.paper-grid strong{font-size:24px}.paper-graphs{display:grid;grid-template-columns:1fr 1fr;gap:18px}.paper-graphs canvas{height:220px}.paper-table{table-layout:auto;min-width:1080px}.paper-table th{width:auto!important}.paper-table td{white-space:nowrap}.paper-table td:nth-child(2){white-space:normal;min-width:210px}.paper-table td:last-child{white-space:normal}.paper-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.paper-heading h2{margin:0}.paper-note{margin-top:10px}.legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:#a3b3c6}.legend span{display:inline-flex;align-items:center;gap:6px}.dot{width:10px;height:10px;border-radius:50%;display:inline-block}@media(max-width:850px){.paper-graphs{grid-template-columns:1fr}}
 .price-graphs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin-top:15px}.price-graphs>div{min-width:0;background:#151e29;border:1px solid #2a3849;border-radius:8px;padding:12px}.price-graphs h3{font-size:14px;margin:0 0 5px;font-weight:600}.price-graphs canvas{height:235px}.price-graphs .legend{margin-top:3px}.price-meta{margin:4px 0 0;min-height:18px}.table-filter{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.table-filter select{padding:7px 10px}.table-count{margin:7px 0 10px}@media(max-width:850px){.price-graphs{grid-template-columns:1fr}}
-</style></head><body><main><header><div><h1>Prediction Arb</h1><div class="tag">BTC | ETH | 15-minute only</div><p>Kalshi × Polymarket US · Fee-adjusted research</p></div><div class="tag">PAPER TRADING | NO LIVE TRADING</div></header>
+/* Desktop workspace: independent sidebar and research scroll regions. */
+:root{color-scheme:dark}
+.dashboard-sidebar,.dashboard-content,.scroll{scrollbar-width:thin;scrollbar-color:#4a6075 #111820}
+#legacy-note:empty{display:none}
+.paper-filter-note{margin-bottom:8px}
+.dashboard-shell{max-width:none;height:100vh;height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr);padding:16px 20px 0;gap:12px}
+.dashboard-shell>header{padding:0 0 12px;border-bottom:1px solid #283645}
+.dashboard-shell>header>div:first-child{display:flex;align-items:center;gap:10px 14px;flex-wrap:wrap;min-width:0}
+.dashboard-shell>header h1{font-size:24px}
+.dashboard-shell>header p{margin:0;font-size:12px}
+.dashboard-layout{display:grid;grid-template-columns:minmax(275px,330px) minmax(0,1fr);gap:16px;min-height:0}
+.dashboard-sidebar,.dashboard-content{min-width:0;min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable;overscroll-behavior:contain;padding-bottom:20px}
+.dashboard-sidebar{padding-right:6px}
+.dashboard-content{padding-right:6px}
+.dashboard-sidebar .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:0 0 12px}
+.dashboard-sidebar .grid .panel:first-child{grid-column:1/-1}
+.dashboard-sidebar .grid .panel{padding:13px}
+.dashboard-sidebar .grid strong{font-size:22px;margin:6px 0}
+.dashboard-sidebar .grid .label{line-height:1.35;overflow-wrap:anywhere}
+.dashboard-sidebar .small{overflow-wrap:anywhere;line-height:1.45}
+.dashboard-sidebar .panel{padding:14px}
+.dashboard-sidebar .controls{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
+.dashboard-sidebar .controls label,.dashboard-sidebar .controls input,.dashboard-sidebar .controls button{width:100%;min-width:0}
+.dashboard-sidebar .controls input{margin-top:5px}
+.dashboard-sidebar #message:empty{display:none}
+.dashboard-sidebar #bookhealth p,.dashboard-sidebar #crosshealth,.dashboard-sidebar #priority-status{margin:8px 0}
+.dashboard-sidebar #sources{margin-top:12px}
+.dashboard-sidebar #bookhealth{border-top:1px solid #2a3849;margin-top:10px;padding-top:4px}
+.dashboard-content>.panel{min-width:0}
+.dashboard-content .paper-graphs{grid-template-columns:repeat(2,minmax(0,1fr))}
+.dashboard-content .paper-graphs>div{min-width:0}
+.dashboard-content .paper-grid{grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}
+.dashboard-content .scroll{max-width:100%;overflow:auto}
+.dashboard-content .paper-table{min-width:1060px}
+.paper-filters{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;margin:10px 0}
+.paper-filter-group{border:0;padding:0;margin:0;min-width:0;display:flex;align-items:center;flex-wrap:wrap;gap:7px}
+.paper-filter-group legend{color:#9daebf;font-size:11px;margin:0 0 6px;padding:0;font-weight:600}
+.paper-filter-option{display:inline-flex;align-items:center;gap:7px;cursor:pointer;border:1px solid #354759;padding:8px 10px;border-radius:7px;background:#202c3b;font-size:12px;white-space:nowrap;transition:background .12s,border-color .12s}
+.paper-filter-option:hover{border-color:#79b6ff}
+.paper-filter-option:has(input:checked){background:#17372f;border-color:#59bd9f;color:#c5f4e0}
+.paper-filter-option input{width:15px;height:15px;accent-color:#65c8ad;margin:0;padding:0;cursor:pointer}
+.paper-filter-option input:focus-visible{outline:2px solid #79b6ff;outline-offset:3px}
+.paper-filter-option .filter-count{font-size:11px;color:#a3b3c6;font-variant-numeric:tabular-nums}
+.paper-filter-option:has(input:checked) .filter-count{color:#c5f4e0}
+.paper-filter-clear{padding:7px 10px;font-size:12px;background:#202c3b;border-color:#40546a;align-self:flex-end}
+.paper-filter-clear:disabled{opacity:.5;cursor:default}
+.paper-filter-note{margin:5px 0 12px}
+.paper-table-count{font-variant-numeric:tabular-nums;margin:4px 0;color:#a3b3c6;font-size:12px}
+@media(max-width:1120px){.dashboard-layout{grid-template-columns:minmax(250px,290px) minmax(0,1fr)}.dashboard-content .paper-graphs,.dashboard-content .price-graphs{grid-template-columns:1fr}}
+@media(max-width:900px){.dashboard-shell{display:block;height:auto;padding:16px}.dashboard-shell>header{margin-bottom:12px}.dashboard-layout{display:block}.dashboard-sidebar,.dashboard-content{overflow:visible;overscroll-behavior:auto;padding:0;scrollbar-gutter:auto}.dashboard-sidebar .grid{grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}.dashboard-sidebar .grid .panel:first-child{grid-column:auto}.dashboard-sidebar .controls{display:flex;align-items:end}.dashboard-sidebar .controls label,.dashboard-sidebar .controls input,.dashboard-sidebar .controls button{width:auto}.dashboard-sidebar .controls input{width:125px}.dashboard-content .paper-graphs,.dashboard-content .price-graphs{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:620px){.dashboard-shell{padding:12px}.dashboard-sidebar .grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dashboard-sidebar .grid .panel:first-child{grid-column:1/-1}.dashboard-content .paper-graphs,.dashboard-content .price-graphs{grid-template-columns:1fr}.dashboard-content .paper-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.paper-filters{gap:10px}}
+</style></head><body><main class="dashboard-shell"><header><div><h1>Prediction Arb</h1><div class="tag">BTC | ETH | 15-minute only</div><p>Kalshi × Polymarket US · Fee-adjusted research</p></div><div class="tag">PAPER TRADING | NO LIVE TRADING</div></header>
+<div class="dashboard-layout"><aside class="dashboard-sidebar" aria-label="Simulation summary and controls" tabindex="0">
 <div class="grid"><div class="panel"><div class="label">Starting simulation balance</div><strong id="budget">—</strong><span class="small">Not a wallet balance</span></div><div class="panel"><div class="label">Latest reviewed cross-venue estimate</div><strong id="net">—</strong><span class="small">Not realized profit</span></div><div class="panel"><div class="label">Reviewed positive estimates</div><strong id="signals">0</strong><span class="small">Last 1,000 rows</span></div><div class="panel"><div class="label">Forward rechecks</div><strong id="forward">0 / 0</strong><span class="small">Survived / tested, model only</span></div><div class="panel"><div class="label">Latest scan duration</div><strong id="latency">—</strong><span class="small" id="status">Connecting</span></div></div>
 <section class="panel"><h2>Simulation controls</h2><div class="controls"><label>Starting USD budget<br><input id="amount" type="number" min="1" max="100000" step=".01"></label><button id="apply">Start new simulation</button><button class="danger" id="clear">Archive research CSVs</button></div><p id="message"></p><div class="small" id="sources">Awaiting market catalog</div><div id="bookhealth" class="small"></div><p id="crosshealth" class="small"></p><p id="priority-status" class="small">Awaiting opportunity</p></section>
-<section class="panel"><h2>Scan reliability and paper valuation</h2><p id="telemetry-sample" class="small">Waiting for scan telemetry</p><div class="paper-graphs"><div><h3>Two-sided books by venue</h3><div id="telemetry-venues"></div><h3>Liquidity and availability limits</h3><div id="telemetry-reasons"></div></div><div><h3>Two-sided books by contract phase</h3><div id="telemetry-phases"></div></div></div><p id="telemetry-valuation" class="small"></p><h3>Priority verification (recent scans)</h3><div id="priority-counts" class="small"></div><p class="small">Two-sided availability is sampled, not continuous uptime; one-sided books may still support a valid route. Missing quotes stay blank; missing marks are excluded from recent drawdown. Kalshi exchange quote age may be unknown.</p></section>
-<section class="panel"><div class="paper-heading"><h2>Exchange YES / NO price history — past hour</h2><label class="small">Asset <select id="price-asset"><option value="BTC">BTC</option><option value="ETH">ETH</option></select></label></div>
-<div class="price-graphs">
-<div><h3>Kalshi</h3><p id="kalshi-price-meta" class="small price-meta">Waiting for price history</p><canvas id="kalshi-price-chart" width="650" height="240" aria-label="Kalshi historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79d7bd"></i>YES ask</span><span><i class="dot" style="background:#f2a3a4"></i>NO ask</span></div></div>
-<div><h3>Polymarket US</h3><p id="poly-price-meta" class="small price-meta">Waiting for price history</p><canvas id="poly-price-chart" width="650" height="240" aria-label="Polymarket US historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79b6ff"></i>YES ask</span><span><i class="dot" style="background:#f5cb82"></i>NO ask</span></div></div>
-</div><p class="small">Both charts show the same rolling 60-minute window and price scale. Missing sides are gaps, never zero-valued quotes. Top-of-book asks only; lines break at market rollover and gaps in observations. Data logged to <code>btc-eth-15m-prices.csv</code>.</p></section>
+</aside><div class="dashboard-content" role="region" aria-label="Research and paper portfolio" tabindex="0">
 <section class="panel"><div class="paper-heading"><h2>Paper portfolio</h2><span class="tag" id="paper-status">Simulation only</span></div>
 <div class="controls"><label class="small"><input id="tp-enabled" type="checkbox" style="width:auto"> Automatic take-profit</label><label class="small">Net return target (%)<br><input id="tp-percent" type="number" min="0.01" max="100" step="0.01" value="3"></label><button id="tp-save">Save exit settings</button><span id="tp-message" class="small" role="status"></span></div><p class="small">Take-profit requires discovery plus fresh rechecks at +1s and +2s, adequate liquidity on both legs, and net return after modeled exit and entry costs plus reserve. No partial exits.</p>
 <p class="small">Reviewed pairs only. Paper fills require at least $0.02 estimated net after modeled fees and reserve. One entry per asset and 15-minute window.</p>
@@ -25,12 +72,33 @@
 <div class="panel"><div class="label">Awaiting exchange results</div><strong id="paper-pending">0</strong></div><div class="panel"><div class="label">Positions: open / closed</div><strong id="paper-count">0 / 0</strong></div>
 <div class="panel"><div class="label">Early exits / settlements</div><strong id="paper-exit-count">0 / 0</strong><span class="small" id="paper-exit-profit">-</span></div><div class="panel"><div class="label">Win / Loss (all opened)</div><strong id="paper-wl">0W / 0L</strong><span class="small" id="paper-wl-sub">0 opened</span></div>
 </div>
-<div class="paper-graphs"><div><h2>Balance over time (USD)</h2><canvas id="paper-balance-chart" width="650" height="240" aria-label="Simulated balance history"></canvas></div><div><h2>Profit over time (%)</h2><canvas id="paper-return-chart" width="650" height="240" aria-label="Simulated percentage return history"></canvas></div></div>
+<p id="legacy-note" class="small"></p><div class="paper-heading"><h2>Paper trades</h2><span id="paper-table-count" class="paper-table-count" aria-live="polite">Showing all recent trades</span></div>
+<div class="paper-filters" id="paper-filters">
+  <fieldset class="paper-filter-group"><legend>Trade status</legend>
+    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="open">Open <span class="filter-count" id="filter-open-count">0</span></label>
+    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="closed">Closed <span class="filter-count" id="filter-closed-count">0</span></label>
+    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="awaiting">Awaiting results <span class="filter-count" id="filter-awaiting-count">0</span></label>
+  </fieldset>
+  <fieldset class="paper-filter-group"><legend>Profit / loss</legend>
+    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="positive">Positive <span class="filter-count" id="filter-positive-count">0</span></label>
+    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="negative">Negative <span class="filter-count" id="filter-negative-count">0</span></label>
+  </fieldset>
+  <button type="button" class="paper-filter-clear" id="paper-filter-clear" disabled>Clear filters</button>
+</div>
+<p class="small paper-filter-note">Select statuses and/or profit filters to combine them. Profit uses current exit estimates for open trades and realized net for closed trades. Unavailable or zero P/L is not positive or negative.</p><div class="scroll"><table class="paper-table"><thead><tr><th>Opened</th><th>Asset / route</th><th>Pairs</th><th>Cost</th><th>Fees</th><th>Reserve</th><th>Current profit</th><th>Net proceeds</th><th>Entry estimate / Realized net</th><th>Status</th></tr></thead><tbody id="paper-trades"></tbody></table></div>
+<div style="margin-top:18px"><div class="paper-graphs"><div><h2>Balance over time (USD)</h2><canvas id="paper-balance-chart" width="650" height="240" aria-label="Simulated balance history"></canvas></div><div><h2>Profit over time (%)</h2><canvas id="paper-return-chart" width="650" height="240" aria-label="Simulated percentage return history"></canvas></div></div>
 <p class="small paper-note">Open-position exit estimates include modeled fees and expire when quotes are stale. Early take-profit exits are simulated using full-depth quotes from both venues; otherwise, paper settlement requires reported binary outcomes from both venues. If results are unavailable, funds remain locked. Each venue has its own virtual cash balance. Fills are simulated, not real.</p>
-<p id="legacy-note" class="small"></p><h2>Paper trades</h2><div class="scroll"><table class="paper-table"><thead><tr><th>Opened</th><th>Asset / route</th><th>Pairs</th><th>Cost</th><th>Fees</th><th>Reserve</th><th>Current profit</th><th>Net proceeds</th><th>Entry estimate / Realized net</th><th>Status</th></tr></thead><tbody id="paper-trades"></tbody></table></div></section>
+</div>
+</section>
+<section class="panel"><h2>Scan reliability and paper valuation</h2><p id="telemetry-sample" class="small">Waiting for scan telemetry</p><div class="paper-graphs"><div><h3>Two-sided books by venue</h3><div id="telemetry-venues"></div><h3>Liquidity and availability limits</h3><div id="telemetry-reasons"></div></div><div><h3>Two-sided books by contract phase</h3><div id="telemetry-phases"></div></div></div><p id="telemetry-valuation" class="small"></p><h3>Priority verification (recent scans)</h3><div id="priority-counts" class="small"></div><p class="small">Two-sided availability is sampled, not continuous uptime; one-sided books may still support a valid route. Missing quotes stay blank; missing marks are excluded from recent drawdown. Kalshi exchange quote age may be unknown.</p></section>
+<section class="panel"><div class="paper-heading"><h2>Exchange YES / NO price history — past hour</h2><label class="small">Asset <select id="price-asset"><option value="BTC">BTC</option><option value="ETH">ETH</option></select></label></div>
+<div class="price-graphs">
+<div><h3>Kalshi</h3><p id="kalshi-price-meta" class="small price-meta">Waiting for price history</p><canvas id="kalshi-price-chart" width="650" height="240" aria-label="Kalshi historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79d7bd"></i>YES ask</span><span><i class="dot" style="background:#f2a3a4"></i>NO ask</span></div></div>
+<div><h3>Polymarket US</h3><p id="poly-price-meta" class="small price-meta">Waiting for price history</p><canvas id="poly-price-chart" width="650" height="240" aria-label="Polymarket US historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79b6ff"></i>YES ask</span><span><i class="dot" style="background:#f5cb82"></i>NO ask</span></div></div>
+</div><p class="small">Both charts show the same rolling 60-minute window and price scale. Missing sides are gaps, never zero-valued quotes. Top-of-book asks only; lines break at market rollover and gaps in observations. Data logged to <code>btc-eth-15m-prices.csv</code>.</p></section>
 <section class="panel"><h2>Two-direction comparison</h2><div id="directions">Waiting for fresh cross-exchange books.</div><p class="small">Both opposite-outcome combinations use the same two book snapshots. Unreviewed matches are diagnostics only.</p></section><section class="panel"><h2>Estimated net per scan (USD) — All estimates</h2><canvas id="chart" width="1000" height="250" aria-label="Estimated net history"></canvas><p class="small">Includes all estimates (diagnostics and cross-venue), net of estimated fees and reserve.</p></section>
 <section class="panel"><h2>Potential contract matches — manual review required</h2><p>Matching asset, 15-minute UTC window and target alone do not establish identical settlement. Review outcome direction, full rules, deadlines, fee schedule, and payout before adding approval to approved-templates.json or approved-pairs.json.</p><div id="candidates">No candidates yet.</div></section>
-<section class="panel"><div class="paper-heading"><h2>Recent research estimates</h2><label class="small table-filter" for="pair-filter">Pair type <select id="pair-filter"><option value="all">All pairs</option><option value="Cross-venue">Kalshi / Polymarket</option><option value="Kalshi">Kalshi / Kalshi</option><option value="Polymarket US">Polymarket / Polymarket</option></select></label></div><p id="table-count" class="small table-count" aria-live="polite"></p><p class="small">YES and NO prices are weighted averages per individual contract (aligned outcomes). Combined cost, fees, reserve and estimated net are totals for all matched pairs. The modeled payout is $1 per pair only if outcomes are complementary. Hover over a title to see the full route.</p><div class="scroll"><table><thead><tr><th>Time</th><th>Venue / event</th><th>Pairs</th><th title="Weighted average per contract for the aligned YES outcome">YES price</th><th title="Weighted average per contract for the aligned NO outcome">NO price</th><th>Combined cost</th><th>Fees</th><th>Reserve</th><th>Est. net</th><th>Quote ms</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div></section></main><div id="full-title-tooltip" role="tooltip" hidden></div>
+<section class="panel"><div class="paper-heading"><h2>Recent research estimates</h2><label class="small table-filter" for="pair-filter">Pair type <select id="pair-filter"><option value="all">All pairs</option><option value="Cross-venue">Kalshi / Polymarket</option><option value="Kalshi">Kalshi / Kalshi</option><option value="Polymarket US">Polymarket / Polymarket</option></select></label></div><p id="table-count" class="small table-count" aria-live="polite"></p><p class="small">YES and NO prices are weighted averages per individual contract (aligned outcomes). Combined cost, fees, reserve and estimated net are totals for all matched pairs. The modeled payout is $1 per pair only if outcomes are complementary. Hover over a title to see the full route.</p><div class="scroll"><table><thead><tr><th>Time</th><th>Venue / event</th><th>Pairs</th><th title="Weighted average per contract for the aligned YES outcome">YES price</th><th title="Weighted average per contract for the aligned NO outcome">NO price</th><th>Combined cost</th><th>Fees</th><th>Reserve</th><th>Est. net</th><th>Quote ms</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div></section></div></div></main><div id="full-title-tooltip" role="tooltip" hidden></div>
 <script>
 const $=id=>document.getElementById(id);let current=null,editing=false,lastRevision=null,tpEditing=false;
 const usdPrecise=n=>Number.isFinite(n)?new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',minimumFractionDigits:2,maximumFractionDigits:6}).format(n):'-';
@@ -121,10 +189,42 @@ function renderPaper(p){
   $('paper-wl').textContent=wins+'W / '+losses+'L';
   $('paper-wl-sub').textContent=opened+' opened'+(decided?' · '+Math.round(wins/decided*100)+'% win rate':'');
   paperGraph('paper-balance-chart',p.history||[],'balance',usd,'#79d7bd');paperGraph('paper-return-chart',p.history||[],'return_pct',pct,'#79b6ff');
-  const tb=$('paper-trades'),fingerprint=JSON.stringify(p.trades||[]);
+  renderPaperTrades(p);
+}
+function paperTradeStatus(t){
+  return t.closed!=null?'closed':t.awaiting_settlement===true?'awaiting':'open';
+}
+function paperTradeNet(t){
+  const value=t.closed!=null?t.net:t.current_net;
+  return Number.isFinite(value)?value:null;
+}
+function matchesPaperFilter(t,name){
+  if(name==='positive'||name==='negative'){
+    const n=paperTradeNet(t);
+    return n!==null&&(name==='positive'?n>0:n<0);
+  }
+  return paperTradeStatus(t)===name;
+}
+function filterPaperTrades(trades,selected){
+  const states=selected.filter(f=>['open','closed','awaiting'].includes(f));
+  const signs=selected.filter(f=>['positive','negative'].includes(f));
+  return trades.filter(t=>(!states.length||states.some(f=>matchesPaperFilter(t,f)))&&(!signs.length||signs.some(f=>matchesPaperFilter(t,f))));
+}
+function selectedPaperFilters(){
+  return [...document.querySelectorAll('[data-paper-filter]:checked')].map(input=>input.dataset.paperFilter);
+}
+function renderPaperTrades(p){
+  const all=p?.trades||[],filters=selectedPaperFilters(),filtered=filterPaperTrades(all,filters);
+  const tb=$('paper-trades'),fingerprint=JSON.stringify(filtered);
+  const countText='Showing '+filtered.length+' of '+all.length+' recent trades';
+  $('paper-table-count').textContent=countText;
+  $('paper-filter-clear').disabled=filters.length===0;
+  for(const name of ['open','closed','awaiting','positive','negative']){
+    $('filter-'+name+'-count').textContent=all.filter(t=>matchesPaperFilter(t,name)).length;
+  }
   if(tb.dataset.fingerprint!==fingerprint){tb.dataset.fingerprint=fingerprint;tb.replaceChildren();
-    if(!p.trades?.length){const tr=el('tr',''),td=el('td','No qualifying paper trades yet. Waiting for profitable matched pairs.');td.colSpan=10;tr.append(td);tb.append(tr)}
-    (p.trades||[]).forEach(t=>{
+    if(!filtered.length){const tr=el('tr',''),td=el('td',all.length?'No trades match the selected filters.':'No qualifying paper trades yet. Waiting for profitable matched pairs.');td.colSpan=10;tr.append(td);tb.append(tr)}
+    filtered.forEach(t=>{
       const tr=el('tr','');
       const cur=t.closed==null?(Number.isFinite(t.current_net)?usdPrecise(t.current_net)+' ('+pct(t.current_return_pct)+')':'Waiting'):'—';
       const status=t.closed==null?(t.awaiting_settlement?'AWAITING EXCHANGE RESULTS':'OPEN - matures '+new Date(t.matures*1000).toLocaleTimeString()):((t.settlement_source==='TAKE_PROFIT'?'TAKE PROFIT '+pct(t.return_pct)+' | target '+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees):'VENUE RESULTS')+' - '+new Date(t.closed*1000).toLocaleString());
@@ -206,5 +306,9 @@ $('tp-save').onclick=async()=>{
   const b=$('tp-save');b.disabled=true;
   try{const r=await fetch('/api/take-profit',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('tp-enabled').checked,percent:$('tp-percent').value})});const x=await r.json();$('tp-message').textContent=x.message;if(x.ok){tpEditing=false;await update()}}
   catch(e){$('tp-message').textContent='Could not save exit settings: '+e.message}finally{b.disabled=false}
-};update();setInterval(update,2000);setInterval(()=>renderElapsed(current?.paper),1000);
+};
+$('paper-filters').addEventListener('change',()=>renderPaperTrades(current?.paper));
+$('paper-filter-clear').onclick=()=>{document.querySelectorAll('[data-paper-filter]').forEach(input=>input.checked=false);renderPaperTrades(current?.paper)};
+document.querySelectorAll('.dashboard-sidebar,.dashboard-content').forEach(pane=>pane.addEventListener('scroll',positionTooltip,{passive:true}));
+update();setInterval(update,2000);setInterval(()=>renderElapsed(current?.paper),1000);
 </script></body></html>
