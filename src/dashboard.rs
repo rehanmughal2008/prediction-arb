@@ -203,6 +203,41 @@ fn apply_action(
     }
     Ok(result)
 }
+fn paper_history_query(line: &str) -> Option<(usize, Vec<&str>)> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "GET" {
+        return None;
+    }
+    let query = parts.next()?.strip_prefix("/api/paper-history?")?;
+    if !matches!(parts.next()?, "HTTP/1.1" | "HTTP/1.0") || parts.next().is_some() {
+        return None;
+    }
+    let mut page = None;
+    let mut filters = None;
+    for item in query.split('&') {
+        let (key, value) = item.split_once('=')?;
+        match key {
+            "page" if page.is_none() => page = Some(value.parse::<usize>().ok()?),
+            "filters" if filters.is_none() => {
+                let f: Vec<_> = if value.is_empty() {
+                    vec![]
+                } else {
+                    value.split(',').collect()
+                };
+                if f.len() > 5
+                    || f.iter().any(|v| {
+                        !matches!(*v, "open" | "closed" | "awaiting" | "positive" | "negative")
+                    })
+                {
+                    return None;
+                }
+                filters = Some(f);
+            }
+            _ => return None,
+        }
+    }
+    Some((page?, filters.unwrap_or_default()))
+}
 fn serve(
     mut stream: TcpStream,
     live: &Arc<Mutex<Value>>,
@@ -231,6 +266,24 @@ fn serve(
                     .map(|x| x.clone())
                     .unwrap_or(json!({"status":"Unavailable"}));
                 ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","paper_balance":c.paper as f64/1_000_000.0,"revision":c.revision,"threshold":threshold as f64/1_000_000.0,"interval":state["polling"]["interval_secs"].as_u64().unwrap_or(interval),"live":state,"rows":read_rows(),"prices":read_prices(),"forward":forward_stats(),"paper":paper,"telemetry":crate::telemetry::recent_summary(paper["history"][0]["time"].as_u64())}).to_string())
+            }
+            _ if path.starts_with("GET /api/paper-history?") => {
+                if let Some((page, filters)) = paper_history_query(path) {
+                    let c = controls
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("settings unavailable"))?;
+                    (
+                        "200 OK",
+                        "application/json",
+                        c.ledger.history_page(page, &filters).to_string(),
+                    )
+                } else {
+                    (
+                        "400 Bad Request",
+                        "application/json",
+                        json!({"error":"Invalid history request"}).to_string(),
+                    )
+                }
             }
             "POST /api/balance HTTP/1.1"
             | "POST /api/clear HTTP/1.1"
@@ -286,6 +339,22 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paper_history_query_is_read_only_and_validated() {
+        assert_eq!(
+            paper_history_query("GET /api/paper-history?page=2&filters=open,positive HTTP/1.1"),
+            Some((2, vec!["open", "positive"]))
+        );
+        assert_eq!(
+            paper_history_query("GET /api/paper-history?page=1&filters= HTTP/1.0"),
+            Some((1, vec![]))
+        );
+        assert!(paper_history_query("POST /api/paper-history?page=1 HTTP/1.1").is_none());
+        assert!(
+            paper_history_query("GET /api/paper-history?page=1&filters=invalid HTTP/1.1").is_none()
+        );
+        assert!(paper_history_query("GET /api/paper-history?page=1&page=2 HTTP/1.1").is_none());
+    }
     #[test]
     fn partially_missing_prices_are_null_not_zero() {
         let csv="time,asset,venue,market,yes,no\n100,BTC,Kalshi,K,,0.01\n101,BTC,Polymarket US,P,0.99,\n102,BTC,Kalshi,K,,\n103,BTC,Kalshi,K,nan,0.5\n104,BTC,Kalshi,K,1.5,0.5\n";

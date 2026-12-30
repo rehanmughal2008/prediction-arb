@@ -665,6 +665,27 @@ impl Ledger {
         self.live_marks.remove(key);
         Ok(())
     }
+    fn trade_rows(&self, closed_limit: Option<usize>) -> Vec<Value> {
+        let s = &self.state;
+        let usd = |x: u64| x as f64 / ONE as f64;
+        let usdi = |x: i128| x as f64 / ONE as f64;
+        let open=s.open.iter().map(|t|{
+            let mark=self.live_marks.get(&t.key).filter(|(at,_)|crate::now().saturating_sub(*at)<=MARK_TTL).map(|(_,n)|usdi(*n));
+            json!({"asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":Value::Null,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(i128::from(t.payout())-i128::from(t.total())),"current_net":mark,"current_return_pct":mark.map(|n| n / usd(t.total()) * 100.0),"settlement_source":Value::Null,"awaiting_settlement":crate::now()>=t.matures})
+        });
+        let settled=s.settled.iter().rev().take(closed_limit.unwrap_or(usize::MAX)).map(|st|{
+            let t=&st.trade;let payout=st.kalshi_payout+st.poly_payout;
+            json!({"asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":st.closed,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":usd(payout),"net":usdi(i128::from(payout)-i128::from(t.total())),"current_net":Value::Null,"settlement_source":st.source,"exit_fees":usd(st.exit_fee),"target_pct":st.target_bps.map(|v|v as f64/100.0),"return_pct":usdi(i128::from(payout)-i128::from(t.total()))/usd(t.total())*100.0})
+        });
+        open.chain(settled).collect()
+    }
+
+    /// Read-only pagination of the current simulation, independent of the recent-trades snapshot.
+    pub fn history_page(&self, page: usize, filters: &[&str]) -> Value {
+        let mut rows = self.trade_rows(None);
+        rows.retain(|row| history_matches(row, filters));
+        paginate_history(rows, page)
+    }
     pub fn snapshot(&self) -> Value {
         let s = &self.state;
         let usd = |x: u64| x as f64 / ONE as f64;
@@ -694,14 +715,6 @@ impl Ledger {
                     .sum(),
             )
         };
-        let open=s.open.iter().map(|t|{
-            let mark=self.live_marks.get(&t.key).filter(|(at,_)|crate::now().saturating_sub(*at)<=MARK_TTL).map(|(_,n)|usdi(*n));
-            json!({"asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":Value::Null,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(i128::from(t.payout())-i128::from(t.total())),"current_net":mark,"current_return_pct":mark.map(|n| n / usd(t.total()) * 100.0),"settlement_source":Value::Null,"awaiting_settlement":crate::now()>=t.matures})
-        });
-        let settled=s.settled.iter().rev().take(100).map(|st|{
-            let t=&st.trade;let payout=st.kalshi_payout+st.poly_payout;
-            json!({"asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":st.closed,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":usd(payout),"net":usdi(i128::from(payout)-i128::from(t.total())),"current_net":Value::Null,"settlement_source":st.source,"exit_fees":usd(st.exit_fee),"target_pct":st.target_bps.map(|v|v as f64/100.0),"return_pct":usdi(i128::from(payout)-i128::from(t.total()))/usd(t.total())*100.0})
-        });
         let mut history = s
             .history
             .iter()
@@ -713,12 +726,88 @@ impl Ledger {
         if history.first() != s.history.first() {
             history.insert(0, s.history[0]);
         }
-        json!({"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len(),"pending_count":s.open.iter().filter(|t|crate::now()>=t.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count(),"closed_count":s.settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT").count(),"take_profit_profit":realized_by_source("TAKE_PROFIT"),"settlement_profit":realized_by_source("VENUE_RESULTS"),"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"total_opened":s.open.len()+s.settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":open.chain(settled).collect::<Vec<_>>(),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
+        json!({"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len(),"pending_count":s.open.iter().filter(|t|crate::now()>=t.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count(),"closed_count":s.settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT").count(),"take_profit_profit":realized_by_source("TAKE_PROFIT"),"settlement_profit":realized_by_source("VENUE_RESULTS"),"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"total_opened":s.open.len()+s.settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
     }
+}
+fn history_matches(row: &Value, filters: &[&str]) -> bool {
+    let closed = !row["closed"].is_null();
+    let state = if closed {
+        "closed"
+    } else if row["awaiting_settlement"].as_bool() == Some(true) {
+        "awaiting"
+    } else {
+        "open"
+    };
+    let net = if closed {
+        row["net"].as_f64()
+    } else {
+        row["current_net"].as_f64()
+    };
+    let status_filter = filters
+        .iter()
+        .any(|f| matches!(*f, "open" | "closed" | "awaiting"));
+    let sign_filter = filters
+        .iter()
+        .any(|f| matches!(*f, "positive" | "negative"));
+    (!status_filter || filters.contains(&state))
+        && (!sign_filter
+            || net.is_some_and(|v| {
+                (v > 0.0 && filters.contains(&"positive"))
+                    || (v < 0.0 && filters.contains(&"negative"))
+            }))
+}
+fn paginate_history(mut rows: Vec<Value>, requested: usize) -> Value {
+    const PAGE_SIZE: usize = 10;
+    // A paper entry is ordered by its original opening time, even after closing.
+    rows.sort_by(|a, b| {
+        b["opened"]
+            .as_u64()
+            .cmp(&a["opened"].as_u64())
+            .then_with(|| b["closed"].as_u64().cmp(&a["closed"].as_u64()))
+    });
+    let total = rows.len();
+    let pages = total.div_ceil(PAGE_SIZE).max(1);
+    let page = requested.clamp(1, pages);
+    let offset = (page - 1) * PAGE_SIZE;
+    let trades: Vec<_> = rows.into_iter().skip(offset).take(PAGE_SIZE).collect();
+    json!({"page":page,"pages":pages,"total":total,"trades":trades,"page_size":PAGE_SIZE})
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paper_history_pages_all_records_and_clamps_invalid_pages() {
+        let rows: Vec<_> = (1..=125)
+            .map(|i| json!({"opened":i,"closed":i+1000,"net":1.0}))
+            .collect();
+        let p = paginate_history(rows.clone(), 1);
+        assert_eq!(p["pages"], 13);
+        assert_eq!(p["total"], 125);
+        assert_eq!(p["trades"][0]["opened"], 125);
+        assert_eq!(p["trades"][9]["opened"], 116);
+        let p = paginate_history(rows.clone(), 2);
+        assert_eq!(p["trades"][0]["opened"], 115);
+        assert_eq!(p["trades"][9]["opened"], 106);
+        let last = paginate_history(rows, usize::MAX);
+        assert_eq!(last["page"], 13);
+        assert_eq!(last["trades"].as_array().unwrap().len(), 5);
+        let empty = paginate_history(vec![], 0);
+        assert_eq!(empty["page"], 1);
+        assert_eq!(empty["total"], 0);
+    }
+    #[test]
+    fn paper_history_filters_match_status_and_actual_profit() {
+        let active = json!({"closed":null,"current_net":1.0,"estimated_net":-1.0,"awaiting_settlement":false});
+        let pending = json!({"closed":null,"current_net":null,"estimated_net":1.0,"awaiting_settlement":true});
+        let closed = json!({"closed":5,"net":-1.0,"current_net":1.0});
+        assert!(history_matches(&active, &["open", "positive"]));
+        assert!(!history_matches(&active, &["closed", "positive"]));
+        assert!(history_matches(&pending, &["awaiting"]));
+        assert!(!history_matches(&pending, &["positive"]));
+        assert!(history_matches(&closed, &["closed", "negative"]));
+        assert!(!history_matches(&closed, &["positive"]));
+        assert!(history_matches(&closed, &["open", "closed", "negative"]));
+    }
     fn root() -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!(
             "paper-v2-test-{}-{}",

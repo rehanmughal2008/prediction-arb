@@ -51,3 +51,55 @@ test('does not cap open and pending positions at ten', () => {
   const rows=Array.from({length:14},(_,i)=>({id:i,opened:i,closed:null,awaiting_settlement:i%2===0}));
   assert.equal(context.limitPaperTrades(rows).length,14);
 });
+
+test('paginated history only loads when expanded, preserves page on refresh, and resets for filters', async () => {
+  const historyCode=html.match(/let historyPage=1,[\s\S]*?(?=function filterResearchRows\()/);
+  assert.ok(historyCode);
+  const elements=new Map();
+  const get=id=>{
+    if(!elements.has(id))elements.set(id,{
+      open:false,options:[],value:'1',disabled:false,textContent:'',
+      replaceChildren(){this.options=[]},append(option){this.options.push(option)}
+    });
+    return elements.get(id);
+  };
+  const requests=[];
+  const all=Array.from({length:20},(_,i)=>({id:i+1,net:i%2?1:-1}));
+  let filters=[],shown=[];
+  const paper={history:[{time:123}]};
+  const ctx=vm.createContext({
+    $:get,selectedPaperFilters:()=>filters,el:(_,text)=>({textContent:text}),
+    renderPaperRows:(_,rows)=>{shown=Array.from(rows,t=>t.id)},
+    current:{paper},
+    fetch:async url=>{
+      requests.push(url);
+      const q=new URL(url,'http://localhost').searchParams;
+      const rows=all.filter(t=>!q.get('filters').includes('positive')||t.net>0);
+      const pages=Math.max(1,Math.ceil(rows.length/10));
+      const page=Math.min(pages,Number(q.get('page')));
+      return {ok:true,json:async()=>({page,pages,total:rows.length,page_size:10,trades:rows.slice((page-1)*10,page*10)})};
+    }
+  });
+  vm.runInContext(historyCode[0],ctx);
+  await ctx.refreshPaperHistory(paper);
+  assert.equal(requests.length,0);
+  get('paper-history').open=true;
+  await ctx.refreshPaperHistory(paper);
+  assert.deepEqual(shown,[1,2,3,4,5,6,7,8,9,10]);
+  assert.equal(get('paper-history-page').options.length,2);
+  assert.equal(get('paper-history-prev').disabled,true);
+  await ctx.goPaperHistoryPage(2);
+  await new Promise(setImmediate);
+  assert.deepEqual(shown,[11,12,13,14,15,16,17,18,19,20]);
+  assert.equal(get('paper-history-page').value,'2');
+  assert.equal(get('paper-history-next').disabled,true);
+  await ctx.refreshPaperHistory(paper);
+  assert.match(requests.at(-1),/page=2/);
+  filters=['positive'];
+  ctx.resetPaperHistoryPage();
+  await ctx.refreshPaperHistory(paper);
+  assert.deepEqual(shown,[2,4,6,8,10,12,14,16,18,20]);
+  assert.equal(get('paper-history-page').value,'1');
+  assert.equal(get('paper-history-next').disabled,true);
+  assert.match(requests.at(-1),/page=1&filters=positive/);
+});

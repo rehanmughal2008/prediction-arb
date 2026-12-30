@@ -54,6 +54,18 @@
 @media(max-width:1120px){.dashboard-layout{grid-template-columns:minmax(250px,290px) minmax(0,1fr)}.dashboard-content .paper-graphs,.dashboard-content .price-graphs{grid-template-columns:1fr}}
 @media(max-width:900px){.dashboard-shell{display:block;height:auto;padding:16px}.dashboard-shell>header{margin-bottom:12px}.dashboard-layout{display:block}.dashboard-sidebar,.dashboard-content{overflow:visible;overscroll-behavior:auto;padding:0;scrollbar-gutter:auto}.dashboard-sidebar .grid{grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}.dashboard-sidebar .grid .panel:first-child{grid-column:auto}.dashboard-sidebar .controls{display:flex;align-items:end}.dashboard-sidebar .controls label,.dashboard-sidebar .controls input,.dashboard-sidebar .controls button{width:auto}.dashboard-sidebar .controls input{width:125px}.dashboard-content .paper-graphs,.dashboard-content .price-graphs{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:620px){.dashboard-shell{padding:12px}.dashboard-sidebar .grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dashboard-sidebar .grid .panel:first-child{grid-column:1/-1}.dashboard-content .paper-graphs,.dashboard-content .price-graphs{grid-template-columns:1fr}.dashboard-content .paper-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.paper-filters{gap:10px}}
+.paper-history{margin-top:14px;border:1px solid #344458;border-radius:9px;padding:0;background:#151e29}
+.paper-history>summary{padding:12px 14px;font-weight:600;color:#dce8f4;cursor:pointer}
+.paper-history>summary:hover{background:#1e2a37}
+.paper-history[open]>summary{border-bottom:1px solid #344458}
+.paper-history-body{padding:12px 14px}
+.paper-history-nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0 12px}
+.paper-history-nav button,.paper-history-nav select{padding:7px 11px;font-size:12px}
+.paper-history-nav button{background:#202c3b;border-color:#40546a}
+.paper-history-nav button:disabled,.paper-history-nav select:disabled{opacity:.45;cursor:default}
+.paper-history-nav label{display:flex;align-items:center;gap:6px}
+.paper-history-nav #paper-history-count{margin-left:auto}
+@media(max-width:620px){.paper-history-body{padding:10px}.paper-history-nav #paper-history-count{margin-left:0;width:100%}}
 </style></head><body><main class="dashboard-shell"><header><div><h1>Prediction Arb</h1><div class="tag">BTC | ETH | 15-minute only</div><p>Kalshi × Polymarket US · Fee-adjusted research</p></div><div class="tag">PAPER TRADING | NO LIVE TRADING</div></header>
 <div class="dashboard-layout"><aside class="dashboard-sidebar" aria-label="Simulation summary and controls" tabindex="0">
 <div class="grid"><div class="panel"><div class="label">Starting simulation balance</div><strong id="budget">—</strong><span class="small">Not a wallet balance</span></div><div class="panel"><div class="label">Latest reviewed cross-venue estimate</div><strong id="net">—</strong><span class="small">Not realized profit</span></div><div class="panel"><div class="label">Reviewed positive estimates</div><strong id="signals">0</strong><span class="small">Last 1,000 rows</span></div><div class="panel"><div class="label">Forward rechecks</div><strong id="forward">0 / 0</strong><span class="small">Survived / tested, model only</span></div><div class="panel"><div class="label">Latest scan duration</div><strong id="latency">—</strong><span class="small" id="status">Connecting</span></div></div>
@@ -86,6 +98,17 @@
   <button type="button" class="paper-filter-clear" id="paper-filter-clear" disabled>Clear filters</button>
 </div>
 <p class="small paper-filter-note">Shows the latest 10 matching closed trades plus all matching open and awaiting-results trades. Profit filters use current exit estimates or realized net; unavailable or zero P/L is excluded.</p><div class="scroll"><table class="paper-table"><thead><tr><th>Opened</th><th>Asset / route</th><th>Pairs</th><th>Cost</th><th>Fees</th><th>Reserve</th><th>Current profit</th><th>Net proceeds</th><th>Entry estimate / Realized net</th><th>Status</th></tr></thead><tbody id="paper-trades"></tbody></table></div>
+<details class="paper-history" id="paper-history">
+  <summary>Trade history</summary>
+  <div class="paper-history-body">
+    <p class="small paper-filter-note">Current simulation only. Uses the filters above and orders entries by opening time, newest first.</p>
+    <div class="paper-history-nav">
+      <button type="button" id="paper-history-prev" disabled>Previous</button>
+      <label class="small" for="paper-history-page">Page <select id="paper-history-page" disabled><option value="1">1</option></select></label>
+      <button type="button" id="paper-history-next" disabled>Next</button>
+      <span class="paper-table-count" id="paper-history-count" aria-live="polite">Expand to load history</span>
+    </div>
+    <div class="scroll"><table class="paper-table" aria-label="Paginated paper trade history"><thead><tr><th>Opened</th><th>Asset / route</th><th>Pairs</th><th>Cost</th><th>Fees</th><th>Reserve</th><th>Current profit</th><th>Net proceeds</th><th>Entry estimate / Realized net</th><th>Status</th></tr></thead><tbody id="paper-history-rows"></tbody></table></div></div></details>
 <div style="margin-top:18px"><div class="paper-graphs"><div><h2>Balance over time (USD)</h2><canvas id="paper-balance-chart" width="650" height="240" aria-label="Simulated balance history"></canvas></div><div><h2>Profit over time (%)</h2><canvas id="paper-return-chart" width="650" height="240" aria-label="Simulated percentage return history"></canvas></div></div>
 <p class="small paper-note">Open-position exit estimates include modeled fees and expire when quotes are stale. Early take-profit exits are simulated using full-depth quotes from both venues; otherwise, paper settlement requires reported binary outcomes from both venues. If results are unavailable, funds remain locked. Each venue has its own virtual cash balance. Fills are simulated, not real.</p>
 </div>
@@ -227,9 +250,14 @@ function renderPaperTrades(p){
   for(const name of ['open','closed','awaiting','positive','negative']){
     $('filter-'+name+'-count').textContent=all.filter(t=>matchesPaperFilter(t,name)).length;
   }
+  renderPaperRows(tb,filtered,all.length?'No trades match the selected filters.':'No qualifying paper trades yet. Waiting for profitable matched pairs.');
+  refreshPaperHistory(p);
+}
+function renderPaperRows(tb,trades,emptyMessage){
+  const fingerprint=JSON.stringify([trades,emptyMessage]);
   if(tb.dataset.fingerprint!==fingerprint){tb.dataset.fingerprint=fingerprint;tb.replaceChildren();
-    if(!filtered.length){const tr=el('tr',''),td=el('td',all.length?'No trades match the selected filters.':'No qualifying paper trades yet. Waiting for profitable matched pairs.');td.colSpan=10;tr.append(td);tb.append(tr)}
-    filtered.forEach(t=>{
+    if(!trades.length){const tr=el('tr',''),td=el('td',emptyMessage);td.colSpan=10;tr.append(td);tb.append(tr)}
+    trades.forEach(t=>{
       const tr=el('tr','');
       const cur=t.closed==null?(Number.isFinite(t.current_net)?usdPrecise(t.current_net)+' ('+pct(t.current_return_pct)+')':'Waiting'):'—';
       const status=t.closed==null?(t.awaiting_settlement?'AWAITING EXCHANGE RESULTS':'OPEN - matures '+new Date(t.matures*1000).toLocaleTimeString()):((t.settlement_source==='TAKE_PROFIT'?'TAKE PROFIT '+pct(t.return_pct)+' | target '+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees):'VENUE RESULTS')+' - '+new Date(t.closed*1000).toLocaleString());
@@ -242,6 +270,50 @@ function renderPaperTrades(p){
       tb.append(tr);
     });
   }
+}
+let historyPage=1,historyPages=1,historyRequest=0,historyBusyKey=null,historySession=null;
+function resetPaperHistoryPage(){
+  historyPage=1;historyPages=1;historyRequest++;historyBusyKey=null;
+}
+function renderPaperHistoryPage(data){
+  historyPage=data.page;historyPages=data.pages;
+  const select=$('paper-history-page');
+  if(select.options.length!==data.pages){
+    select.replaceChildren();
+    for(let i=1;i<=data.pages;i++){const option=el('option',String(i));option.value=String(i);select.append(option)}
+  }
+  if(select.value!==String(historyPage))select.value=String(historyPage);
+  select.disabled=data.pages<=1;
+  $('paper-history-prev').disabled=historyPage<=1;
+  $('paper-history-next').disabled=historyPage>=historyPages;
+  const start=(data.page-1)*data.page_size+1,end=start+data.trades.length-1;
+  $('paper-history-count').textContent=data.total?'Showing '+start+'–'+end+' of '+data.total+' matching trades':'No matching trades';
+  renderPaperRows($('paper-history-rows'),data.trades,'No trades match the selected filters.');
+}
+async function refreshPaperHistory(p){
+  if(!$('paper-history').open)return;
+  const session=p?.history?.[0]?.time;
+  if(session!==historySession){historySession=session;resetPaperHistoryPage()}
+  const filters=selectedPaperFilters();
+  const key=String(session)+'|'+historyPage+'|'+filters.join(',');
+  if(historyBusyKey===key)return;
+  const token=++historyRequest;
+  historyBusyKey=key;
+  try{
+    const response=await fetch('/api/paper-history?page='+historyPage+'&filters='+filters.join(','),{cache:'no-store'});
+    if(!response.ok)throw Error('History unavailable');
+    const data=await response.json();
+    if(token!==historyRequest||!$('paper-history').open)return;
+    renderPaperHistoryPage(data);
+  }catch(e){
+    if(token===historyRequest&&$('paper-history').open)$('paper-history-count').textContent='Unable to load trade history; retrying';
+  }finally{
+    if(token===historyRequest)historyBusyKey=null;
+  }
+}
+function goPaperHistoryPage(page){
+  historyPage=Math.max(1,Math.min(historyPages,Number(page)||1));
+  refreshPaperHistory(current?.paper);
 }
 function filterResearchRows(rows,filter){return filter==='all'?rows:rows.filter(row=>row.venue===filter)}
 function renderResearchRows(rows){
@@ -312,8 +384,12 @@ $('tp-save').onclick=async()=>{
   try{const r=await fetch('/api/take-profit',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('tp-enabled').checked,percent:$('tp-percent').value})});const x=await r.json();$('tp-message').textContent=x.message;if(x.ok){tpEditing=false;await update()}}
   catch(e){$('tp-message').textContent='Could not save exit settings: '+e.message}finally{b.disabled=false}
 };
-$('paper-filters').addEventListener('change',()=>renderPaperTrades(current?.paper));
-$('paper-filter-clear').onclick=()=>{document.querySelectorAll('[data-paper-filter]').forEach(input=>input.checked=false);renderPaperTrades(current?.paper)};
+$('paper-filters').addEventListener('change',()=>{resetPaperHistoryPage();renderPaperTrades(current?.paper)});
+$('paper-filter-clear').onclick=()=>{document.querySelectorAll('[data-paper-filter]').forEach(input=>input.checked=false);resetPaperHistoryPage();renderPaperTrades(current?.paper)};
+$('paper-history').addEventListener('toggle',()=>{if($('paper-history').open){refreshPaperHistory(current?.paper)}else{historyRequest++;historyBusyKey=null}});
+$('paper-history-page').onchange=()=>goPaperHistoryPage($('paper-history-page').value);
+$('paper-history-prev').onclick=()=>goPaperHistoryPage(historyPage-1);
+$('paper-history-next').onclick=()=>goPaperHistoryPage(historyPage+1);
 document.querySelectorAll('.dashboard-sidebar,.dashboard-content').forEach(pane=>pane.addEventListener('scroll',positionTooltip,{passive:true}));
 update();setInterval(update,2000);setInterval(()=>renderElapsed(current?.paper),1000);
 </script></body></html>
