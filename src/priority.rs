@@ -4,6 +4,7 @@ use std::collections::HashSet;
 const MIN_NET: i128 = 20_000;
 const SLOT: Duration = Duration::from_millis(500);
 const CONFIRM_WAIT: Duration = Duration::from_millis(250);
+const KALSHI_ENTRY_CUSHION_MAX: u64 = 15_000;
 
 #[derive(Clone)]
 pub enum Candidate {
@@ -414,6 +415,61 @@ struct Order {
     qty: u64,
     signal: [Book; 2],
 }
+fn kalshi_entry_cushion(
+    signal: &[Book; 2],
+    yes: [bool; 2],
+    qty: u64,
+    mult: u64,
+    k_cap: u64,
+) -> u64 {
+    if qty == 0 {
+        return 0;
+    }
+    let k_adj = execution::adjust(execution::side(&signal[0], yes[0]));
+    let p_adj = execution::adjust(execution::side(&signal[1], yes[1]));
+    let Some(p_cap) = execution::limit(&p_adj, qty) else {
+        return 0;
+    };
+    let Some((k_cost, k_fee)) = markets::single_leg_capped(&k_adj, qty, Venue::Kalshi, mult, k_cap)
+    else {
+        return 0;
+    };
+    let Some((p_cost, p_fee)) = markets::single_leg_capped(&p_adj, qty, Venue::Poly, mult, p_cap)
+    else {
+        return 0;
+    };
+    let buffer = qty * PAIR_RESERVE;
+    let signal_net = i128::from(qty * ONE) - i128::from(k_cost + p_cost + k_fee + p_fee + buffer);
+    if signal_net <= MIN_NET {
+        return 0;
+    }
+    let mut cushion = (((signal_net - MIN_NET) as u64) / qty)
+        .min(KALSHI_ENTRY_CUSHION_MAX)
+        .min((ONE - 1).saturating_sub(k_cap));
+    while cushion > 0 {
+        let test_cap = k_cap + cushion;
+        let Some((worst_k_cost, worst_k_fee)) = markets::single_leg_capped(
+            &[markets::Level {
+                price: test_cap,
+                qty,
+            }],
+            qty,
+            Venue::Kalshi,
+            mult,
+            test_cap,
+        ) else {
+            cushion = cushion.saturating_sub(1_000);
+            continue;
+        };
+        let worst_net = i128::from(qty * ONE)
+            - i128::from(worst_k_cost + worst_k_fee + p_cost + p_fee + buffer);
+        if worst_net >= MIN_NET {
+            return cushion;
+        }
+        cushion = cushion.saturating_sub(1_000);
+    }
+    0
+}
 fn execute(
     order: Order,
     books: &[(Market, Result<Book>)],
@@ -467,17 +523,41 @@ fn execute(
         let cap = execution::limit(&adjusted, qty).context("missing limit")?;
         let (cost, fee) = markets::single_leg_capped(&adjusted, qty, v, mult, cap)
             .context("missing submission depth")?;
+        let cushion = if !exit && v == Venue::Kalshi {
+            kalshi_entry_cushion(&signal, yes, qty, mult, cap)
+        } else {
+            0
+        };
+        if !exit && v == Venue::Kalshi {
+            event["kalshi_cap_cushion_micro"] = json!(cushion);
+        }
+        let effective_cap = cap.saturating_add(cushion).min(ONE - 1);
+        let (max_cost, max_fee) = if cushion > 0 {
+            markets::single_leg_capped(
+                &[markets::Level {
+                    price: effective_cap,
+                    qty,
+                }],
+                qty,
+                v,
+                mult,
+                effective_cap,
+            )
+            .unwrap_or((cost, fee))
+        } else {
+            (cost, fee)
+        };
         let budget = if exit {
             u64::MAX
         } else {
-            (cost + fee).min([cash.0, cash.1][i].saturating_sub(qty * PAIR_RESERVE / 2))
+            (max_cost + max_fee).min([cash.0, cash.1][i].saturating_sub(qty * PAIR_RESERVE / 2))
         };
         legs[i] = execution::sweep(
             execution::side(b, yes[i]),
             v,
             mult,
             qty,
-            cap,
+            effective_cap,
             budget,
             reference[0].price,
         );
@@ -626,15 +706,17 @@ pub async fn run(
         stage_event(audit, event)?;
     }
     let mut orders = vec![];
-    if !candidates.is_empty() {
-        let stage = 1u8;
-        let start = anchor + CONFIRM_WAIT;
+    for stage in [1u8, 2u8] {
+        if candidates.is_empty() {
+            break;
+        }
+        let start = anchor + CONFIRM_WAIT * u32::from(stage);
         let deadline = start + SLOT;
         show(
             live,
             format!(
-                "Confirmation +{}ms · {} candidates",
-                CONFIRM_WAIT.as_millis(),
+                "Confirmation {stage}/2 (+{}ms) · {} candidates",
+                (CONFIRM_WAIT * u32::from(stage)).as_millis(),
                 candidates.len()
             ),
         );
@@ -644,6 +726,7 @@ pub async fn run(
         } else {
             vec![]
         };
+        let mut next = vec![];
         for c in candidates {
             let mut event = c.event(stage);
             let (km, pm) = c.markets();
@@ -658,6 +741,10 @@ pub async fn run(
             event["evaluated_at"] = json!(now());
             event["evaluated_elapsed_ms"] = json!(c.at().elapsed().as_millis() as u64);
             match result {
+                Ok(_) if stage == 1 => {
+                    event["status"] = json!("CONFIRMED");
+                    next.push(c);
+                }
                 Ok(qty) => {
                     event["status"] = json!("SUBMITTED");
                     orders.push(Order {
@@ -684,6 +771,7 @@ pub async fn run(
             }
             stage_event(audit, event)?;
         }
+        candidates = next;
     }
     if !orders.is_empty() {
         let delay = execution::delay();
@@ -904,5 +992,75 @@ mod tests {
         assert_eq!(depth_buffered_max_qty(&pair, false, 70, &k, &p_thin), 46);
         let p_deep = book(600_000, 400_000, 120);
         assert_eq!(depth_buffered_max_qty(&pair, false, 70, &k, &p_deep), 70);
+    }
+    #[test]
+    fn kalshi_entry_cushion_allows_small_tick_while_preserving_min_net() {
+        let dir = std::env::temp_dir().join(format!("arb-cush-{}-{}", std::process::id(), now()));
+        std::fs::create_dir(&dir).unwrap();
+        let start = now() / 900 * 900;
+        let m = |venue, id: &str| Market {
+            venue,
+            asset: markets::Asset::Btc,
+            id: id.into(),
+            title: "test".into(),
+            rules: "test".into(),
+            close: markets::utc_format(start + 900),
+            window_start: start,
+            window_end: start + 900,
+            target: Some(1),
+        };
+        let pair = Match {
+            kalshi: m(Venue::Kalshi, "K2"),
+            poly: m(Venue::Poly, "P2"),
+            aligned: true,
+            kmult: 1000,
+            reviewed: true,
+        };
+        let mk_book = |yes, no, qty| Book {
+            yes: vec![markets::Level { price: yes, qty }],
+            no: vec![markets::Level { price: no, qty }],
+            elapsed: 10,
+            received: Instant::now(),
+            server_time: Some(markets::utc_format(now())),
+        };
+        let k_sig = mk_book(400_000, 600_000, 20);
+        let p_sig = mk_book(450_000, 550_000, 20);
+        let e = entry_fill(&pair, false, 10, &k_sig, &p_sig, (10 * ONE, 10 * ONE)).unwrap();
+        // Kalshi moves up +1.0c between submission and fill.
+        let k_fill = mk_book(410_000, 590_000, 20);
+        let p_fill = p_sig.clone();
+        let shared = Arc::new(Mutex::new(
+            controls::Controls::new(&dir, 20 * ONE as u128, true).unwrap(),
+        ));
+        let mut event = json!({});
+        let order = Order {
+            c: Candidate::entry(pair.clone(), false, e),
+            qty: 10,
+            signal: [k_sig.clone(), p_sig.clone()],
+        };
+        let status = execute(
+            order,
+            &[
+                (pair.kalshi.clone(), Ok(k_fill)),
+                (pair.poly.clone(), Ok(p_fill)),
+            ],
+            &shared,
+            0,
+            &mut event,
+        )
+        .unwrap();
+        assert_eq!(status, "OPENED");
+        assert_eq!(event["filled"], json!([10, 10]));
+        assert!(event["kalshi_cap_cushion_micro"].as_u64().unwrap() >= 10_000);
+        assert!(event["kalshi_cap_cushion_micro"].as_u64().unwrap() <= KALSHI_ENTRY_CUSHION_MAX);
+        // Tight spread at/below MIN_NET must receive zero cushion.
+        let k_tight = mk_book(480_000, 520_000, 20);
+        let p_tight = mk_book(500_000, 500_000, 20);
+        assert_eq!(
+            kalshi_entry_cushion(&[k_tight, p_tight], [true, false], 10, 1000, 481_000),
+            0
+        );
+        drop(shared);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
