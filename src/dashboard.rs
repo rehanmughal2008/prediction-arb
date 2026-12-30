@@ -67,11 +67,15 @@ fn price_window(data: &str, now: u64) -> Vec<Value> {
             if !(cutoff..=now).contains(&time) {
                 return None;
             }
-            let yes = v[4].parse::<f64>().ok()?;
-            let no = v[5].parse::<f64>().ok()?;
-            if !yes.is_finite() || !no.is_finite() {
-                return None;
-            }
+            let price = |s: &str| -> Option<Option<f64>> {
+                if s.is_empty() {
+                    return Some(None);
+                }
+                let p = s.parse::<f64>().ok()?;
+                (p.is_finite() && (0.0..=1.0).contains(&p)).then_some(Some(p))
+            };
+            let yes = price(v[4])?;
+            let no = price(v[5])?;
             Some(json!({
                 "time": time,
                 "asset": v[1],
@@ -226,7 +230,7 @@ fn serve(
                     .lock()
                     .map(|x| x.clone())
                     .unwrap_or(json!({"status":"Unavailable"}));
-                ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","paper_balance":c.paper as f64/1_000_000.0,"revision":c.revision,"threshold":threshold as f64/1_000_000.0,"interval":interval,"live":state,"rows":read_rows(),"prices":read_prices(),"forward":forward_stats(),"paper":paper,"telemetry":crate::telemetry::recent_summary(paper["history"][0]["time"].as_u64())}).to_string())
+                ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","paper_balance":c.paper as f64/1_000_000.0,"revision":c.revision,"threshold":threshold as f64/1_000_000.0,"interval":state["polling"]["interval_secs"].as_u64().unwrap_or(interval),"live":state,"rows":read_rows(),"prices":read_prices(),"forward":forward_stats(),"paper":paper,"telemetry":crate::telemetry::recent_summary(paper["history"][0]["time"].as_u64())}).to_string())
             }
             "POST /api/balance HTTP/1.1"
             | "POST /api/clear HTTP/1.1"
@@ -282,6 +286,15 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partially_missing_prices_are_null_not_zero() {
+        let csv="time,asset,venue,market,yes,no\n100,BTC,Kalshi,K,,0.01\n101,BTC,Polymarket US,P,0.99,\n102,BTC,Kalshi,K,,\n103,BTC,Kalshi,K,nan,0.5\n104,BTC,Kalshi,K,1.5,0.5\n";
+        let rows = price_window(csv, 104);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0]["yes"].is_null() && rows[0]["no"] == 0.01);
+        assert!(rows[1]["no"].is_null() && rows[1]["yes"] == 0.99);
+        assert!(rows[2]["yes"].is_null() && rows[2]["no"].is_null());
+    }
     #[test]
     fn price_history_keeps_the_full_hour_across_both_assets_and_venues() {
         let now = 10_000u64;

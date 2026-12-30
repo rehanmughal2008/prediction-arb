@@ -97,6 +97,30 @@ pub struct Book {
     pub received: Instant,
     pub server_time: Option<String>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Liquidity {
+    TwoSided,
+    OneSided,
+    Empty,
+}
+impl Liquidity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TwoSided => "TWO_SIDED",
+            Self::OneSided => "ONE_SIDED_LIQUIDITY",
+            Self::Empty => "NO_LIQUIDITY",
+        }
+    }
+}
+impl Book {
+    pub fn liquidity(&self) -> Liquidity {
+        match (self.yes.is_empty(), self.no.is_empty()) {
+            (false, false) => Liquidity::TwoSided,
+            (true, true) => Liquidity::Empty,
+            _ => Liquidity::OneSided,
+        }
+    }
+}
 #[derive(Clone)]
 pub struct Api {
     client: reqwest::Client,
@@ -715,18 +739,7 @@ impl Api {
         }
         let elapsed = start.elapsed().as_millis() as u64;
         ensure!(elapsed <= 2000, "book request exceeded 2 seconds");
-        ensure!(
-            !yes.is_empty() && !no.is_empty(),
-            "missing two-sided liquidity (parsed YES={}, NO={}; raw bids={}, offers={}; first bid={}, first offer={})",
-            yes.len(),
-            no.len(),
-            v.pointer("/marketData/bids")
-                .and_then(Value::as_array)
-                .map_or(0, |x| x.len()),
-            v.pointer("/marketData/offers")
-                .and_then(Value::as_array)
-                .map_or(0, |x| x.len()), v.pointer("/marketData/bids/0").map(|x|x.to_string().chars().take(180).collect::<String>()).unwrap_or("none".into()), v.pointer("/marketData/offers/0").map(|x|x.to_string().chars().take(180).collect::<String>()).unwrap_or("none".into())
-        );
+        // A valid empty/one-sided book is a liquidity observation, not a transport error.
         Ok(Book {
             yes,
             no,
@@ -1139,6 +1152,25 @@ mod tests {
         for x in [0, 86400, START, 1798581601, 1800000000] {
             assert_eq!(crate::utc_seconds(&utc_format(x)), Some(x));
         }
+    }
+    #[test]
+    fn explicitly_empty_book_sides_preserve_only_real_quotes() {
+        let (y, n) =
+            parse_k(&json!({"orderbook_fp":{"yes_dollars":[["0.99","9"]],"no_dollars":[]}}))
+                .unwrap();
+        assert!(y.is_empty());
+        assert_eq!(n[0].price, 10_000);
+        assert!(parse_k(&json!({"orderbook_fp":{"yes_dollars":[]}})).is_err());
+        let mut v = json!({"marketData":{"marketSlug":"x","state":"MARKET_STATE_OPEN","bids":[{"px":{"value":"0.9900","currency":"USD"},"qty":"10"}],"offers":[]}});
+        let (y, n, _) = parse_p(&v, "x").unwrap();
+        assert!(y.is_empty());
+        assert_eq!(n[0].price, 10_000);
+        v["marketData"]["bids"] = json!([]);
+        let (y, n, _) = parse_p(&v, "x").unwrap();
+        assert!(y.is_empty() && n.is_empty());
+        assert!(exit_quote(&y, 1, Venue::Poly, 1000).is_none());
+        v["marketData"]["offers"] = json!(null);
+        assert!(parse_p(&v, "x").is_err());
     }
     #[test]
     fn complementary_orderbook() {

@@ -163,6 +163,20 @@ pub fn scan(audit: &Value, found: usize, failed: usize, ms: u128, fallback: &str
             failed,
             ms
         );
+        if let Some(interval) = audit["polling"]["interval_secs"].as_u64() {
+            let mode = if audit["polling"]["slowed"] == true {
+                "liquidity backoff"
+            } else {
+                "normal"
+            };
+            let streak = audit["polling"]["liquidity_streak"]
+                .as_u64()
+                .unwrap_or_default();
+            s.push_str(&format!(
+                "  Polling: {}s ({mode}) | Liquidity-impaired scans: {streak}\n",
+                interval
+            ));
+        }
         let mut count = 0;
         for d in audit["decisions"].as_array().into_iter().flatten() {
             count += 1;

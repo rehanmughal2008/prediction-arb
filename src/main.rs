@@ -455,7 +455,52 @@ fn same_approved_pair(a: &Match, b: &Match) -> bool {
         && a.aligned == b.aligned
         && a.kmult == b.kmult
 }
+#[derive(Default)]
+struct LiquidityPolling {
+    streak: u32,
+    slowed: bool,
+}
+impl LiquidityPolling {
+    fn observe(&mut self, impaired: bool, recovered: bool) {
+        if impaired {
+            self.streak = self.streak.saturating_add(1);
+            if self.streak >= 3 {
+                self.slowed = true;
+            }
+        } else if recovered {
+            self.streak = 0;
+            self.slowed = false;
+        } else {
+            // API errors/unknown liquidity interrupt a consecutive streak, but cannot prove recovery.
+            self.streak = 0;
+        }
+    }
+    fn interval(&self, base: u64) -> u64 {
+        if self.slowed {
+            base.max(10)
+        } else {
+            base
+        }
+    }
+}
+fn route_has_liquidity(k: &Book, p: &Book, pair: &Match, reverse: bool) -> bool {
+    let (first, second, _, _) = sides(k, p, pair, reverse);
+    !first.is_empty() && !second.is_empty()
+}
+fn route_view(e: Option<Estimate>, k: &Book, p: &Book, pair: &Match, reverse: bool) -> Value {
+    let mut v = direction_json(e, direction_label(pair, reverse));
+    v["status"] = json!(if e.is_some() {
+        "ESTIMATED"
+    } else if !route_has_liquidity(k, p, pair, reverse) {
+        "INSUFFICIENT_LIQUIDITY"
+    } else {
+        "INSUFFICIENT_DEPTH_OR_BUDGET"
+    });
+    v
+}
 struct Scanner {
+    polling: LiquidityPolling,
+    base_interval: u64,
     kalshi: Vec<Market>,
     poly: Vec<Market>,
     discovery: Vec<Value>,
@@ -469,6 +514,8 @@ struct Scanner {
 impl Scanner {
     fn new() -> Self {
         Self {
+            polling: LiquidityPolling::default(),
+            base_interval: 5,
             kalshi: vec![],
             poly: vec![],
             discovery: vec![],
@@ -675,19 +722,21 @@ impl Scanner {
             match result {
                 Ok((m, Ok(b))) => {
                     health.push(format!(
-                        "{} {} ({}): {}ms, {} YES / {} NO levels; timestamp: {}",
+                        "{} {} ({}): {}ms, {} YES / {} NO levels; {}; timestamp: {}",
                         m.venue.name(),
                         m.asset.name(),
                         m.id,
                         b.elapsed,
                         b.yes.len(),
                         b.no.len(),
+                        b.liquidity().label(),
                         b.server_time
                             .as_deref()
                             .unwrap_or("not provided; local receipt only")
                     ));
                     let mut entry = telemetry::market_fields(&m, now());
                     entry["status"] = json!("RECEIVED");
+                    entry["liquidity"] = json!(b.liquidity().label());
                     entry["latency_ms"] = json!(b.elapsed);
                     entry["server_time"] = json!(b.server_time);
                     entry["yes_levels"] = json!(b.yes.len());
@@ -728,6 +777,8 @@ impl Scanner {
         // Exactly four expected venue/asset slots even when catalog discovery fails.
         let at = now();
         let mut gaps = 0;
+        let mut liquidity_impaired = false;
+        let mut all_two_sided = true;
         for venue in [Venue::Kalshi, Venue::Poly] {
             for asset in [markets::Asset::Btc, markets::Asset::Eth] {
                 let catalog = if venue == Venue::Kalshi {
@@ -739,17 +790,30 @@ impl Scanner {
                     .iter()
                     .filter(|m| m.asset == asset && m.active_at(at))
                     .collect();
-                let usable = markets.iter().any(|m| {
-                    get(m).is_some_and(|b| {
-                        b.received.elapsed() <= Duration::from_secs(2)
-                            && b.server_time.as_deref().map_or(
-                                venue == Venue::Kalshi && !strict_exchange_timestamps(),
-                                |v| utc_seconds(v).is_some_and(|x| at.abs_diff(x) <= 10),
-                            )
-                    })
-                });
-                let status = if usable {
+                let fresh = |b: &Book| {
+                    b.received.elapsed() <= Duration::from_secs(2)
+                        && b.server_time.as_deref().map_or(
+                            venue == Venue::Kalshi && !strict_exchange_timestamps(),
+                            |v| utc_seconds(v).is_some_and(|x| at.abs_diff(x) <= 10),
+                        )
+                };
+                let available: Vec<_> = markets
+                    .iter()
+                    .filter_map(|m| get(m))
+                    .filter(|b| fresh(b))
+                    .collect();
+                let status = if available
+                    .iter()
+                    .any(|b| b.liquidity() == markets::Liquidity::TwoSided)
+                {
                     "USABLE"
+                } else if available
+                    .iter()
+                    .any(|b| b.liquidity() == markets::Liquidity::OneSided)
+                {
+                    "ONE_SIDED_LIQUIDITY"
+                } else if !available.is_empty() {
+                    "NO_LIQUIDITY"
                 } else if markets.is_empty() {
                     "MISSING_CATALOG"
                 } else if markets.iter().any(|m| get(m).is_some()) {
@@ -757,8 +821,14 @@ impl Scanner {
                 } else {
                     "BOOK_REJECTED"
                 };
-                if !usable {
-                    gaps += 1
+                liquidity_impaired |= matches!(status, "ONE_SIDED_LIQUIDITY" | "NO_LIQUIDITY");
+                all_two_sided &= status == "USABLE";
+                // Catalog recovery targets transport/discovery failures, not ordinary thin markets.
+                if matches!(
+                    status,
+                    "MISSING_CATALOG" | "LOCAL_OR_TIMESTAMP_STALE" | "BOOK_REJECTED"
+                ) {
+                    gaps += 1;
                 }
                 let left = markets
                     .first()
@@ -771,6 +841,22 @@ impl Scanner {
         } else {
             self.consecutive_book_gaps.saturating_add(1)
         };
+        let previous_interval = self.polling.interval(self.base_interval);
+        self.polling.observe(liquidity_impaired, all_two_sided);
+        let next_interval = self.polling.interval(self.base_interval);
+        audit.value["polling"] = json!({"previous_interval_secs":previous_interval,"interval_secs":next_interval,
+            "base_interval_secs":self.base_interval,"liquidity_streak":self.polling.streak,"slowed":self.polling.slowed,
+            "liquidity_impaired":liquidity_impaired,"all_two_sided":all_two_sided});
+        if previous_interval != next_interval {
+            console::warning(&format!(
+                "Liquidity polling: {previous_interval}s -> {next_interval}s ({})",
+                if self.polling.slowed {
+                    "three consecutive impaired scans"
+                } else {
+                    "fresh two-sided books recovered"
+                }
+            ));
+        }
         // Reuse the exact same current snapshots for forward validation and both route directions.
         for pending in self.pending.drain(..) {
             let still_reviewed = self.pairs.iter().any(|p| {
@@ -831,21 +917,25 @@ impl Scanner {
             if !m.active_at(now()) || b.received.elapsed() > Duration::from_secs(2) {
                 continue;
             }
-            if let (Some(y), Some(n)) = (b.yes.first(), b.no.first()) {
-                log(
-                    "btc-eth-15m-prices.csv",
-                    "unix_time,asset,venue,market_id,yes_ask,no_ask",
-                    &format!(
-                        "{},{},{},{},{},{}",
-                        now(),
-                        m.asset.name(),
-                        m.venue.name(),
-                        m.id,
-                        money(y.price as i128),
-                        money(n.price as i128)
-                    ),
-                )?;
-            }
+            // Record each observed ask independently; blanks mean no executable price.
+            log(
+                "btc-eth-15m-prices.csv",
+                "unix_time,asset,venue,market_id,yes_ask,no_ask",
+                &format!(
+                    "{},{},{},{},{},{}",
+                    now(),
+                    m.asset.name(),
+                    m.venue.name(),
+                    m.id,
+                    b.yes
+                        .first()
+                        .map(|l| money(l.price as i128))
+                        .unwrap_or_default(),
+                    b.no.first()
+                        .map(|l| money(l.price as i128))
+                        .unwrap_or_default()
+                ),
+            )?;
             if m.rules.is_empty() {
                 continue;
             }
@@ -863,7 +953,7 @@ impl Scanner {
                 found += 1;
             }
         }
-        // Refresh live mark-to-market profit for all open paper trades every 5s scan.
+        // Refresh marks for open paper trades on each regular scan.
         guard.ledger.clear_marks();
         let open_list = guard.ledger.open_trades();
         for t in open_list {
@@ -882,6 +972,10 @@ impl Scanner {
                 }
                 let k_opp = if t.kalshi_side_yes { &k.no } else { &k.yes };
                 let p_opp = if t.poly_side_yes { &p.no } else { &p.yes };
+                if k_opp.is_empty() || p_opp.is_empty() {
+                    audit.push("marks",json!({"trade_key":t.key,"asset":t.asset,"status":"INSUFFICIENT_EXIT_LIQUIDITY","net_micro":Value::Null,"kalshi_exit_levels":k_opp.len(),"poly_exit_levels":p_opp.len()}));
+                    continue;
+                }
                 if let (Some(k_exit), Some(p_exit)) = (
                     markets::exit_quote(k_opp, t.qty, Venue::Kalshi, t.kmult),
                     markets::exit_quote(p_opp, t.qty, Venue::Poly, t.kmult),
@@ -926,7 +1020,7 @@ impl Scanner {
                     if timing(k, p) && markets::compatible_target(&pair.kalshi, &pair.poly) =>
                 {
                     let directions = cross_directions(k, p, pair, budget);
-                    comparisons.push(json!({"asset":asset,"event":pair.kalshi.title,"reviewed":pair.reviewed,"routes":[direction_json(directions[0],direction_label(pair,false)),direction_json(directions[1],direction_label(pair,true))],"best":best_cross(directions).map(|(_,r)|if r{1}else{0})}));
+                    comparisons.push(json!({"asset":asset,"event":pair.kalshi.title,"reviewed":pair.reviewed,"routes":[route_view(directions[0],k,p,pair,false),route_view(directions[1],k,p,pair,true)],"best":best_cross(directions).map(|(_,r)|if r{1}else{0})}));
                     if let Some((e, reverse)) = best_cross(directions) {
                         let status = if pair.reviewed && e.net >= 20_000 {
                             "REVIEWED_ESTIMATE"
@@ -998,10 +1092,18 @@ impl Scanner {
                                 decision = "ENTRY_DEPTH_OR_VENUE_FUNDS";
                             }
                         }
-                        audit.push("decisions",json!({"asset":asset,"kalshi":pair.kalshi.id,"poly":pair.poly.id,"status":decision,
+                        audit.push("decisions",json!({"asset":asset,"kalshi":pair.kalshi.id,"poly":pair.poly.id,"status":decision,"route_liquidity":[route_has_liquidity(k,p,pair,false),route_has_liquidity(k,p,pair,true)],
                           "estimated_net_micro":e.net,"quantity":e.qty,"seconds_remaining":secs_left,"phase":telemetry::phase(secs_left),"reviewed":pair.reviewed,"venue_cash_micro":guard.ledger.cash_by_venue()}));
                     } else {
-                        audit.push("decisions",json!({"asset":asset,"kalshi":pair.kalshi.id,"poly":pair.poly.id,"status":"NO_DEPTH_OR_RESEARCH_BUDGET","seconds_remaining":pair.kalshi.window_end.saturating_sub(now())}));
+                        let reason = if !route_has_liquidity(k, p, pair, false)
+                            && !route_has_liquidity(k, p, pair, true)
+                        {
+                            "INSUFFICIENT_LIQUIDITY"
+                        } else {
+                            "NO_DEPTH_OR_RESEARCH_BUDGET"
+                        };
+                        audit.push("decisions",json!({"asset":asset,"kalshi":pair.kalshi.id,"poly":pair.poly.id,"status":reason,"route_liquidity":[route_has_liquidity(k,p,pair,false),route_has_liquidity(k,p,pair,true)],"seconds_remaining":pair.kalshi.window_end.saturating_sub(now())}));
+                        latest.push(format!("{asset}: {}", reason.replace('_', " ")));
                     }
                 }
                 (Some(k), Some(p)) => {
@@ -1054,7 +1156,7 @@ impl Scanner {
         let src = &self.catalog_status;
         set_live(
             live,
-            json!({"status":if found>0{"Research scan completed"}else{"No eligible quotes"},"scanned":found,"failed":failed,"scan_ms":start.elapsed().as_millis(),"kalshi":src.0,"poly":src.1,"candidates":self.discovery,"reviewed_pairs":self.pairs.iter().filter(|p|p.reviewed).count(),"latest":latest.join(" | "),"cross":comparisons,"book_health":health,"cross_status":cross_status,"candidate_count":self.discovery.len()}),
+            json!({"status":if found>0{"Research scan completed"}else{"No eligible quotes"},"scanned":found,"failed":failed,"scan_ms":start.elapsed().as_millis(),"kalshi":src.0,"poly":src.1,"candidates":self.discovery,"reviewed_pairs":self.pairs.iter().filter(|p|p.reviewed).count(),"latest":latest.join(" | "),"cross":comparisons,"book_health":health,"cross_status":cross_status,"candidate_count":self.discovery.len(),"polling":audit.value["polling"]}),
         );
         console::scan(
             &audit.value,
@@ -1234,12 +1336,15 @@ async fn main() -> Result<()> {
             for m in items.iter().take(12) {
                 match api.book(m).await {
                     Ok(b) => {
-                        usable += 1;
+                        if b.liquidity() != markets::Liquidity::Empty {
+                            usable += 1;
+                        }
                         println!(
-                            "{} {} | {}: OK, {}ms, {} YES and {} NO levels, timestamp {:?}",
+                            "{} {} | {}: {}, {}ms, {} YES and {} NO levels, timestamp {:?}",
                             venue.name(),
                             m.id,
                             m.title,
+                            b.liquidity().label(),
                             b.elapsed,
                             b.yes.len(),
                             b.no.len(),
@@ -1354,6 +1459,7 @@ async fn main() -> Result<()> {
     }
     let api = Api::new()?;
     let mut scanner = Scanner::new();
+    scanner.base_interval = scan_secs;
     let mut revision = 0;
     let mut settlement_cursor = 0usize;
     let settlement_worker = if once {
@@ -1378,6 +1484,7 @@ async fn main() -> Result<()> {
             }
         }))
     };
+    let mut current_interval = scan_secs;
     let mut ticker = tokio::time::interval(Duration::from_secs(scan_secs));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1392,13 +1499,14 @@ async fn main() -> Result<()> {
         if r != revision {
             revision = r;
             scanner = Scanner::new();
+            scanner.base_interval = scan_secs;
         }
         let result = tokio::select! {r=scanner.scan(&api,&controls,revision,budget,&live,once)=>r,s=tokio::signal::ctrl_c()=>{s?;break;}};
         if let Err(e) = result {
             if controls.lock().unwrap().revision == revision {
                 set_live(
                     &live,
-                    json!({"status":"Scan unavailable","error":e.to_string()}),
+                    json!({"status":"Scan unavailable","error":e.to_string(),"polling":{"interval_secs":scanner.polling.interval(scan_secs),"base_interval_secs":scan_secs,"liquidity_streak":scanner.polling.streak,"slowed":scanner.polling.slowed}}),
                 );
                 console::warning(&format!("{e:#}"));
                 if once {
@@ -1408,6 +1516,13 @@ async fn main() -> Result<()> {
         }
         if once {
             break;
+        }
+        let desired = scanner.polling.interval(scan_secs);
+        if desired != current_interval {
+            current_interval = desired;
+            let delay = Duration::from_secs(desired);
+            ticker = tokio::time::interval_at(tokio::time::Instant::now() + delay, delay);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         }
     }
     if let Some(worker) = settlement_worker {
@@ -1450,6 +1565,25 @@ mod tests {
         assert!(approved(&k, &changed, &yes).is_none());
     }
     #[test]
+    fn adaptive_polling_requires_three_consecutive_liquidity_scans_and_recovers() {
+        let mut p = LiquidityPolling::default();
+        p.observe(true, false);
+        p.observe(true, false);
+        assert_eq!(p.interval(5), 5);
+        p.observe(false, false); // transport failure: does not count as liquidity
+        p.observe(true, false);
+        p.observe(true, false);
+        assert_eq!(p.interval(5), 5);
+        p.observe(true, false);
+        assert_eq!(p.interval(5), 10);
+        assert_eq!(p.interval(20), 20);
+        p.observe(false, false); // unknown books cannot prove recovery
+        assert_eq!(p.interval(5), 10);
+        p.observe(false, true);
+        assert_eq!(p.interval(5), 5);
+        assert_eq!(p.streak, 0);
+    }
+    #[test]
     fn picks_profitable_reverse_from_same_books() {
         let make_market = |venue| Market {
             asset: markets::Asset::Btc,
@@ -1482,6 +1616,27 @@ mod tests {
         assert!(d[0].unwrap().net < 0);
         assert!(d[1].unwrap().net > 0);
         assert!(best_cross(d).unwrap().1);
+        // Keep just the exact sides of the profitable reverse direction.
+        let mut k_one = k.clone();
+        k_one.yes.clear();
+        let mut p_one = p.clone();
+        p_one.no.clear();
+        assert_eq!(k_one.liquidity(), markets::Liquidity::OneSided);
+        assert_eq!(p_one.liquidity(), markets::Liquidity::OneSided);
+        assert!(!route_has_liquidity(&k_one, &p_one, &m, false));
+        assert!(route_has_liquidity(&k_one, &p_one, &m, true));
+        let partial = cross_directions(&k_one, &p_one, &m, 10 * ONE);
+        assert!(partial[0].is_none());
+        assert!(partial[1].unwrap().net > 0);
+        let funded = paper_directions(&k_one, &p_one, &m, (5 * ONE, 5 * ONE));
+        assert!(funded[0].is_none() && funded[1].unwrap().net > 0);
+        assert_eq!(
+            route_view(partial[0], &k_one, &p_one, &m, false)["status"],
+            "INSUFFICIENT_LIQUIDITY"
+        );
+        p_one.yes.clear();
+        assert_eq!(p_one.liquidity(), markets::Liquidity::Empty);
+        assert!(best_cross(cross_directions(&k_one, &p_one, &m, 10 * ONE)).is_none());
         let d = cross_directions(
             &book(510_000, 510_000),
             &book(510_000, 510_000),

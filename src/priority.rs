@@ -213,6 +213,10 @@ fn entry_fill(
     available: (u64, u64),
 ) -> Result<Estimate> {
     let (y, n, v1, v2) = sides(k, p, pair, reverse);
+    ensure!(
+        !y.is_empty() && !n.is_empty(),
+        "required route liquidity missing"
+    );
     let (cap1, cap2) = if reverse {
         (available.1, available.0)
     } else {
@@ -234,8 +238,10 @@ fn entry_fill(
 }
 fn book_health(books: &[(Market, Result<Book>)], m: &Market) -> Value {
     match fetch_market(books, m) {
-        Ok(b) => json!({"status":"RECEIVED","latency_ms":b.elapsed,"server_time":b.server_time,
-            "yes_levels":b.yes.len(),"no_levels":b.no.len(),"yes_ask_micro":b.yes.first().map(|l|l.price),"no_ask_micro":b.no.first().map(|l|l.price)}),
+        Ok(b) => {
+            json!({"status":"RECEIVED","liquidity":b.liquidity().label(),"latency_ms":b.elapsed,"server_time":b.server_time,
+            "yes_levels":b.yes.len(),"no_levels":b.no.len(),"yes_ask_micro":b.yes.first().map(|l|l.price),"no_ask_micro":b.no.first().map(|l|l.price)})
+        }
         Err(e) => json!({"status":"REJECTED","error":format!("{e:#}")}),
     }
 }
