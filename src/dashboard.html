@@ -16,6 +16,7 @@
 <div class="controls"><label class="small"><input id="tp-enabled" type="checkbox" style="width:auto"> Automatic take-profit</label><label class="small">Net return target (%)<br><input id="tp-percent" type="number" min="0.01" max="100" step="0.01" value="3"></label><button id="tp-save">Save exit settings</button><span id="tp-message" class="small" role="status"></span></div><p class="small">Take-profit requires discovery plus fresh rechecks at +1s and +2s, adequate liquidity on both legs, and net return after modeled exit and entry costs plus reserve. No partial exits.</p>
 <p class="small">Reviewed pairs only. Paper fills require at least $0.02 estimated net after modeled fees and reserve. One entry per asset and 15-minute window.</p>
 <div class="grid paper-grid">
+<div class="panel"><div class="label">Simulation time elapsed</div><strong id="simulation-elapsed" style="font-variant-numeric:tabular-nums">-</strong><span class="small" id="simulation-started">Since simulation started</span></div>
 <div class="panel"><div class="label">Current balance (book value)</div><strong id="paper-balance">-</strong></div>
 <div class="panel"><div class="label">Available cash (total)</div><strong id="paper-cash">-</strong></div><div class="panel"><div class="label">Kalshi virtual cash</div><strong id="kalshi-cash">-</strong></div><div class="panel"><div class="label">Polymarket virtual cash</div><strong id="poly-cash">-</strong></div>
 <div class="panel"><div class="label">Locked capital</div><strong id="paper-locked">-</strong></div>
@@ -95,7 +96,19 @@ function paperGraph(id,history,key,format,color){
   ctx.fillStyle='#a3b3c6';ctx.fillText(new Date(loT*1000).toLocaleTimeString(),75,h-10);ctx.textAlign='right';ctx.fillText(new Date(hiT*1000).toLocaleTimeString(),w-15,h-10);ctx.textAlign='left';
 }
 const pct=n=>Number.isFinite(n)?(n>0?'+':'')+n.toFixed(2)+'%':'-';
+function formatElapsed(start,now){
+  if(!Number.isFinite(start)||!Number.isFinite(now)||start<0)return '-';
+  const secs=Math.max(0,Math.floor(now-start)),days=Math.floor(secs/86400),hours=Math.floor(secs%86400/3600),minutes=Math.floor(secs%3600/60),seconds=secs%60;
+  const clock=[hours,minutes,seconds].map(v=>String(v).padStart(2,'0')).join(':');
+  return days?days+'d '+clock:clock;
+}
+function renderElapsed(p){
+  const start=p?.history?.[0]?.time;
+  $('simulation-elapsed').textContent=formatElapsed(start,Date.now()/1000);
+  $('simulation-started').textContent=Number.isFinite(start)?'Started '+new Date(start*1000).toLocaleString():'Since simulation started';
+}
 function renderPaper(p){
+  renderElapsed(p);
   if(!p)return;
   if(!tpEditing){$('tp-enabled').checked=p.take_profit_enabled===true;$('tp-percent').value=p.take_profit_pct??3}
   $('paper-balance').textContent=usdPrecise(p.balance);$('paper-cash').textContent=usdPrecise(p.cash);$('paper-locked').textContent=usdPrecise(p.locked);
@@ -193,5 +206,5 @@ $('tp-save').onclick=async()=>{
   const b=$('tp-save');b.disabled=true;
   try{const r=await fetch('/api/take-profit',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('tp-enabled').checked,percent:$('tp-percent').value})});const x=await r.json();$('tp-message').textContent=x.message;if(x.ok){tpEditing=false;await update()}}
   catch(e){$('tp-message').textContent='Could not save exit settings: '+e.message}finally{b.disabled=false}
-};update();setInterval(update,2000);
+};update();setInterval(update,2000);setInterval(()=>renderElapsed(current?.paper),1000);
 </script></body></html>
