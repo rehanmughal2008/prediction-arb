@@ -216,6 +216,7 @@ pub fn market_fields(m: &crate::markets::Market, at: u64) -> Value {
     json!({"asset":m.asset.name(),"venue":m.venue.name(),"market_id":m.id,"window_start":m.window_start,
         "window_end":m.window_end,"seconds_remaining":left,"phase":phase(left),"observed":at})
 }
+pub const GIT_COMMIT: &str = env!("GIT_COMMIT_HASH");
 pub fn config_tag(
     bond: crate::bonding::BondPolicy,
     lead: crate::leading::LeadPolicy,
@@ -224,19 +225,23 @@ pub fn config_tag(
     slip_micro: u64,
 ) -> String {
     format!(
-        "v{}|delay={}ms|slip={}|bond={}s/{}-{}c/{}bps/early={}|lead={}-{}c/gap{}/spot{}/tp{}/sl{}|arbtp={}",
+        "v{}+{}|delay={}ms|slip={}|bond={}s/{}-{}c/{}bps/alloc={}%/early={}|lead={}-{}c/gap{}/spot{}/req_spot={}/fk_flag={}c/tp{}/sl{}|arbtp={}",
         env!("CARGO_PKG_VERSION"),
+        GIT_COMMIT,
         delay_ms,
         slip_micro,
         bond.window_secs,
         bond.min_price / 10_000,
         bond.max_price / 10_000,
         bond.min_move_bps,
+        bond.max_poly_alloc_pct,
         u8::from(bond.early_tier_enabled),
         lead.min_price / 10_000,
         lead.max_price / 10_000,
         lead.min_gap_micro / 10_000,
         lead.min_spot_impulse_bps,
+        u8::from(lead.require_spot_impulse),
+        crate::leading::MAX_DROP_PER_CONTRACT_MICRO / 10_000,
         crate::leading::MIN_TP_BPS,
         crate::leading::STOP_LOSS_BPS,
         arb_tp_bps,
@@ -256,6 +261,7 @@ pub fn log_session_start(
     append(&json!({
         "schema": 1,
         "version": env!("CARGO_PKG_VERSION"),
+        "git_commit": GIT_COMMIT,
         "kind": "session_start",
         "time": crate::now(),
         "revision": revision,
@@ -293,7 +299,7 @@ pub fn log_session_start(
                 "max_venue_pct": lead.max_venue_pct,
                 "min_tp_bps": crate::leading::MIN_TP_BPS,
                 "stop_loss_bps": crate::leading::STOP_LOSS_BPS,
-                "max_drop_per_contract_micro": crate::leading::MAX_DROP_PER_CONTRACT_MICRO,
+                "falling_knife_flag_micro": crate::leading::MAX_DROP_PER_CONTRACT_MICRO,
             },
         },
     }))
@@ -308,7 +314,7 @@ impl ScanAudit {
         Self {
             start: Instant::now(),
             done: false,
-            value: json!({"schema":1,"version":env!("CARGO_PKG_VERSION"),"kind":"scan",
+            value: json!({"schema":1,"version":env!("CARGO_PKG_VERSION"),"git_commit":GIT_COMMIT,"kind":"scan",
             "scan_id":format!("{}-{}-{}",crate::now(),std::process::id(),NEXT_ID.fetch_add(1,Ordering::Relaxed)),
             "started":crate::now(),"revision":revision,"books":[],"slots":[],"decisions":[],"marks":[],"forward":[],"priority":[],"bonds":[],"leads":[]}),
         }

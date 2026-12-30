@@ -84,10 +84,132 @@ fn open_db(path: &Path) -> Result<Connection> {
              initial_net REAL NOT NULL,
              forward_net REAL,
              status TEXT NOT NULL
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS observed_markets (
+             market_id TEXT PRIMARY KEY,
+             venue TEXT NOT NULL,
+             asset TEXT NOT NULL,
+             timeframe TEXT NOT NULL,
+             window_start INTEGER NOT NULL,
+             window_end INTEGER NOT NULL,
+             target_usd REAL,
+             outcome_yes INTEGER,
+             resolved_at INTEGER,
+             attempts INTEGER NOT NULL DEFAULT 0,
+             last_checked INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE INDEX IF NOT EXISTS idx_observed_pending ON observed_markets(outcome_yes, window_end);",
     )
     .context("initialize SQLite research schema")?;
     Ok(conn)
+}
+
+#[derive(Clone, Debug)]
+pub struct ObservedMarketRow {
+    pub market_id: String,
+    pub asset: String,
+    pub timeframe: String,
+    pub window_start: u64,
+    pub window_end: u64,
+    pub target_usd: Option<f64>,
+}
+
+pub fn record_observed_markets(path: &Path, rows: &[ObservedMarketRow]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let _io = crate::controls::RESEARCH_IO
+        .lock()
+        .map_err(|_| anyhow::anyhow!("research storage unavailable"))?;
+    let mut conn = open_db(path)?;
+    let tx = conn
+        .transaction()
+        .context("start observed_markets transaction")?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT OR IGNORE INTO observed_markets (market_id, venue, asset, timeframe, window_start, window_end, target_usd)
+             VALUES (?1, 'Polymarket US', ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        for r in rows {
+            stmt.execute(params![
+                r.market_id,
+                r.asset,
+                r.timeframe,
+                r.window_start as i64,
+                r.window_end as i64,
+                r.target_usd,
+            ])?;
+        }
+    }
+    tx.commit().context("commit observed_markets batch")?;
+    Ok(())
+}
+
+pub fn due_observed_markets(
+    path: &Path,
+    at: u64,
+    settle_delay: u64,
+    limit: usize,
+) -> Result<Vec<ObservedMarketRow>> {
+    let _io = crate::controls::RESEARCH_IO
+        .lock()
+        .map_err(|_| anyhow::anyhow!("research storage unavailable"))?;
+    let conn = open_db(path)?;
+    let max_window_end = at.saturating_sub(settle_delay) as i64;
+    let min_window_end = at.saturating_sub(86_400) as i64;
+    let mut stmt = conn.prepare(
+        "SELECT market_id, asset, timeframe, window_start, window_end, target_usd
+         FROM observed_markets
+         WHERE outcome_yes IS NULL
+           AND window_end <= ?1
+           AND window_end >= ?2
+         ORDER BY attempts ASC, last_checked ASC, window_end ASC
+         LIMIT ?3",
+    )?;
+    let rows = stmt
+        .query_map(params![max_window_end, min_window_end, limit as i64], |r| {
+            Ok(ObservedMarketRow {
+                market_id: r.get(0)?,
+                asset: r.get(1)?,
+                timeframe: r.get(2)?,
+                window_start: r.get::<_, i64>(3)?.max(0) as u64,
+                window_end: r.get::<_, i64>(4)?.max(0) as u64,
+                target_usd: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn update_observed_market(
+    path: &Path,
+    market_id: &str,
+    outcome_yes: Option<bool>,
+    checked_at: u64,
+) -> Result<()> {
+    let _io = crate::controls::RESEARCH_IO
+        .lock()
+        .map_err(|_| anyhow::anyhow!("research storage unavailable"))?;
+    let conn = open_db(path)?;
+    match outcome_yes {
+        Some(v) => {
+            conn.execute(
+                "UPDATE observed_markets
+                 SET outcome_yes = ?1, resolved_at = ?2, last_checked = ?2
+                 WHERE market_id = ?3",
+                params![i64::from(v), checked_at as i64, market_id],
+            )?;
+        }
+        None => {
+            conn.execute(
+                "UPDATE observed_markets
+                 SET attempts = attempts + 1, last_checked = ?1
+                 WHERE market_id = ?2",
+                params![checked_at as i64, market_id],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub fn checkpoint(path: &Path) -> Result<()> {
