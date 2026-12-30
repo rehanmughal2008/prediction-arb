@@ -217,11 +217,12 @@ fn serve(
                 let c = controls
                     .lock()
                     .map_err(|_| anyhow::anyhow!("settings unavailable"))?;
+                let paper = c.ledger.snapshot();
                 let state = live
                     .lock()
                     .map(|x| x.clone())
                     .unwrap_or(json!({"status":"Unavailable"}));
-                ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","paper_balance":c.paper as f64/1_000_000.0,"revision":c.revision,"threshold":threshold as f64/1_000_000.0,"interval":interval,"live":state,"rows":read_rows(),"prices":read_prices(),"forward":forward_stats(),"paper":c.ledger.snapshot()}).to_string())
+                ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","paper_balance":c.paper as f64/1_000_000.0,"revision":c.revision,"threshold":threshold as f64/1_000_000.0,"interval":interval,"live":state,"rows":read_rows(),"prices":read_prices(),"forward":forward_stats(),"paper":paper,"telemetry":crate::telemetry::recent_summary(paper["history"][0]["time"].as_u64())}).to_string())
             }
             "POST /api/balance HTTP/1.1"
             | "POST /api/clear HTTP/1.1"

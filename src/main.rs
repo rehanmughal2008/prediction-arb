@@ -2,6 +2,7 @@ mod controls;
 mod dashboard;
 mod markets;
 mod paper;
+mod telemetry;
 use anyhow::{ensure, Context, Result};
 use markets::{Api, Book, Estimate, Market, Venue, ONE};
 use serde_json::{json, Value};
@@ -462,6 +463,7 @@ struct Scanner {
     pending: Vec<Pending>,
     entry_candidates: Vec<Pending>,
     exit_candidates: std::collections::HashMap<String, (u64, u64)>,
+    consecutive_book_gaps: u64,
 }
 impl Scanner {
     fn new() -> Self {
@@ -475,6 +477,7 @@ impl Scanner {
             pending: vec![],
             entry_candidates: vec![],
             exit_candidates: std::collections::HashMap::new(),
+            consecutive_book_gaps: 0,
         }
     }
     async fn refresh(&mut self, api: &Api) -> Result<(String, String)> {
@@ -550,6 +553,25 @@ impl Scanner {
         live: &Live,
         force: bool,
     ) -> Result<()> {
+        let mut audit = telemetry::ScanAudit::new(revision);
+        let result = self
+            .scan_inner(api, control, revision, budget, live, force, &mut audit)
+            .await;
+        let status = if result.is_ok() { "COMPLETE" } else { "ERROR" };
+        let error = result.as_ref().err().map(|e| format!("{e:#}"));
+        audit.finish(status, error)?;
+        result
+    }
+    async fn scan_inner(
+        &mut self,
+        api: &Api,
+        control: &controls::Shared,
+        revision: u64,
+        budget: u64,
+        live: &Live,
+        force: bool,
+        audit: &mut telemetry::ScanAudit,
+    ) -> Result<()> {
         let start = Instant::now();
         let previous_exits = std::mem::take(&mut self.exit_candidates);
         let t = now();
@@ -566,7 +588,14 @@ impl Scanner {
             .iter()
             .chain(&self.poly)
             .any(|m| m.target.is_none());
-        let refresh_every = if missing || unknown { 10 } else { 30 };
+        let recovery = self.consecutive_book_gaps >= 2;
+        let refresh_every = if missing || unknown {
+            10
+        } else if recovery {
+            15
+        } else {
+            30
+        };
         if force
             || expired
             || self
@@ -574,7 +603,17 @@ impl Scanner {
                 .map_or(true, |x| x.elapsed() >= Duration::from_secs(refresh_every))
         {
             self.refresh(api).await?;
+            audit.value["catalog_refresh"] = json!(if force {
+                "FORCED"
+            } else if expired {
+                "ROLLOVER"
+            } else if recovery {
+                "BOOK_RECOVERY"
+            } else {
+                "PERIODIC"
+            });
         }
+        audit.value["catalog"] = json!({"kalshi":self.catalog_status.0,"poly":self.catalog_status.1,"candidates":self.discovery,"equal_target_pairs":self.pairs.len()});
         let mut tasks = tokio::task::JoinSet::new();
         let mut requested: Vec<Market> = self
             .kalshi
@@ -639,9 +678,20 @@ impl Scanner {
                             .as_deref()
                             .unwrap_or("not provided; local receipt only")
                     ));
+                    let mut entry = telemetry::market_fields(&m, now());
+                    entry["status"] = json!("RECEIVED");
+                    entry["latency_ms"] = json!(b.elapsed);
+                    entry["server_time"] = json!(b.server_time);
+                    entry["yes_levels"] = json!(b.yes.len());
+                    entry["no_levels"] = json!(b.no.len());
+                    audit.push("books", entry);
                     books.push((m, b));
                 }
                 Ok((m, Err(e))) => {
+                    let mut entry = telemetry::market_fields(&m, now());
+                    entry["status"] = json!("BOOK_REJECTED");
+                    entry["error"] = json!(format!("{e:#}"));
+                    audit.push("books", entry);
                     failed += 1;
                     health.push(format!(
                         "{} {} ({}): {e:#}",
@@ -653,6 +703,10 @@ impl Scanner {
                 Err(e) => {
                     failed += 1;
                     health.push(format!("Order-book task error: {e}"));
+                    audit.push(
+                        "books",
+                        json!({"status":"TASK_ERROR","error":e.to_string()}),
+                    );
                 }
             }
         }
@@ -662,6 +716,52 @@ impl Scanner {
                 .iter()
                 .find(|(x, _)| x.venue == m.venue && x.id == m.id && x.active_at(now()))
                 .map(|(_, b)| b)
+        };
+        // Exactly four expected venue/asset slots even when catalog discovery fails.
+        let at = now();
+        let mut gaps = 0;
+        for venue in [Venue::Kalshi, Venue::Poly] {
+            for asset in [markets::Asset::Btc, markets::Asset::Eth] {
+                let catalog = if venue == Venue::Kalshi {
+                    &self.kalshi
+                } else {
+                    &self.poly
+                };
+                let markets: Vec<_> = catalog
+                    .iter()
+                    .filter(|m| m.asset == asset && m.active_at(at))
+                    .collect();
+                let usable = markets.iter().any(|m| {
+                    get(m).is_some_and(|b| {
+                        b.received.elapsed() <= Duration::from_secs(2)
+                            && b.server_time.as_deref().map_or(
+                                venue == Venue::Kalshi && !strict_exchange_timestamps(),
+                                |v| utc_seconds(v).is_some_and(|x| at.abs_diff(x) <= 10),
+                            )
+                    })
+                });
+                let status = if usable {
+                    "USABLE"
+                } else if markets.is_empty() {
+                    "MISSING_CATALOG"
+                } else if markets.iter().any(|m| get(m).is_some()) {
+                    "LOCAL_OR_TIMESTAMP_STALE"
+                } else {
+                    "BOOK_REJECTED"
+                };
+                if !usable {
+                    gaps += 1
+                }
+                let left = markets
+                    .first()
+                    .map_or(900 - at % 900, |m| m.window_end.saturating_sub(at));
+                audit.push("slots",json!({"venue":venue.name(),"asset":asset.name(),"status":status,"seconds_remaining":left,"phase":telemetry::phase(left)}));
+            }
+        }
+        self.consecutive_book_gaps = if gaps == 0 {
+            0
+        } else {
+            self.consecutive_book_gaps.saturating_add(1)
         };
         let previous_entries = std::mem::take(&mut self.entry_candidates);
         // Reuse the exact same current snapshots for forward validation and both route directions.
@@ -701,6 +801,7 @@ impl Scanner {
             } else {
                 "UNAVAILABLE_OR_STALE"
             };
+            audit.push("forward",json!({"kalshi":pending.pair.kalshi.id,"poly":pending.pair.poly.id,"qty":pending.qty,"initial_observed":pending.observed,"initial_net_micro":pending.initial,"forward_net_micro":recheck,"status":status}));
             log(
                 "btc-eth-15m-forward.csv",
                 "unix_time,kalshi,poly,qty,initial_net,forward_net,status",
@@ -769,6 +870,7 @@ impl Scanner {
                 .map(|(_, b)| b);
             if let (Some(k), Some(p)) = (kb, pb) {
                 if !timing(k, p) {
+                    audit.push("marks",json!({"trade_key":t.key,"asset":t.asset,"status":"FRESHNESS_REJECTED","seconds_remaining":t.window_start.saturating_add(900).saturating_sub(now())}));
                     continue;
                 }
                 let k_opp = if t.kalshi_side_yes { &k.no } else { &k.yes };
@@ -779,6 +881,7 @@ impl Scanner {
                 ) {
                     let current_net = k_exit.net() + p_exit.net() - i128::from(t.total());
                     guard.ledger.update_mark(t.key.clone(), current_net);
+                    audit.push("marks",json!({"trade_key":t.key,"asset":t.asset,"status":"MARKED","seconds_remaining":t.window_start.saturating_add(900).saturating_sub(now()),"net_micro":current_net,"committed_micro":t.total(),"return_pct":current_net as f64/t.total() as f64*100.0,"kalshi_gross":k_exit.gross,"kalshi_exit_fee":k_exit.fee,"poly_gross":p_exit.gross,"poly_exit_fee":p_exit.fee}));
                     let policy = guard.ledger.take_profit_policy();
                     let at = now();
                     if k_exit.net() >= 0
@@ -797,6 +900,7 @@ impl Scanner {
                             guard
                                 .ledger
                                 .take_profit_close(&t.key, at, first.0, first.1, k_exit, p_exit)?;
+                            audit.push("marks",json!({"trade_key":t.key,"asset":t.asset,"status":"TAKE_PROFIT_CLOSED","net_micro":current_net,"target_bps":policy.bps}));
                             latest.push(format!(
                                 "{}: TAKE_PROFIT position closed, modeled net {} USD ({:.2}%)",
                                 t.asset,
@@ -809,6 +913,15 @@ impl Scanner {
                         }
                     }
                 }
+            }
+        }
+        // Ensure an unavailable market never appears as a zero-valued mark.
+        for t in guard.ledger.open_trades() {
+            if !audit.value["marks"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|m| m["trade_key"] == t.key))
+            {
+                audit.push("marks",json!({"trade_key":t.key,"asset":t.asset,"status":"BOOK_OR_DEPTH_UNAVAILABLE","seconds_remaining":t.window_start.saturating_add(900).saturating_sub(now()),"net_micro":Value::Null}));
             }
         }
         for pair in &self.pairs {
@@ -843,8 +956,18 @@ impl Scanner {
                         found += 1;
                         latest.push(format!("{asset} {status}: {} USD", money(e.net)));
                         let cutoff = min_secs_before_close();
+                        let mut decision = if !pair.reviewed {
+                            "UNREVIEWED"
+                        } else if !auto_paper_enabled() {
+                            "AUTO_DISABLED"
+                        } else if pair.kalshi.window_end.saturating_sub(now()) < cutoff {
+                            "TOO_CLOSE_TO_EXPIRY"
+                        } else {
+                            "WAITING_OR_BELOW_THRESHOLD"
+                        };
                         let secs_left = pair.kalshi.window_end.saturating_sub(now());
                         if status == "REVIEWED_ESTIMATE" {
+                            audit.push("forward",json!({"status":"INITIAL_CANDIDATE","kalshi":pair.kalshi.id,"poly":pair.poly.id,"qty":e.qty,"initial_net_micro":e.net,"initial_observed":now()}));
                             self.pending.push(Pending {
                                 pair: pair.clone(),
                                 reverse,
@@ -857,12 +980,16 @@ impl Scanner {
                         // with the same quantity, not just a single transient profitable quote.
                         if pair.reviewed && auto_paper_enabled() && secs_left >= cutoff {
                             let key = format!("{}:{}", asset, pair.kalshi.window_start);
+                            if guard.ledger.seen(&key) {
+                                decision = "ALREADY_TRADED_WINDOW";
+                            }
                             if !guard.ledger.seen(&key) {
                                 let available = guard.ledger.cash_by_venue();
                                 if let Some(prior) = previous_entries.iter().find(|x| {
                                     same_approved_pair(&x.pair, pair)
                                         && now().saturating_sub(x.observed) <= 15
                                 }) {
+                                    decision = "CONFIRMATION_DEPTH_OR_FUNDS";
                                     let (y, n, v1, v2) = sides(k, p, pair, prior.reverse);
                                     let (cap1, cap2) = if prior.reverse {
                                         (available.1, available.0)
@@ -881,6 +1008,11 @@ impl Scanner {
                                         cap1,
                                         cap2,
                                     ) {
+                                        decision = if fill.net < 20_000 {
+                                            "CONFIRMATION_BELOW_THRESHOLD"
+                                        } else {
+                                            "CONFIRMATION_REJECTED"
+                                        };
                                         let fill_reverse = prior.reverse;
                                         let kalshi_side_yes = !fill_reverse;
                                         let poly_side_yes = if pair.aligned {
@@ -909,6 +1041,7 @@ impl Scanner {
                                                 fill_reverse,
                                             )?
                                         {
+                                            decision = "OPENED";
                                             latest.push(format!("{asset}: reviewed paper position opened after second quote; estimated net {}",money(fill.net)));
                                         }
                                     }
@@ -918,6 +1051,9 @@ impl Scanner {
                                         paper_directions(k, p, pair, guard.ledger.cash_by_venue()),
                                     ) {
                                         if candidate.net >= 20_000 {
+                                            if decision == "WAITING_OR_BELOW_THRESHOLD" {
+                                                decision = "AWAITING_SECOND_QUOTE";
+                                            }
                                             self.entry_candidates.push(Pending {
                                                 pair: pair.clone(),
                                                 reverse,
@@ -925,14 +1061,23 @@ impl Scanner {
                                                 initial: candidate.net,
                                                 observed: now(),
                                             });
+                                        } else if decision == "WAITING_OR_BELOW_THRESHOLD" {
+                                            decision = "ENTRY_BELOW_THRESHOLD";
                                         }
+                                    } else if decision == "WAITING_OR_BELOW_THRESHOLD" {
+                                        decision = "ENTRY_DEPTH_OR_VENUE_FUNDS";
                                     }
                                 }
                             }
                         }
+                        audit.push("decisions",json!({"asset":asset,"kalshi":pair.kalshi.id,"poly":pair.poly.id,"status":decision,
+                          "estimated_net_micro":e.net,"quantity":e.qty,"seconds_remaining":secs_left,"phase":telemetry::phase(secs_left),"reviewed":pair.reviewed,"venue_cash_micro":guard.ledger.cash_by_venue()}));
+                    } else {
+                        audit.push("decisions",json!({"asset":asset,"kalshi":pair.kalshi.id,"poly":pair.poly.id,"status":"NO_DEPTH_OR_RESEARCH_BUDGET","seconds_remaining":pair.kalshi.window_end.saturating_sub(now())}));
                     }
                 }
                 (Some(k), Some(p)) => {
+                    audit.push("decisions",json!({"asset":asset,"kalshi":pair.kalshi.id,"poly":pair.poly.id,"status":"FRESHNESS_REJECTED","kalshi_latency_ms":k.elapsed,"poly_latency_ms":p.elapsed,"poly_time":p.server_time,"seconds_remaining":pair.kalshi.window_end.saturating_sub(now())}));
                     failed += 1;
                     latest.push(format!(
                         "{asset}: freshness rejected ({}ms / {}ms; PM timestamp {})",
@@ -943,7 +1088,18 @@ impl Scanner {
                 }
                 _ => {
                     failed += 1;
-                    latest.push(format!("{asset}: cross book unavailable"));
+                    let mut missing = vec![];
+                    if get(&pair.kalshi).is_none() {
+                        missing.push("Kalshi")
+                    }
+                    if get(&pair.poly).is_none() {
+                        missing.push("Polymarket US")
+                    }
+                    audit.push("decisions",json!({"asset":asset,"kalshi":pair.kalshi.id,"poly":pair.poly.id,"status":"CROSS_BOOK_UNAVAILABLE","missing":missing,"seconds_remaining":pair.kalshi.window_end.saturating_sub(now())}));
+                    latest.push(format!(
+                        "{asset}: cross book unavailable ({})",
+                        missing.join(", ")
+                    ));
                 }
             }
         }
@@ -966,6 +1122,31 @@ impl Scanner {
         } else {
             latest.join(" | ")
         };
+        let snap = guard.ledger.snapshot();
+        let open: Vec<_> = snap["trades"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["closed"].is_null())
+            .collect();
+        let all_marked = guard.ledger.open_trades().iter().all(|t| {
+            audit.value["marks"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|m| m["trade_key"] == t.key && m["status"] == "MARKED")
+            })
+        }) && open.iter().all(|t| t["current_net"].as_f64().is_some());
+        let liquidation = if all_marked {
+            snap["balance"].as_f64().map(|v| {
+                v + open
+                    .iter()
+                    .filter_map(|t| t["current_net"].as_f64())
+                    .sum::<f64>()
+            })
+        } else {
+            None
+        };
+        audit.value["portfolio"] = json!({"session_started":snap["history"][0]["time"],"book_usd":snap["balance"],"cash_usd":snap["cash"],"realized_usd":snap["profit"],"open_count":snap["open_count"],"liquidation_usd":liquidation,"all_positions_marked":all_marked});
+        audit.value["counts"] = json!({"estimates":found,"failed":failed,"reviewed_pairs":self.pairs.iter().filter(|p|p.reviewed).count()});
         let src = &self.catalog_status;
         set_live(
             live,
@@ -1005,6 +1186,16 @@ async fn settle_batch(api: &Api, controls: &controls::Shared, cursor: &mut usize
     }
     while let Some(task) = tasks.join_next().await {
         let (t, k, p) = task?;
+        let outcome = |r: &Result<Option<bool>>| match r {
+            Ok(Some(v)) => json!({"status":"FINAL","yes":v}),
+            Ok(None) => json!({"status":"PENDING"}),
+            Err(e) => json!({"status":"ERROR","error":format!("{e:#}")}),
+        };
+        if let Err(e) = telemetry::append(
+            &json!({"schema":1,"kind":"settlement_check","time":now(),"trade_key":t.key,"kalshi":t.kalshi_id,"poly":t.poly_id,"kalshi_result":outcome(&k),"poly_result":outcome(&p)}),
+        ) {
+            eprintln!("Settlement telemetry: {e:#}");
+        }
         match (k, p) {
             (Ok(Some(k)), Ok(Some(p))) => {
                 let mut c = controls.lock().unwrap();

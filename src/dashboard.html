@@ -6,6 +6,7 @@
 </style></head><body><main><header><div><h1>Prediction Arb</h1><div class="tag">BTC | ETH | 15-minute only</div><p>Kalshi × Polymarket US · Fee-adjusted research</p></div><div class="tag">PAPER TRADING | NO LIVE TRADING</div></header>
 <div class="grid"><div class="panel"><div class="label">Starting simulation balance</div><strong id="budget">—</strong><span class="small">Not a wallet balance</span></div><div class="panel"><div class="label">Latest reviewed cross-venue estimate</div><strong id="net">—</strong><span class="small">Not realized profit</span></div><div class="panel"><div class="label">Reviewed positive estimates</div><strong id="signals">0</strong><span class="small">Last 1,000 rows</span></div><div class="panel"><div class="label">Forward rechecks</div><strong id="forward">0 / 0</strong><span class="small">Survived / tested, model only</span></div><div class="panel"><div class="label">Latest scan duration</div><strong id="latency">—</strong><span class="small" id="status">Connecting</span></div></div>
 <section class="panel"><h2>Simulation controls</h2><div class="controls"><label>Starting USD budget<br><input id="amount" type="number" min="1" max="100000" step=".01"></label><button id="apply">Start new simulation</button><button class="danger" id="clear">Archive research CSVs</button></div><p id="message"></p><div class="small" id="sources">Awaiting market catalog</div><div id="bookhealth" class="small"></div><p id="crosshealth" class="small"></p></section>
+<section class="panel"><h2>Scan reliability and paper valuation</h2><p id="telemetry-sample" class="small">Waiting for scan telemetry</p><div class="paper-graphs"><div><h3>Usable books by venue</h3><div id="telemetry-venues"></div><h3>Rejection counts</h3><div id="telemetry-reasons"></div></div><div><h3>Usable books by contract phase</h3><div id="telemetry-phases"></div></div></div><p id="telemetry-valuation" class="small"></p><p class="small">Availability measures sampled books, not continuous exchange uptime; missing marks are excluded from recent drawdown. Kalshi exchange quote age may be unknown.</p></section>
 <section class="panel"><div class="paper-heading"><h2>Exchange YES / NO price history</h2><label class="small">Asset <select id="price-asset"><option value="BTC">BTC</option><option value="ETH">ETH</option></select></label></div>
 <div class="price-graphs">
 <div><h3>Kalshi</h3><p id="kalshi-price-meta" class="small price-meta">Waiting for price history</p><canvas id="kalshi-price-chart" width="650" height="240" aria-label="Kalshi historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79d7bd"></i>YES ask</span><span><i class="dot" style="background:#f2a3a4"></i>NO ask</span></div></div>
@@ -135,7 +136,15 @@ function renderResearchRows(rows){
       [x.qty,usdPrecise(x.yes_price),usdPrecise(x.no_price),usdPrecise(x.cost),usdPrecise(x.fees),usdPrecise(x.buffer),usdPrecise(x.net),x.latency,x.status].forEach((v,i)=>{const d=el('td',v);if(i===6)d.className=x.net>0?'positive':x.net<0?'negative':'';tr.append(d)});tb.append(tr)})
   }
 }
+function renderTelemetry(t){
+  t=t||{};const rows=(id,list)=>{$(id).replaceChildren();(list||[]).forEach(r=>$(id).append(el("p",r.name.replaceAll("_"," ").replace(" | "," — ")+": "+r.usable+"/"+r.total+" ("+r.pct.toFixed(1)+"%)")));if(!list?.length)$(id).append(el("p","No observations yet"))};
+  $("telemetry-sample").textContent=(t.scans||0)+" recent scans (up to 240; local telemetry)";
+  rows("telemetry-venues",t.venues); rows("telemetry-phases",t.phases);
+  const reasons=Object.entries(t.reasons||{});$("telemetry-reasons").replaceChildren(...(reasons.length?reasons.map(([name,count])=>el("p",name.replaceAll("_"," ")+": "+count)):[el("p","No recorded rejections")]));
+  const last=t.liquidation?.at(-1);$("telemetry-valuation").textContent="Latest sampled liquidation equity: "+(last?.value==null?"Unavailable":usd(last.value))+" | Recent observed drawdown: "+(t.drawdown_pct==null?"Unavailable":t.drawdown_pct.toFixed(2)+"%");
+}
 function render(s){
+  renderTelemetry(s.telemetry);
   renderPaper(s.paper);
   priceChart(s.prices);
   current=s;

@@ -64,3 +64,6 @@ Official API references:
 - https://docs.polymarket.us/api-reference/markets/get-market-settlement
 - https://docs.polymarket.us/api-reference/markets/get-market-book
 
+
+### v0.2.5 — scan reliability and telemetry
+The scanner writes local, Git-ignored `research-telemetry.jsonl` (one JSON record per completed, failed or gracefully interrupted scan, plus settlement checks). It records expected BTC/ETH venue slots, contract phase, book errors, timestamps, request latency, entry decisions, forward checks, and full-size fee-adjusted paper exit marks. The dashboard shows sampled usable-book rates by venue and phase, rejection counts, and recent liquidation-equity drawdown from at most 240 scans. Missing marks are null, not zero; drawdown is an observed recent statistic, not a full-session maximum or guaranteed executable return. A bounded catalog refresh follows consecutive missing/stale books; freshness, rule matching, entry criteria and paper-only execution are unchanged. The telemetry is not retroactive, is retained separately from the CSV archive, and is not committed. A hard process termination can lose the in-progress scan.

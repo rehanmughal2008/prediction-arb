@@ -1,6 +1,6 @@
 [package]
 name = "prediction-arb"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 
 [dependencies]
@@ -12,4 +12,3 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signa
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
