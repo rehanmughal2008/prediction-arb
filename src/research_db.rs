@@ -110,7 +110,9 @@ pub fn insert_batch(
         return Ok(());
     }
     let mut conn = open_db(path)?;
-    let tx = conn.transaction().context("start SQLite research transaction")?;
+    let tx = conn
+        .transaction()
+        .context("start SQLite research transaction")?;
     if !markets.is_empty() {
         let mut stmt = tx.prepare(
             "INSERT INTO markets (unix_time, venue, event, contracts, yes_cost, no_cost, acquisition, fees, buffer, net, latency_ms, status, route)
@@ -230,7 +232,11 @@ fn valid_price(p: Option<f64>) -> Option<Option<f64>> {
     }
 }
 
-fn price_json(row: &rusqlite::Row<'_>, cutoff: u64, now: u64) -> rusqlite::Result<(i64, Option<Value>)> {
+fn price_json(
+    row: &rusqlite::Row<'_>,
+    cutoff: u64,
+    now: u64,
+) -> rusqlite::Result<(i64, Option<Value>)> {
     let id: i64 = row.get(0)?;
     let time = u64::try_from(row.get::<_, i64>(1)?).ok();
     let asset: String = row.get(2)?;
@@ -296,10 +302,16 @@ impl ResearchCache {
         let cutoff = now.saturating_sub(PRICE_HISTORY_SECS);
 
         if self.initialized {
-            let max_m: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM markets", [], |r| r.get(0))?;
-            let max_p: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM prices", [], |r| r.get(0))?;
-            let max_f: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM forward", [], |r| r.get(0))?;
-            if max_m < self.last_market_id || max_p < self.last_price_id || max_f < self.last_forward_id {
+            let max_m: i64 =
+                conn.query_row("SELECT COALESCE(MAX(id), 0) FROM markets", [], |r| r.get(0))?;
+            let max_p: i64 =
+                conn.query_row("SELECT COALESCE(MAX(id), 0) FROM prices", [], |r| r.get(0))?;
+            let max_f: i64 =
+                conn.query_row("SELECT COALESCE(MAX(id), 0) FROM forward", [], |r| r.get(0))?;
+            if max_m < self.last_market_id
+                || max_p < self.last_price_id
+                || max_f < self.last_forward_id
+            {
                 self.reset(epoch);
             }
         }
@@ -335,7 +347,8 @@ impl ResearchCache {
                     self.prices.push_back(v);
                 }
             }
-            self.last_price_id = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM prices", [], |r| r.get(0))?;
+            self.last_price_id =
+                conn.query_row("SELECT COALESCE(MAX(id), 0) FROM prices", [], |r| r.get(0))?;
 
             let (max_f, total, survived, available): (i64, i64, i64, i64) = conn.query_row(
                 "SELECT COALESCE(MAX(id), 0), COUNT(*),
@@ -382,11 +395,8 @@ impl ResearchCache {
                     self.prices.push_back(v);
                 }
             }
-            self.prices.retain(|v| {
-                v["time"]
-                    .as_u64()
-                    .is_some_and(|t| t >= cutoff && t <= now)
-            });
+            self.prices
+                .retain(|v| v["time"].as_u64().is_some_and(|t| t >= cutoff && t <= now));
 
             let (max_f, total, survived, available): (i64, i64, i64, i64) = conn.query_row(
                 "SELECT COALESCE(MAX(id), ?1), COUNT(*),

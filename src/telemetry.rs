@@ -141,9 +141,8 @@ fn rotate_if_needed(
     // Track active file start time in memory so Windows NTFS file-system tunneling
     // (which copies the old file's creation timestamp onto a quickly recreated file)
     // cannot trigger repeated rotations after 24 hours.
-    let created = *started_at.get_or_insert_with(|| {
-        meta.created().ok().filter(|&t| t <= now).unwrap_or(now)
-    });
+    let created =
+        *started_at.get_or_insert_with(|| meta.created().ok().filter(|&t| t <= now).unwrap_or(now));
     let age = now.duration_since(created).unwrap_or_default();
     if !should_rotate(meta.len(), additional, limit, age) {
         return Ok(false);
@@ -379,7 +378,9 @@ mod tests {
         // Recreate immediately (Windows NTFS tunneling may preserve the old created() timestamp).
         std::fs::write(&log, b"{\"kind\":\"scan\"}\n").unwrap();
         let five_secs_later = now + Duration::from_secs(5);
-        assert!(!rotate_if_needed(&log, 16, ROTATE_BYTES, five_secs_later, &mut started_at).unwrap());
+        assert!(
+            !rotate_if_needed(&log, 16, ROTATE_BYTES, five_secs_later, &mut started_at).unwrap()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
