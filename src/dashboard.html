@@ -84,7 +84,7 @@ strong{display:block;font-size:var(--text-kpi);font-weight:600;letter-spacing:-0
 
 /* Sidebar layout */
 .dashboard-sidebar .metric-grid{grid-template-columns:repeat(2,minmax(0,1fr));margin:0 0 16px}
-.dashboard-sidebar .metric-grid .metric-cell:first-child,.dashboard-sidebar .metric-grid .metric-cell:last-child{grid-column:1/-1}
+.dashboard-sidebar .metric-grid .metric-cell:first-child,.dashboard-sidebar .metric-grid .metric-cell:last-child,.dashboard-sidebar .metric-grid .metric-cell.metric-span{grid-column:1/-1}
 .dashboard-sidebar .metric-grid .metric-cell{padding:12px 14px}
 .dashboard-sidebar .metric-grid strong{font-size:1.35rem;margin:4px 0 2px}
 .dashboard-sidebar .panel{padding:18px;margin-bottom:16px}
@@ -251,7 +251,7 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
   .dashboard-content{padding:0}
   .dashboard-sidebar,.dashboard-content{overflow:visible;overscroll-behavior:auto;scrollbar-gutter:auto}
   .dashboard-sidebar .metric-grid{grid-template-columns:repeat(auto-fit,minmax(155px,1fr))}
-  .dashboard-sidebar .metric-grid .metric-cell:first-child,.dashboard-sidebar .metric-grid .metric-cell:last-child{grid-column:auto}
+  .dashboard-sidebar .metric-grid .metric-cell:first-child,.dashboard-sidebar .metric-grid .metric-cell:last-child,.dashboard-sidebar .metric-grid .metric-cell.metric-span{grid-column:auto}
   .dashboard-sidebar .controls{display:flex;align-items:flex-end;flex-wrap:wrap}
   .dashboard-sidebar .controls label,.dashboard-sidebar .controls input,.dashboard-sidebar .controls button{width:auto}
   .dashboard-sidebar .controls input{width:132px}
@@ -261,7 +261,7 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
   .dashboard-shell{padding:0 12px 20px}
   .panel{padding:16px}
   .dashboard-sidebar .metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .dashboard-sidebar .metric-grid .metric-cell:first-child,.dashboard-sidebar .metric-grid .metric-cell:last-child{grid-column:1/-1}
+  .dashboard-sidebar .metric-grid .metric-cell:first-child,.dashboard-sidebar .metric-grid .metric-cell:last-child,.dashboard-sidebar .metric-grid .metric-cell.metric-span{grid-column:1/-1}
   .dashboard-content .paper-graphs,.dashboard-content .price-graphs,.telemetry-grid{grid-template-columns:1fr}
   .paper-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .candidate-heading{grid-template-columns:minmax(0,1fr)}
@@ -300,12 +300,14 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
           <strong id="paper-return">-</strong>
         </div>
         <div class="metric-cell">
-          <div class="label">Elapsed</div>
-          <strong id="simulation-elapsed">-</strong>
-        </div>
-        <div class="metric-cell">
           <div class="label">Available cash</div>
           <strong id="paper-cash">-</strong>
+          <span class="small" id="paper-cash-sub">Free to deploy</span>
+        </div>
+        <div class="metric-cell">
+          <div class="label">Locked cash</div>
+          <strong id="paper-locked">$0.00</strong>
+          <span class="small" id="paper-locked-sub">No open capital locked</span>
         </div>
         <div class="metric-cell">
           <div class="label">Kalshi cash</div>
@@ -317,10 +319,14 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
           <strong id="poly-cash">-</strong>
           <span class="small" id="poly-pct">-</span>
         </div>
-        <div class="metric-cell">
+        <div class="metric-cell metric-span">
           <div class="label">Open P&amp;L</div>
           <strong id="paper-open-pnl">$0.00</strong>
           <span class="small" id="paper-open-pnl-sub">No open trades</span><span class="small" id="execution-info"></span>
+        </div>
+        <div class="metric-cell">
+          <div class="label">Elapsed</div>
+          <strong id="simulation-elapsed">-</strong>
         </div>
         <div class="metric-cell">
           <div class="label">Awaiting results</div>
@@ -833,33 +839,52 @@ function renderPaper(p){
   renderElapsed(p);
   if(!p)return;
   if(!tpEditing){$('tp-enabled').checked=p.take_profit_enabled===true;$('tp-percent').value=p.take_profit_pct??3}
-  $('paper-balance').textContent=usdPrecise(p.balance);$('paper-cash').textContent=usdPrecise(p.cash);
+  const bal=p.balance||0,cash=p.cash||0,locked=p.locked||0,lb=p.locked_breakdown||{};
+  $('paper-balance').textContent=usdPrecise(bal);$('paper-cash').textContent=usdPrecise(cash);
+  $('paper-cash-sub').textContent=bal>0?(locked>0?((cash/bal)*100).toFixed(1)+'% of balance · Free':'100% free to deploy'):'Free to deploy';
+  $('paper-locked').textContent=usdPrecise(locked);
+  if(locked>0){
+    const parts=[];
+    if(bal>0)parts.push(((locked/bal)*100).toFixed(1)+'% of balance');
+    const stratParts=[];
+    if((lb.arb||0)>0)stratParts.push('Arb '+usd(lb.arb));
+    if((lb.bond||0)>0)stratParts.push('Bond '+usd(lb.bond));
+    if((lb.lead||0)>0)stratParts.push('Lead '+usd(lb.lead));
+    if(stratParts.length)parts.push(stratParts.join(' · '));
+    const venueParts=[];
+    if((lb.kalshi||0)>0)venueParts.push('K '+usd(lb.kalshi));
+    if((lb.poly||0)>0)venueParts.push('PM '+usd(lb.poly));
+    if(venueParts.length)parts.push(venueParts.join(' / '));
+    $('paper-locked-sub').textContent=parts.join(' · ')||'Capital in open trades';
+  }else{
+    $('paper-locked-sub').textContent='No open capital locked';
+  }
   const openRows=(p.trades||[]).filter(t=>t.closed==null);
   const markedOpen=openRows.filter(t=>Number.isFinite(t.current_net));
-const unpriced=openRows.length-markedOpen.length;
-const stats=p.execution||{};
-$('execution-info').textContent='Unhedged arb contracts '+(stats.unhedged??0)+' · Partial entries '+(stats.partial_entries??0)+' · Trading fees '+usdPrecise(stats.fees||0)+' · Arb slippage '+usdPrecise(stats.arb_slippage||0);
+  const unpriced=openRows.length-markedOpen.length;
+  const stats=p.execution||{};
+  $('execution-info').textContent='Unhedged arb contracts '+(stats.unhedged??0)+' · Partial entries '+(stats.partial_entries??0)+' · Trading fees '+usdPrecise(stats.fees||0)+' · Arb slippage '+usdPrecise(stats.arb_slippage||0);
   const pnlEl=$('paper-open-pnl'),pnlSub=$('paper-open-pnl-sub');
   if(!openRows.length){
     pnlEl.textContent='$0.00';pnlEl.className='';pnlSub.textContent='No open trades';
-}else if(!unpriced){
+  }else if(!unpriced){
     const liveNet=markedOpen.reduce((s,t)=>s+t.current_net,0);
     const markedCost=markedOpen.reduce((s,t)=>s+(t.cost||0)+(t.fees||0)+(t.reserve||0),0);
     const livePct=markedCost>0?(liveNet/markedCost)*100:NaN;
     pnlEl.textContent=(liveNet>0?'+':'')+usdPrecise(liveNet);
     pnlEl.className=liveNet>0?'positive':liveNet<0?'negative':'';
-    pnlSub.textContent=(Number.isFinite(livePct)?pct(livePct)+' · ':'')+'Locked '+usd(p.locked);
-}else{
- pnlEl.textContent='—';pnlEl.className='';
- const subtotal=markedOpen.reduce((s,t)=>s+t.current_net,0);
- pnlSub.textContent=markedOpen.length+'/'+openRows.length+' priced · '+unpriced+' unpriced'+(markedOpen.length?' · Priced subtotal '+usdPrecise(subtotal):'')+' · Locked '+usd(p.locked);
+    pnlSub.textContent=Number.isFinite(livePct)?pct(livePct)+' live mark on '+openRows.length+' open':'Live mark on '+openRows.length+' open';
+  }else{
+    pnlEl.textContent='—';pnlEl.className='';
+    const subtotal=markedOpen.reduce((s,t)=>s+t.current_net,0);
+    pnlSub.textContent=markedOpen.length+'/'+openRows.length+' priced · '+unpriced+' unpriced'+(markedOpen.length?' · Priced subtotal '+usdPrecise(subtotal):'');
   }
   $('kalshi-cash').textContent=usdPrecise(p.kalshi_cash);$('poly-cash').textContent=usdPrecise(p.poly_cash);
   const halfStart=p.starting>0?p.starting/2:0;
   const kPct=halfStart>0?((p.kalshi_cash-halfStart)/halfStart)*100:NaN;
   const pPct=halfStart>0?((p.poly_cash-halfStart)/halfStart)*100:NaN;
-  $('kalshi-pct').textContent=pct(kPct);$('kalshi-pct').className='small'+(kPct>0?' positive':kPct<0?' negative':'');
-  $('poly-pct').textContent=pct(pPct);$('poly-pct').className='small'+(pPct>0?' positive':pPct<0?' negative':'');
+  $('kalshi-pct').textContent=pct(kPct)+((lb.kalshi||0)>0?' · '+usd(lb.kalshi)+' locked':'');$('kalshi-pct').className='small'+(kPct>0?' positive':kPct<0?' negative':'');
+  $('poly-pct').textContent=pct(pPct)+((lb.poly||0)>0?' · '+usd(lb.poly)+' locked':'');$('poly-pct').className='small'+(pPct>0?' positive':pPct<0?' negative':'');
   $('paper-pending').textContent=p.pending_count||0;$('legacy-note').textContent=p.legacy_present?'Legacy journal preserved separately. Previous assumed gains are not included in this simulation.':'';$('paper-profit').textContent=usdPrecise(p.profit);$('paper-return').textContent=pct(p.return_pct);
   ['paper-cash','paper-profit','paper-return'].forEach(id=>$(id).className=p.profit>0?'positive':p.profit<0?'negative':'');
   const scanOn=p.scanner_running!==false;

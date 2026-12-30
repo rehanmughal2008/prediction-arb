@@ -179,7 +179,7 @@ mod tests {
         b.received -= Duration::from_millis(501);
         assert!(!timing(&a, &b));
         b.received = a.received;
-        b.server_time = Some(markets::utc_format(now() - 8));
+        b.server_time = Some(markets::utc_format(now() - 12));
         assert!(!timing(&a, &b));
         b.received -= Duration::from_secs(2);
         assert!(!timing(&b, &b));

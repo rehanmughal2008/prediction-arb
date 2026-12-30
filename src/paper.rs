@@ -755,13 +755,21 @@ impl State {
         let (k, p) = self.leads_locked_by_venue();
         k + p
     }
-    fn locked(&self) -> u64 {
+    fn arb_locked(&self) -> u64 {
         self.open
             .iter()
             .map(|t| t.basis(0) + t.basis(1))
             .sum::<u64>()
-            + self.bonds_locked()
-            + self.leads_locked()
+    }
+    fn venue_locked(&self) -> (u64, u64) {
+        let (kl, pl) = self.leads_locked_by_venue();
+        let k_locked: u64 = self.open.iter().map(|t| t.basis(0)).sum::<u64>() + kl;
+        let p_locked: u64 =
+            self.open.iter().map(|t| t.basis(1)).sum::<u64>() + self.bonds_locked() + pl;
+        (k_locked, p_locked)
+    }
+    fn locked(&self) -> u64 {
+        self.arb_locked() + self.bonds_locked() + self.leads_locked()
     }
     fn cash(&self) -> u64 {
         self.kalshi_cash + self.poly_cash
@@ -770,10 +778,7 @@ impl State {
         self.cash() + self.locked()
     }
     fn venue_totals(&self) -> (u64, u64) {
-        let (kl, pl) = self.leads_locked_by_venue();
-        let k_locked: u64 = self.open.iter().map(|t| t.basis(0)).sum::<u64>() + kl;
-        let p_locked: u64 =
-            self.open.iter().map(|t| t.basis(1)).sum::<u64>() + self.bonds_locked() + pl;
+        let (k_locked, p_locked) = self.venue_locked();
         (
             self.kalshi_cash.saturating_add(k_locked),
             self.poly_cash.saturating_add(p_locked),
@@ -2055,7 +2060,15 @@ impl Ledger {
             .filter(|l| l.source == "TAKE_PROFIT")
             .count();
         let lead_settled_count = s.leads_settled.len() - lead_tp_count;
-        json!({"execution":stats,"leading":leading,"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len()+s.bonds_open.len()+s.leads_open.len(),"pending_count":s.open.iter().filter(|t|sampled_at>=t.matures).count()+s.bonds_open.iter().filter(|b|sampled_at>=b.matures).count()+s.leads_open.iter().filter(|l|sampled_at>=l.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count()+s.bonds_settled.len()+lead_settled_count,"closed_count":s.settled.len()+s.bonds_settled.len()+s.leads_settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT"||t.source=="REBALANCE_EXIT").count()+lead_tp_count,"take_profit_profit":realized_by_source("TAKE_PROFIT")+realized_by_source("REBALANCE_EXIT")+lead_tp_profit,"settlement_profit":realized_by_source("VENUE_RESULTS")+bond_settlement_profit+lead_settlement_profit,"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"arb_enabled":!s.arb_disabled,"lead_enabled":!s.lead_disabled,"scanner_running":self.running,"run_secs":self.active_run_secs(sampled_at),"run_sampled_at":sampled_at,"rebalance":rebalance,"total_opened":s.open.len()+s.settled.len()+s.bonds_open.len()+s.bonds_settled.len()+s.leads_open.len()+s.leads_settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
+        let (k_locked, p_locked) = s.venue_locked();
+        let locked_breakdown = json!({
+            "arb": usd(s.arb_locked()),
+            "bond": usd(s.bonds_locked()),
+            "lead": usd(s.leads_locked()),
+            "kalshi": usd(k_locked),
+            "poly": usd(p_locked)
+        });
+        json!({"execution":stats,"leading":leading,"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"locked_breakdown":locked_breakdown,"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len()+s.bonds_open.len()+s.leads_open.len(),"pending_count":s.open.iter().filter(|t|sampled_at>=t.matures).count()+s.bonds_open.iter().filter(|b|sampled_at>=b.matures).count()+s.leads_open.iter().filter(|l|sampled_at>=l.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count()+s.bonds_settled.len()+lead_settled_count,"closed_count":s.settled.len()+s.bonds_settled.len()+s.leads_settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT"||t.source=="REBALANCE_EXIT").count()+lead_tp_count,"take_profit_profit":realized_by_source("TAKE_PROFIT")+realized_by_source("REBALANCE_EXIT")+lead_tp_profit,"settlement_profit":realized_by_source("VENUE_RESULTS")+bond_settlement_profit+lead_settlement_profit,"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"arb_enabled":!s.arb_disabled,"lead_enabled":!s.lead_disabled,"scanner_running":self.running,"run_secs":self.active_run_secs(sampled_at),"run_sampled_at":sampled_at,"rebalance":rebalance,"total_opened":s.open.len()+s.settled.len()+s.bonds_open.len()+s.bonds_settled.len()+s.leads_open.len()+s.leads_settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
     }
     pub fn bonding_snapshot(&self) -> Value {
         let s = &self.state;
@@ -2467,7 +2480,18 @@ mod tests {
         p.update_mark("BTC:0".into(), 100_000);
         assert!(p.snapshot()["trades"][0]["current_net"].is_null()); // expired window
         p.state.open[0].window_start = crate::now();
-        assert_eq!(p.snapshot()["trades"][0]["current_net"], 0.1);
+        let snap = p.snapshot();
+        assert_eq!(snap["trades"][0]["current_net"], 0.1);
+        let lb = &snap["locked_breakdown"];
+        assert_eq!(lb["arb"].as_f64(), snap["locked"].as_f64());
+        assert_eq!(lb["bond"].as_f64(), Some(0.0));
+        assert_eq!(lb["lead"].as_f64(), Some(0.0));
+        assert!(
+            ((lb["kalshi"].as_f64().unwrap() + lb["poly"].as_f64().unwrap())
+                - snap["locked"].as_f64().unwrap())
+            .abs()
+                < 1e-6
+        );
         drop(p);
         fs::remove_file(r.join(FILE)).unwrap();
         fs::remove_dir(r).unwrap();

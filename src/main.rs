@@ -385,7 +385,7 @@ fn source_fresh(s: &str) -> bool {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    at <= local + 250 && local <= at + 2000
+    at <= local + 1500 && local <= at + 10_000
 }
 fn fresh_book(b: &Book, venue: Venue) -> bool {
     b.elapsed <= 1000
@@ -621,7 +621,7 @@ impl Scanner {
     fn new() -> Self {
         Self {
             polling: LiquidityPolling::default(),
-            base_interval: 5,
+            base_interval: 2,
             kalshi: vec![],
             poly: vec![],
             poly_5m: vec![],
@@ -704,8 +704,33 @@ impl Scanner {
             let candidates = std::mem::take(&mut self.priority);
             result = priority::run(api, control, revision, live, candidates, &mut audit).await;
             if result.is_ok() {
-                self.scan_bonds(api, control, revision, &mut audit).await;
-                self.scan_leading(api, control, revision, &mut audit).await;
+                let mut bond_records = Vec::new();
+                let mut lead_records = Vec::new();
+                tokio::join!(
+                    Self::scan_bonds(
+                        &self.poly,
+                        &mut self.poly_5m,
+                        &mut self.poly_5m_refreshed,
+                        api,
+                        control,
+                        revision,
+                        &mut bond_records,
+                    ),
+                    Self::scan_leading(
+                        &self.pairs,
+                        &mut self.last_spots,
+                        api,
+                        control,
+                        revision,
+                        &mut lead_records,
+                    ),
+                );
+                for rec in bond_records {
+                    audit.push("bonds", rec);
+                }
+                for rec in lead_records {
+                    audit.push("leads", rec);
+                }
             }
         }
         if let Err(e) = tokio::task::spawn_blocking(move || batch.flush())
@@ -1457,11 +1482,13 @@ impl Scanner {
         Ok(())
     }
     async fn scan_bonds(
-        &mut self,
+        poly: &[Market],
+        poly_5m: &mut Vec<Market>,
+        poly_5m_refreshed: &mut Option<Instant>,
         api: &Api,
         control: &controls::Shared,
         revision: u64,
-        audit: &mut telemetry::ScanAudit,
+        records: &mut Vec<Value>,
     ) {
         if !auto_paper_enabled() {
             return;
@@ -1483,31 +1510,24 @@ impl Scanner {
         }
         if in_5m_window {
             let current_5m_end = at_now + secs_left_5m;
-            let refresh_5m = self.poly_5m.is_empty()
-                || self
-                    .poly_5m
+            let refresh_5m = poly_5m.is_empty()
+                || poly_5m
                     .iter()
                     .any(|m| m.window_end != current_5m_end || !m.active_at(at_now))
-                || (self.poly_5m.len() < markets::Asset::ALL.len()
-                    && self
-                        .poly_5m_refreshed
+                || (poly_5m.len() < markets::Asset::ALL.len()
+                    && poly_5m_refreshed
                         .is_none_or(|t| t.elapsed() >= Duration::from_secs(10)))
-                || self
-                    .poly_5m_refreshed
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+                || poly_5m_refreshed.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
             if refresh_5m {
                 match api.poly_5m_catalog().await {
                     Ok(ms) => {
-                        self.poly_5m = ms;
-                        self.poly_5m_refreshed = Some(Instant::now());
+                        *poly_5m = ms;
+                        *poly_5m_refreshed = Some(Instant::now());
                     }
                     Err(e) => {
                         let msg = format!("{e:#}");
                         console::warning(&format!("Polymarket 5m catalog refresh failed: {msg}"));
-                        audit.push(
-                            "bonds",
-                            json!({"timeframe":"5m","status":"CATALOG_ERROR","error":msg,"seconds_remaining":secs_left_5m}),
-                        );
+                        records.push(json!({"timeframe":"5m","status":"CATALOG_ERROR","error":msg,"seconds_remaining":secs_left_5m}));
                     }
                 }
             }
@@ -1523,7 +1543,7 @@ impl Scanner {
             let mut seen = 0usize;
             let mut e5 = Vec::new();
             if in_5m_window {
-                for m in &self.poly_5m {
+                for m in poly_5m.iter() {
                     if g.ledger.seen_bond(&bonding::bond_key(m)) {
                         seen += 1;
                     } else if (5..=effective_window_secs)
@@ -1536,7 +1556,7 @@ impl Scanner {
             let mut e15 = Vec::new();
             let mut skipped_arb = Vec::new();
             if in_15m_window {
-                for m in &self.poly {
+                for m in poly {
                     if m.window_end.saturating_sub(m.window_start) != bonding::WINDOW_SECS_15M {
                         continue;
                     }
@@ -1558,31 +1578,25 @@ impl Scanner {
             }
             (e5, seen, e15, skipped_arb)
         };
-        record_observed_markets_batch(self.poly_5m.iter().chain(self.poly.iter()).filter(|m| {
+        record_observed_markets_batch(poly_5m.iter().chain(poly.iter()).filter(|m| {
             bonding::supported_window_secs(m.window_end.saturating_sub(m.window_start))
         }));
         for (m, left) in skipped_15m_arb {
-            audit.push(
-                "bonds",
-                json!({
-                    "timeframe": "15m",
-                    "asset": m.asset.name(),
-                    "poly": m.id,
-                    "status": "ACTIVE_ARB_TRADE",
-                    "seconds_remaining": left,
-                }),
-            );
+            records.push(json!({
+                "timeframe": "15m",
+                "asset": m.asset.name(),
+                "poly": m.id,
+                "status": "ACTIVE_ARB_TRADE",
+                "seconds_remaining": left,
+            }));
         }
         if in_5m_window && eligible_5m.is_empty() {
-            let status = if !self.poly_5m.is_empty() && seen_5m == self.poly_5m.len() {
+            let status = if !poly_5m.is_empty() && seen_5m == poly_5m.len() {
                 "ALL_5M_ALREADY_TRADED"
             } else {
                 "NO_ELIGIBLE_5M_MARKETS"
             };
-            audit.push(
-                "bonds",
-                json!({"timeframe":"5m","status":status,"catalog_count":self.poly_5m.len(),"seen_count":seen_5m,"seconds_remaining":secs_left_5m}),
-            );
+            records.push(json!({"timeframe":"5m","status":status,"catalog_count":poly_5m.len(),"seen_count":seen_5m,"seconds_remaining":secs_left_5m}));
         }
         if eligible_5m.is_empty() && eligible_15m.is_empty() {
             return;
@@ -1646,10 +1660,9 @@ impl Scanner {
                                 });
                             }
                         }
-                        audit.push("bonds", rec);
+                        records.push(rec);
                     }
-                    Err(e) => audit.push(
-                        "bonds",
+                    Err(e) => records.push(
                         json!({"stage": stage, "status": "TASK_ERROR", "error": e.to_string()}),
                     ),
                 }
@@ -1683,7 +1696,7 @@ impl Scanner {
                                 });
                             }
                         }
-                        audit.push("bonds", rec);
+                        records.push(rec);
                         continue;
                     }
                     let raw_book = book;
@@ -1702,16 +1715,13 @@ impl Scanner {
                             .ledger
                             .has_open_arb_for_window(market.asset.name(), market.window_start)
                     {
-                        audit.push(
-                            "bonds",
-                            json!({
-                                "timeframe": tf,
-                                "asset": market.asset.name(),
-                                "poly": market.id,
-                                "status": "ACTIVE_ARB_TRADE",
-                                "seconds_remaining": market.window_end.saturating_sub(at),
-                            }),
-                        );
+                        records.push(json!({
+                            "timeframe": tf,
+                            "asset": market.asset.name(),
+                            "poly": market.id,
+                            "status": "ACTIVE_ARB_TRADE",
+                            "seconds_remaining": market.window_end.saturating_sub(at),
+                        }));
                         continue;
                     }
                     let (_, poly_cash) = guard.ledger.cash_by_venue();
@@ -1869,12 +1879,11 @@ impl Scanner {
                                 console::bond_open(&bond);
                             }
                         }
-                        audit.push("bonds", entry);
+                        records.push(entry);
                         continue;
                     }
                     if spot.is_none() {
-                        audit.push(
-                            "bonds",
+                        records.push(
                             json!({"poly":market.id,"asset":market.asset.name(),"stage":stage,"status":"MISSING_OR_STALE_SPOT"}),
                         );
                         continue;
@@ -1944,21 +1953,22 @@ impl Scanner {
                             };
                         }
                     }
-                    audit.push("bonds", entry);
+                    records.push(entry);
                 }
             }
             requested = next;
         }
     }
     async fn scan_leading(
-        &mut self,
+        pairs: &[Match],
+        last_spots: &mut std::collections::HashMap<markets::Asset, (f64, Instant)>,
         api: &Api,
         control: &controls::Shared,
         revision: u64,
-        audit: &mut telemetry::ScanAudit,
+        records: &mut Vec<Value>,
     ) {
         let policy = leading::LeadPolicy::default();
-        if !policy.enabled || self.pairs.is_empty() {
+        if !policy.enabled || pairs.is_empty() {
             return;
         }
         let at = now();
@@ -1969,8 +1979,7 @@ impl Scanner {
             let lead_on = g.ledger.lead_enabled();
             let rebal = g.ledger.needs_rebalance();
             let cash = g.ledger.cash_by_venue();
-            let pairs: Vec<Match> = self
-                .pairs
+            let pairs: Vec<Match> = pairs
                 .iter()
                 .filter(|pair| {
                     let left = pair.kalshi.window_end.saturating_sub(at);
@@ -2001,13 +2010,13 @@ impl Scanner {
         let mut impulses = std::collections::HashMap::<markets::Asset, i64>::new();
         for (&asset, &(price, ref stamp, received)) in &spots {
             if source_fresh(stamp) && received.elapsed() <= Duration::from_secs(1) {
-                if let Some(&(prev_price, prev_at)) = self.last_spots.get(&asset) {
+                if let Some(&(prev_price, prev_at)) = last_spots.get(&asset) {
                     if prev_at.elapsed() <= Duration::from_secs(15) && prev_price > 0.0 {
                         let bps = ((price - prev_price) / prev_price * 10_000.0).round() as i64;
                         impulses.insert(asset, bps);
                     }
                 }
-                self.last_spots.insert(asset, (price, received));
+                last_spots.insert(asset, (price, received));
             }
         }
         let mut book_tasks = tokio::task::JoinSet::new();
@@ -2062,31 +2071,25 @@ impl Scanner {
             ) {
                 Ok(sig) => {
                     if rebalancing || !lead_enabled || !auto_paper_enabled() {
-                        audit.push(
-                            "leads",
-                            json!({
-                                "asset": pair.kalshi.asset.name(),
-                                "key": sig.key,
-                                "lead_source": sig.lead_source,
-                                "lead_gap_micro": sig.lead_gap_micro,
-                                "spot_impulse_bps": sig.spot_move_bps,
-                                "status": if rebalancing { "REBALANCE_PAUSED" } else { "LEAD_PAUSED" },
-                            }),
-                        );
+                        records.push(json!({
+                            "asset": pair.kalshi.asset.name(),
+                            "key": sig.key,
+                            "lead_source": sig.lead_source,
+                            "lead_gap_micro": sig.lead_gap_micro,
+                            "spot_impulse_bps": sig.spot_move_bps,
+                            "status": if rebalancing { "REBALANCE_PAUSED" } else { "LEAD_PAUSED" },
+                        }));
                     } else {
                         signals.push(sig);
                     }
                 }
                 Err(reason) => {
                     if reason != "NO_LEAD_SIGNAL" {
-                        audit.push(
-                            "leads",
-                            json!({
-                                "asset": pair.kalshi.asset.name(),
-                                "status": reason,
-                                "spot_impulse_bps": impulse,
-                            }),
-                        );
+                        records.push(json!({
+                            "asset": pair.kalshi.asset.name(),
+                            "status": reason,
+                            "spot_impulse_bps": impulse,
+                        }));
                     }
                 }
             }
@@ -2109,17 +2112,11 @@ impl Scanner {
                 continue;
             };
             let Ok(raw_book) = book_res else {
-                audit.push(
-                    "leads",
-                    json!({"key": sig.key, "status": "FILL_BOOK_ERROR"}),
-                );
+                records.push(json!({"key": sig.key, "status": "FILL_BOOK_ERROR"}));
                 continue;
             };
             if !fresh_book(&raw_book, sig.lag_market.venue) {
-                audit.push(
-                    "leads",
-                    json!({"key": sig.key, "status": "STALE_FILL_BOOK"}),
-                );
+                records.push(json!({"key": sig.key, "status": "STALE_FILL_BOOK"}));
                 continue;
             }
             let stressed = execution::stressed(&raw_book);
@@ -2130,6 +2127,9 @@ impl Scanner {
             if guard.ledger.needs_rebalance()
                 || !guard.ledger.lead_enabled()
                 || guard.ledger.seen_lead(&sig.key)
+                || guard
+                    .ledger
+                    .bond_conflict(sig.lag_market.asset.name(), sig.lag_market.window_start)
                 || guard
                     .ledger
                     .has_lead_for_window(sig.lag_market.asset.name(), sig.lag_market.window_start)
@@ -2153,16 +2153,13 @@ impl Scanner {
                 sig.reference_price,
             );
             if fill.qty == 0 {
-                audit.push(
-                    "leads",
-                    json!({
-                        "key": sig.key,
-                        "asset": sig.lag_market.asset.name(),
-                        "lead_source": sig.lead_source,
-                        "lead_gap_micro": sig.lead_gap_micro,
-                        "status": "NO_EXECUTABLE_DEPTH",
-                    }),
-                );
+                records.push(json!({
+                    "key": sig.key,
+                    "asset": sig.lag_market.asset.name(),
+                    "lead_source": sig.lead_source,
+                    "lead_gap_micro": sig.lead_gap_micro,
+                    "status": "NO_EXECUTABLE_DEPTH",
+                }));
                 continue;
             }
             // Record the fill rather than aborting on post-delay price drops: a real IOC
@@ -2202,38 +2199,32 @@ impl Scanner {
                     };
                     let side = if trade.side_yes { "YES" } else { "NO" };
                     console::lead_open(&trade);
-                    audit.push(
-                        "leads",
-                        json!({
-                            "key": trade.key,
-                            "asset": trade.asset,
-                            "venue": vname,
-                            "side": side,
-                            "lead_source": trade.lead_source,
-                            "lead_gap_micro": trade.lead_gap_micro,
-                            "spot_impulse_bps": trade.spot_move_bps,
-                            "qty": trade.qty,
-                            "cost_micro": trade.cost,
-                            "fee_micro": trade.fee,
-                            "signal_cost_micro": sig.est_cost,
-                            "signal_fee_micro": sig.est_fee,
-                            "slippage_micro": trade.slip,
-                            "drop_per_contract_micro": drop_per_contract_micro,
-                            "falling_knife": falling_knife,
-                            "delay_ms": (leading::CONFIRM_DELAY + execution::delay()).as_millis(),
-                            "status": "OPENED",
-                        }),
-                    );
+                    records.push(json!({
+                        "key": trade.key,
+                        "asset": trade.asset,
+                        "venue": vname,
+                        "side": side,
+                        "lead_source": trade.lead_source,
+                        "lead_gap_micro": trade.lead_gap_micro,
+                        "spot_impulse_bps": trade.spot_move_bps,
+                        "qty": trade.qty,
+                        "cost_micro": trade.cost,
+                        "fee_micro": trade.fee,
+                        "signal_cost_micro": sig.est_cost,
+                        "signal_fee_micro": sig.est_fee,
+                        "slippage_micro": trade.slip,
+                        "drop_per_contract_micro": drop_per_contract_micro,
+                        "falling_knife": falling_knife,
+                        "delay_ms": (leading::CONFIRM_DELAY + execution::delay()).as_millis(),
+                        "status": "OPENED",
+                    }));
                 }
                 Err(e) => {
-                    audit.push(
-                        "leads",
-                        json!({
-                            "key": sig.key,
-                            "status": "OPEN_FAILED",
-                            "error": format!("{e:#}"),
-                        }),
-                    );
+                    records.push(json!({
+                        "key": sig.key,
+                        "status": "OPEN_FAILED",
+                        "error": format!("{e:#}"),
+                    }));
                 }
             }
         }
@@ -2747,7 +2738,7 @@ async fn main() -> Result<()> {
     let live = Arc::new(Mutex::new(
         json!({"status":if history{"History only"}else{"Connecting to public markets"}}),
     ));
-    let scan_secs = interval_secs("PRED_SCAN_SECS", 5, 3, 60);
+    let scan_secs = interval_secs("PRED_SCAN_SECS", 2, 1, 60);
     console::banner(scan_secs, history);
     if gui {
         dashboard::start(live.clone(), controls.clone(), 20_000, scan_secs)?;

@@ -3,6 +3,7 @@ use std::collections::HashSet;
 
 const MIN_NET: i128 = 20_000;
 const SLOT: Duration = Duration::from_millis(500);
+const CONFIRM_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 pub enum Candidate {
@@ -165,6 +166,7 @@ fn show(live: &Live, message: String) {
         v["priority_status"] = json!(message);
     }
 }
+#[allow(dead_code)]
 fn stage_times(anchor: Instant, stage: u8) -> (Instant, Instant) {
     let start = anchor + SLOT * u32::from(stage);
     (start, start + SLOT)
@@ -219,6 +221,36 @@ async fn fetch(
         }
     }
     results
+}
+fn has_depth_buffer(levels: &[markets::Level], qty: u64) -> bool {
+    let Some(cap) = execution::limit(levels, qty) else {
+        return false;
+    };
+    let available: u64 = levels
+        .iter()
+        .take_while(|l| l.price <= cap)
+        .map(|l| l.qty)
+        .sum();
+    let required = (qty.saturating_mul(3) + 1) / 2;
+    available >= required
+}
+fn depth_buffered_max_qty(
+    pair: &Match,
+    reverse: bool,
+    max_qty: u64,
+    k: &Book,
+    p: &Book,
+) -> u64 {
+    let (y, n, _, _) = sides(k, p, pair, reverse);
+    if y.is_empty() || n.is_empty() || max_qty == 0 {
+        return 0;
+    }
+    for q in (1..=max_qty).rev() {
+        if has_depth_buffer(y, q) && has_depth_buffer(n, q) {
+            return q;
+        }
+    }
+    1
 }
 fn entry_fill(
     pair: &Match,
@@ -323,7 +355,8 @@ fn check(
                         .bond_conflict(pair.kalshi.asset.name(), pair.kalshi.window_start),
                 "already traded or active bond"
             );
-            let fill = entry_fill(pair, *reverse, initial.qty, k, p, g.ledger.arb_entry_cash())?;
+            let safe_max = depth_buffered_max_qty(pair, *reverse, initial.qty, k, p);
+            let fill = entry_fill(pair, *reverse, safe_max, k, p, g.ledger.arb_entry_cash())?;
             event["qty"] = json!(fill.qty);
             event["estimate"] = entry_details(fill);
             ensure!(
@@ -599,20 +632,18 @@ pub async fn run(
         stage_event(audit, event)?;
     }
     let mut orders = vec![];
-    for stage in [1u8, 2] {
-        if candidates.is_empty() {
-            break;
-        }
-        let (start, deadline) = stage_times(anchor, stage);
+    if !candidates.is_empty() {
+        let stage = 1u8;
+        let start = anchor + CONFIRM_WAIT;
+        let deadline = start + SLOT;
         show(
             live,
             format!(
                 "Confirmation +{}ms · {} candidates",
-                SLOT.as_millis() * u128::from(stage),
+                CONFIRM_WAIT.as_millis(),
                 candidates.len()
             ),
         );
-        let mut survivors = vec![];
         tokio::time::sleep_until(tokio::time::Instant::from_std(start)).await;
         let books = if Instant::now() < deadline {
             fetch(api, &candidates, deadline).await
@@ -634,20 +665,15 @@ pub async fn run(
             event["evaluated_elapsed_ms"] = json!(c.at().elapsed().as_millis() as u64);
             match result {
                 Ok(qty) => {
-                    if stage == 1 {
-                        event["status"] = json!("VERIFIED");
-                        survivors.push(c);
-                    } else {
-                        event["status"] = json!("SUBMITTED");
-                        orders.push(Order {
-                            c,
-                            qty,
-                            signal: [
-                                fetch_market(&books, &km)?.clone(),
-                                fetch_market(&books, &pm)?.clone(),
-                            ],
-                        });
-                    }
+                    event["status"] = json!("SUBMITTED");
+                    orders.push(Order {
+                        c,
+                        qty,
+                        signal: [
+                            fetch_market(&books, &km)?.clone(),
+                            fetch_market(&books, &pm)?.clone(),
+                        ],
+                    });
                 }
                 Err(e) => {
                     event["status"] = json!("REJECTED");
@@ -664,7 +690,6 @@ pub async fn run(
             }
             stage_event(audit, event)?;
         }
-        candidates = survivors;
     }
     if !orders.is_empty() {
         let delay = execution::delay();
@@ -852,5 +877,38 @@ mod tests {
         assert_eq!(d1, s2);
         assert_eq!(d2 - anchor, SLOT * 3);
         assert!(before_deadline(anchor - Duration::from_millis(1)).is_err());
+    }
+    #[test]
+    fn depth_buffer_downsizes_thin_leg_entries() {
+        let m = |venue, id: &str| Market {
+            venue,
+            asset: markets::Asset::Btc,
+            id: id.into(),
+            title: "test".into(),
+            rules: "test".into(),
+            close: markets::utc_format(900),
+            window_start: 0,
+            window_end: 900,
+            target: Some(1),
+        };
+        let pair = Match {
+            kalshi: m(Venue::Kalshi, "K"),
+            poly: m(Venue::Poly, "P"),
+            aligned: true,
+            kmult: 1000,
+            reviewed: true,
+        };
+        let book = |yes, no, qty| Book {
+            yes: vec![markets::Level { price: yes, qty }],
+            no: vec![markets::Level { price: no, qty }],
+            elapsed: 10,
+            received: Instant::now(),
+            server_time: None,
+        };
+        let k = book(400_000, 600_000, 200);
+        let p_thin = book(600_000, 400_000, 70);
+        assert_eq!(depth_buffered_max_qty(&pair, false, 70, &k, &p_thin), 46);
+        let p_deep = book(600_000, 400_000, 120);
+        assert_eq!(depth_buffered_max_qty(&pair, false, 70, &k, &p_deep), 70);
     }
 }
