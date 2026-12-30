@@ -234,13 +234,7 @@ fn has_depth_buffer(levels: &[markets::Level], qty: u64) -> bool {
     let required = (qty.saturating_mul(3) + 1) / 2;
     available >= required
 }
-fn depth_buffered_max_qty(
-    pair: &Match,
-    reverse: bool,
-    max_qty: u64,
-    k: &Book,
-    p: &Book,
-) -> u64 {
+fn depth_buffered_max_qty(pair: &Match, reverse: bool, max_qty: u64, k: &Book, p: &Book) -> u64 {
     let (y, n, _, _) = sides(k, p, pair, reverse);
     if y.is_empty() || n.is_empty() || max_qty == 0 {
         return 0;

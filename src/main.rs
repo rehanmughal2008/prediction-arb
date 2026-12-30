@@ -1537,8 +1537,7 @@ impl Scanner {
                     .iter()
                     .any(|m| m.window_end != current_5m_end || !m.active_at(at_now))
                 || (poly_5m.len() < markets::Asset::ALL.len()
-                    && poly_5m_refreshed
-                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(10)))
+                    && poly_5m_refreshed.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)))
                 || poly_5m_refreshed.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
             if refresh_5m {
                 match api.poly_5m_catalog().await {
