@@ -1865,8 +1865,6 @@ mod tests {
                 "BTC" => markets::Asset::Btc,
                 "ETH" => markets::Asset::Eth,
                 "SOL" => markets::Asset::Sol,
-                "XRP" => markets::Asset::Xrp,
-                "BNB" => markets::Asset::Bnb,
                 other => panic!("unexpected template asset: {other}"),
             };
             for start in ["2026-12-30T01:30:00Z", "2026-12-30T01:45:00Z"] {

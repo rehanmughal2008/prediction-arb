@@ -31,18 +31,14 @@ pub enum Asset {
     Btc,
     Eth,
     Sol,
-    Xrp,
-    Bnb,
 }
 impl Asset {
-    pub const ALL: [Self; 5] = [Self::Btc, Self::Eth, Self::Sol, Self::Xrp, Self::Bnb];
+    pub const ALL: [Self; 3] = [Self::Btc, Self::Eth, Self::Sol];
     pub fn name(self) -> &'static str {
         match self {
             Self::Btc => "BTC",
             Self::Eth => "ETH",
             Self::Sol => "SOL",
-            Self::Xrp => "XRP",
-            Self::Bnb => "BNB",
         }
     }
     pub fn from_name(s: &str) -> Option<Self> {
@@ -50,8 +46,6 @@ impl Asset {
             "BTC" => Some(Self::Btc),
             "ETH" => Some(Self::Eth),
             "SOL" => Some(Self::Sol),
-            "XRP" => Some(Self::Xrp),
-            "BNB" => Some(Self::Bnb),
             _ => None,
         }
     }
@@ -63,8 +57,6 @@ impl Asset {
             Self::Btc => "KXBTC15M",
             Self::Eth => "KXETH15M",
             Self::Sol => "KXSOL15M",
-            Self::Xrp => "KXXRP15M",
-            Self::Bnb => "KXBNB15M",
         }
     }
     fn poly_query(self) -> &'static str {
@@ -72,8 +64,6 @@ impl Asset {
             Self::Btc => "BTC Up or Down 15 min",
             Self::Eth => "ETH Up or Down 15 min",
             Self::Sol => "SOL Up or Down 15 min",
-            Self::Xrp => "XRP Up or Down 15 min",
-            Self::Bnb => "BNB Up or Down 15 min",
         }
     }
 }
@@ -744,20 +734,12 @@ impl Api {
         let mut out = vec![];
         let mut notes = vec![];
         if venue == Venue::Kalshi {
-            let (btc, eth, sol, xrp, bnb) = tokio::join!(
+            let (btc, eth, sol) = tokio::join!(
                 self.kalshi_series(Asset::Btc),
                 self.kalshi_series(Asset::Eth),
-                self.kalshi_series(Asset::Sol),
-                self.kalshi_series(Asset::Xrp),
-                self.kalshi_series(Asset::Bnb)
+                self.kalshi_series(Asset::Sol)
             );
-            for (asset, r) in [
-                (Asset::Btc, btc),
-                (Asset::Eth, eth),
-                (Asset::Sol, sol),
-                (Asset::Xrp, xrp),
-                (Asset::Bnb, bnb),
-            ] {
+            for (asset, r) in [(Asset::Btc, btc), (Asset::Eth, eth), (Asset::Sol, sol)] {
                 match r {
                     Ok(v) => {
                         notes.push(format!("{} series: {} eligible", asset.name(), v.len()));
@@ -776,20 +758,12 @@ impl Api {
             }
             // Always sample targeted search as a fallback, even when nearby catalog has a slug.
             {
-                let (btc, eth, sol, xrp, bnb) = tokio::join!(
+                let (btc, eth, sol) = tokio::join!(
                     self.poly_search(Asset::Btc.poly_query()),
                     self.poly_search(Asset::Eth.poly_query()),
-                    self.poly_search(Asset::Sol.poly_query()),
-                    self.poly_search(Asset::Xrp.poly_query()),
-                    self.poly_search(Asset::Bnb.poly_query())
+                    self.poly_search(Asset::Sol.poly_query())
                 );
-                for (asset, r) in [
-                    (Asset::Btc, btc),
-                    (Asset::Eth, eth),
-                    (Asset::Sol, sol),
-                    (Asset::Xrp, xrp),
-                    (Asset::Bnb, bnb),
-                ] {
+                for (asset, r) in [(Asset::Btc, btc), (Asset::Eth, eth), (Asset::Sol, sol)] {
                     let q = asset.name();
                     match r {
                         Ok(v) => {
@@ -1222,8 +1196,8 @@ mod tests {
         assert!(kalshi_market(&k(Asset::Btc, start + 900), Asset::Btc, start + 900).is_none());
         assert!(poly_market(&p("eth", start, start + 900, 100000.25), now).is_some());
         assert!(poly_market(&p("sol", start, start + 900, 100000.25), now).is_some());
-        assert!(poly_market(&p("xrp", start, start + 900, 100000.25), now).is_some());
-        assert!(poly_market(&p("bnb", start, start + 900, 100000.25), now).is_some());
+        assert!(poly_market(&p("xrp", start, start + 900, 100000.25), now).is_none());
+        assert!(poly_market(&p("bnb", start, start + 900, 100000.25), now).is_none());
         assert!(poly_market(&p("doge", start, start + 900, 100000.25), now).is_none());
         assert!(poly_market(&p("btc", start, start + 300, 100000.25), now).is_none());
         assert!(poly_market(&p("btc", start, start + 3600, 100000.25), now).is_none());
