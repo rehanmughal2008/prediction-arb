@@ -169,6 +169,9 @@ enum Event {
     ArbPolicy {
         enabled: bool,
     },
+    Runtime {
+        secs: u64,
+    },
 }
 impl Event {
     fn to_json(&self) -> Value {
@@ -237,6 +240,10 @@ impl Event {
                 "kind":"arb_policy",
                 "enabled":enabled
             }),
+            Self::Runtime { secs } => json!({
+                "kind":"runtime",
+                "secs":secs
+            }),
         }
     }
     fn from_json(v: Value) -> Result<Self> {
@@ -260,6 +267,9 @@ impl Event {
             }),
             Some("arb_policy") => Ok(Self::ArbPolicy {
                 enabled: b(&v, "enabled")?,
+            }),
+            Some("runtime") => Ok(Self::Runtime {
+                secs: n(&v, "secs")?,
             }),
             Some("take_profit") => Ok(Self::TakeProfit {
                 key: s(&v, "key")?,
@@ -384,6 +394,7 @@ struct State {
     take_profit: TakeProfitPolicy,
     bond_policy: BondPolicy,
     arb_disabled: bool,
+    run_secs: u64,
 }
 impl State {
     fn bonds_locked(&self) -> u64 {
@@ -426,6 +437,7 @@ impl State {
             take_profit: self.take_profit,
             bond_policy: self.bond_policy,
             arb_disabled: self.arb_disabled,
+            run_secs: self.run_secs,
             ..Default::default()
         };
         probe.apply(event)
@@ -444,6 +456,9 @@ impl State {
             }
             Event::ArbPolicy { enabled } => {
                 self.arb_disabled = !*enabled;
+            }
+            Event::Runtime { secs } => {
+                self.run_secs = self.run_secs.saturating_add(*secs);
             }
             Event::TakeProfit {
                 key,
@@ -648,6 +663,8 @@ pub struct Ledger {
     file: File,
     state: State,
     live_marks: HashMap<String, (u64, i128)>,
+    run_started_at: u64,
+    running: bool,
     faulted: bool,
     legacy_present: bool,
 }
@@ -674,6 +691,8 @@ impl Ledger {
             file,
             state: State::default(),
             live_marks: HashMap::new(),
+            run_started_at: time,
+            running: true,
             faulted: false,
             legacy_present: root.join("paper-trades.jsonl").is_file(),
         };
@@ -723,6 +742,40 @@ impl Ledger {
     pub fn reset(&mut self, starting: u64, time: u64) -> Result<()> {
         self.commit(Event::Reset { starting, time })?;
         self.live_marks.clear();
+        self.run_started_at = time;
+        Ok(())
+    }
+    pub fn active_run_secs(&self, now: u64) -> u64 {
+        if self.running {
+            self.state
+                .run_secs
+                .saturating_add(now.saturating_sub(self.run_started_at))
+        } else {
+            self.state.run_secs
+        }
+    }
+    pub fn set_running(&mut self, running: bool, now: u64) -> Result<()> {
+        if self.running && !running {
+            let delta = now.saturating_sub(self.run_started_at);
+            if delta > 0 {
+                self.commit(Event::Runtime { secs: delta })?;
+            }
+            self.running = false;
+        } else if !self.running && running {
+            self.run_started_at = now;
+            self.running = true;
+        }
+        Ok(())
+    }
+    pub fn checkpoint_runtime(&mut self, now: u64) -> Result<()> {
+        if !self.running {
+            return Ok(());
+        }
+        let delta = now.saturating_sub(self.run_started_at);
+        if delta >= 60 {
+            self.commit(Event::Runtime { secs: delta })?;
+            self.run_started_at = now;
+        }
         Ok(())
     }
     pub fn starting(&self) -> u64 {
@@ -1007,7 +1060,8 @@ impl Ledger {
         if history.first() != s.history.first() {
             history.insert(0, s.history[0]);
         }
-        json!({"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len(),"pending_count":s.open.iter().filter(|t|crate::now()>=t.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count(),"closed_count":s.settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT").count(),"take_profit_profit":realized_by_source("TAKE_PROFIT"),"settlement_profit":realized_by_source("VENUE_RESULTS"),"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"arb_enabled":!s.arb_disabled,"total_opened":s.open.len()+s.settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
+        let sampled_at = crate::now();
+        json!({"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len(),"pending_count":s.open.iter().filter(|t|sampled_at>=t.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count(),"closed_count":s.settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT").count(),"take_profit_profit":realized_by_source("TAKE_PROFIT"),"settlement_profit":realized_by_source("VENUE_RESULTS"),"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"arb_enabled":!s.arb_disabled,"scanner_running":self.running,"run_secs":self.active_run_secs(sampled_at),"run_sampled_at":sampled_at,"total_opened":s.open.len()+s.settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
     }
     pub fn bonding_snapshot(&self) -> Value {
         let s = &self.state;

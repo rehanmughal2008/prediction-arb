@@ -1039,7 +1039,8 @@ impl Scanner {
                 found += 1;
             }
         }
-        // Refresh marks for open paper trades on each regular scan.
+        // Checkpoint active simulation runtime and refresh marks for open paper trades.
+        let _ = guard.ledger.checkpoint_runtime(now());
         guard.ledger.clear_marks();
         let open_list = guard.ledger.open_trades();
         for t in open_list {
@@ -1273,9 +1274,6 @@ impl Scanner {
             };
             guard.ledger.bond_policy()
         };
-        if !bond_policy.enabled {
-            return;
-        }
         let at_now = now();
         let secs_left_5m = 300 - (at_now % 300);
         let effective_window_secs = bond_policy.effective_window_secs();
@@ -1347,11 +1345,8 @@ impl Scanner {
                 (m, b)
             });
         }
-        let spots = if bond_policy.min_move_bps > 0 || bond_policy.early_tier_enabled {
-            api.spot_prices().await
-        } else {
-            std::collections::HashMap::new()
-        };
+        // Always fetch spot prices during 5m scans so spot_usd and spot_move_bps are logged for backtesting.
+        let spots = api.spot_prices().await;
         let mut fetched_5m = Vec::new();
         while let Some(res) = bond_books.join_next().await {
             match res {
@@ -1414,12 +1409,14 @@ impl Scanner {
                     "policy_max_price_micro": tier_spec.map(|t| t.max_price).unwrap_or(bond_policy.max_price),
                     "policy_min_move_bps": tier_spec.map(|t| t.min_move_bps).unwrap_or(bond_policy.min_move_bps),
                 });
+                let mut eval_policy = bond_policy;
+                eval_policy.enabled = true;
                 match bonding::evaluate_candidate(
                     market,
                     book,
                     poly_cash,
                     bonds_locked,
-                    bond_policy,
+                    eval_policy,
                     at,
                     spot,
                 ) {
@@ -1442,7 +1439,9 @@ impl Scanner {
                         entry["cost_micro"] = json!(bond.cost);
                         entry["fee_micro"] = json!(bond.fee);
                         entry["est_net_micro"] = json!(bond.est_net());
-                        if let Err(e) = guard.ledger.open_bond(bond) {
+                        if !bond_policy.enabled {
+                            entry["status"] = json!("BOND_PAUSED");
+                        } else if let Err(e) = guard.ledger.open_bond(bond) {
                             let msg = format!("{e:#}");
                             console::warning(&format!("Bond open failed: {msg}"));
                             entry["status"] = json!("OPEN_FAILED");
@@ -1455,7 +1454,11 @@ impl Scanner {
                         }
                     }
                     Err(reason) => {
-                        entry["status"] = json!(reason);
+                        entry["status"] = if bond_policy.enabled {
+                            json!(reason)
+                        } else {
+                            json!("BOND_PAUSED")
+                        };
                     }
                 }
                 audit.push("bonds", entry);
@@ -1839,14 +1842,21 @@ async fn main() -> Result<()> {
         if once {
             settle_batch(&api, &controls, &mut settlement_cursor).await?;
         }
-        let (r, budget) = {
+        let (r, budget, running) = {
             let c = controls.lock().unwrap();
-            (c.revision, c.ledger.equity())
+            (c.revision, c.ledger.equity(), c.scanner_running)
         };
         if r != revision {
             revision = r;
             scanner = Scanner::new();
             scanner.base_interval = scan_secs;
+        }
+        if !running && !once {
+            set_live(
+                &live,
+                json!({"status":"Scanner paused","api_usage":api.metrics(),"polling":{"interval_secs":scan_secs,"base_interval_secs":scan_secs,"liquidity_streak":0,"slowed":false}}),
+            );
+            continue;
         }
         let result = tokio::select! {r=scanner.scan(&api,&controls,revision,budget,&live,once)=>r,s=tokio::signal::ctrl_c()=>{s?;break;}};
         if let Err(e) = result {

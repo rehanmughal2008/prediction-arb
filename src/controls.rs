@@ -21,6 +21,7 @@ pub struct Controls {
     pub paper: u128,
     pub ledger: crate::paper::Ledger,
     pub revision: u64,
+    pub scanner_running: bool,
     root: PathBuf,
 }
 impl Controls {
@@ -45,6 +46,7 @@ impl Controls {
             paper: u128::from(ledger.starting()),
             ledger,
             revision: 0,
+            scanner_running: true,
             root,
         })
     }
@@ -89,6 +91,16 @@ impl Controls {
             policy.enabled = enabled;
             self.ledger.set_bond_policy(policy)?;
         }
+        self.revision = next;
+        Ok(())
+    }
+    pub fn set_scanner_running(&mut self, running: bool) -> Result<()> {
+        if self.scanner_running == running {
+            return Ok(());
+        }
+        let next = self.revision.checked_add(1).context("revision overflow")?;
+        self.ledger.set_running(running, crate::now())?;
+        self.scanner_running = running;
         self.revision = next;
         Ok(())
     }

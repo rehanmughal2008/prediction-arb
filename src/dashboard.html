@@ -342,8 +342,15 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
       </div>
 
       <section class="panel">
-        <h2>Strategies</h2>
+        <h2>Scanner &amp; strategies</h2>
         <div class="strategy-list">
+          <div class="strategy-row">
+            <div class="strategy-info">
+              <span class="strategy-name">Master scanner</span>
+              <span id="scanner-state" class="small">Running</span>
+            </div>
+            <button type="button" id="scanner-btn" class="strategy-btn danger">Stop</button>
+          </div>
           <div class="strategy-row">
             <div class="strategy-info">
               <span class="strategy-name">15m Arbitrage</span>
@@ -779,16 +786,26 @@ function paperGraph(id,history,key,format,color){
   ctx.fillStyle=chartText;ctx.fillText(new Date(loT*1000).toLocaleTimeString(),75,h-10);ctx.textAlign='right';ctx.fillText(new Date(hiT*1000).toLocaleTimeString(),w-15,h-10);ctx.textAlign='left';
 }
 const pct=n=>Number.isFinite(n)?(n>0?'+':'')+n.toFixed(2)+'%':'-';
-function formatElapsed(start,now){
-  if(!Number.isFinite(start)||!Number.isFinite(now)||start<0)return '-';
-  const secs=Math.max(0,Math.floor(now-start)),days=Math.floor(secs/86400),hours=Math.floor(secs%86400/3600),minutes=Math.floor(secs%3600/60),seconds=secs%60;
+function formatDuration(secs){
+  if(!Number.isFinite(secs)||secs<0)return '-';
+  const s=Math.max(0,Math.floor(secs)),days=Math.floor(s/86400),hours=Math.floor(s%86400/3600),minutes=Math.floor(s%3600/60),seconds=s%60;
   const clock=[hours,minutes,seconds].map(v=>String(v).padStart(2,'0')).join(':');
   return days?days+'d '+clock:clock;
 }
+function formatElapsed(start,now){
+  if(!Number.isFinite(start)||!Number.isFinite(now)||start<0)return '-';
+  return formatDuration(now-start);
+}
 function renderElapsed(p){
   const start=p?.history?.[0]?.time;
-  $('simulation-elapsed').textContent=formatElapsed(start,Date.now()/1000);
-  $('simulation-started').textContent=Number.isFinite(start)?'Started '+new Date(start*1000).toLocaleString():'Since simulation started';
+  if(Number.isFinite(p?.run_secs)){
+    const running=p?.scanner_running!==false;
+    const extra=running&&Number.isFinite(p?.run_sampled_at)?Math.max(0,Date.now()/1000-p.run_sampled_at):0;
+    $('simulation-elapsed').textContent=formatDuration(p.run_secs+extra);
+  }else{
+    $('simulation-elapsed').textContent=formatElapsed(start,Date.now()/1000);
+  }
+  $('simulation-started').textContent=Number.isFinite(start)?'Started '+new Date(start*1000).toLocaleString():'Since start';
 }
 function renderWL(id,w,l){
   const node=$(id),ws=el('span',w+'W'),ls=el('span',l+'L');
@@ -808,8 +825,13 @@ function renderPaper(p){
   $('poly-pct').textContent=pct(pPct);$('poly-pct').className='small'+(pPct>0?' positive':pPct<0?' negative':'');
   $('paper-pending').textContent=p.pending_count||0;$('legacy-note').textContent=p.legacy_present?'Legacy journal preserved separately. Previous assumed gains are not included in this simulation.':'';$('paper-profit').textContent=usdPrecise(p.profit);$('paper-return').textContent=pct(p.return_pct);
   ['paper-cash','paper-profit','paper-return'].forEach(id=>$(id).className=p.profit>0?'positive':p.profit<0?'negative':'');
+  const scanOn=p.scanner_running!==false;
   const arbOn=p.arb_enabled!==false;
-  $('paper-count').textContent=p.open_count+' / '+(p.closed_count??p.settled_count);$('paper-status').textContent=p.faulted?'Ledger unavailable':(arbOn?'15m Arb running':'15m Arb paused');
+  $('scanner-state').textContent=scanOn?'Scanning & entries active':'Paused';
+  $('scanner-state').className='small'+(scanOn?' positive':'');
+  $('scanner-btn').textContent=scanOn?'Stop':'Start';
+  $('scanner-btn').className='strategy-btn'+(scanOn?' danger':'');
+  $('paper-count').textContent=p.open_count+' / '+(p.closed_count??p.settled_count);$('paper-status').textContent=p.faulted?'Ledger unavailable':(!scanOn?'Scanner paused':(arbOn?'15m Arb running':'15m Arb paused'));
   $('strat-arb-state').textContent=arbOn?'Running':'Paused';
   $('strat-arb-state').className='small'+(arbOn?' positive':'');
   $('strat-arb-btn').textContent=arbOn?'Stop':'Start';
@@ -1039,6 +1061,12 @@ async function toggleStrategy(payload,btn){
   try{const r=await fetch('/api/strategies',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify(payload)});const x=await r.json();$('strategy-message').textContent=x.message;if(x.ok){bondEditing=false;lastRevision=null;await update()}}
   catch(e){$('strategy-message').textContent='Could not update strategy: '+e.message}finally{btn.disabled=false}
 }
+$('scanner-btn').onclick=async()=>{
+  const btn=$('scanner-btn');btn.disabled=true;
+  const nextRunning=!(current?.paper?.scanner_running!==false);
+  try{const r=await fetch('/api/scanner',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({running:nextRunning})});const x=await r.json();$('strategy-message').textContent=x.message;if(x.ok){lastRevision=null;await update()}}
+  catch(e){$('strategy-message').textContent='Could not update scanner: '+e.message}finally{btn.disabled=false}
+};
 $('strat-arb-btn').onclick=()=>toggleStrategy({arb_enabled:!(current?.paper?.arb_enabled!==false)},$('strat-arb-btn'));
 $('strat-bond-btn').onclick=()=>toggleStrategy({bond_enabled:!(current?.bonding?.policy?.enabled===true)},$('strat-bond-btn'));
 $('tp-save').onclick=async()=>{

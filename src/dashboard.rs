@@ -158,6 +158,17 @@ fn apply_action(
             "bond_enabled":bond_now,
             "message":format!("15m Arb {} · 5m Bonding {}", if arb_now {"running"} else {"paused"}, if bond_now {"running"} else {"paused"})
         })
+    } else if path == "POST /api/scanner HTTP/1.1" {
+        let value: Value = serde_json::from_str(body)?;
+        let running = value["running"]
+            .as_bool()
+            .context("missing scanner running flag")?;
+        c.set_scanner_running(running)?;
+        json!({
+            "ok":true,
+            "running":c.scanner_running,
+            "message":if c.scanner_running {"Scanner started"} else {"Scanner paused (no scans or new entries)"}
+        })
     } else {
         let value: Value = serde_json::from_str(body)?;
         ensure!(
@@ -288,6 +299,7 @@ fn serve(
                 let bonding = c.ledger.bonding_snapshot();
                 let paper_balance = c.paper;
                 let revision = c.revision;
+                let scanner_running = c.scanner_running;
                 let state = live
                     .lock()
                     .map(|x| x.clone())
@@ -308,7 +320,7 @@ fn serve(
                         .map(|e| format!("{e:#}"));
                     (cache.snapshot(), error)
                 };
-                ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","paper_balance":paper_balance as f64/1_000_000.0,"revision":revision,"threshold":threshold as f64/1_000_000.0,"interval":state["polling"]["interval_secs"].as_u64().unwrap_or(interval),"live":state,"rows":data["rows"],"prices":data["prices"],"forward":data["forward"],"paper":paper,"bonding":bonding,"storage_error":storage_error,"process_memory_bytes":process_memory_bytes(),"active_log_bytes":crate::controls::LOGS.iter().filter_map(|p| fs::metadata(p).ok().map(|m|m.len())).sum::<u64>(),"dashboard_ms":request_started.elapsed().as_millis(),"telemetry":crate::telemetry::recent_summary(paper["history"][0]["time"].as_u64())}).to_string())
+                ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","scanner_running":scanner_running,"paper_balance":paper_balance as f64/1_000_000.0,"revision":revision,"threshold":threshold as f64/1_000_000.0,"interval":state["polling"]["interval_secs"].as_u64().unwrap_or(interval),"live":state,"rows":data["rows"],"prices":data["prices"],"forward":data["forward"],"paper":paper,"bonding":bonding,"storage_error":storage_error,"process_memory_bytes":process_memory_bytes(),"active_log_bytes":crate::controls::LOGS.iter().filter_map(|p| fs::metadata(p).ok().map(|m|m.len())).sum::<u64>(),"dashboard_ms":request_started.elapsed().as_millis(),"telemetry":crate::telemetry::recent_summary(paper["history"][0]["time"].as_u64())}).to_string())
             }
             _ if path.starts_with("GET /api/paper-history?") => {
                 if let Some((page, filters)) = paper_history_query(path) {
@@ -332,7 +344,8 @@ fn serve(
             | "POST /api/clear HTTP/1.1"
             | "POST /api/take-profit HTTP/1.1"
             | "POST /api/bonding HTTP/1.1"
-            | "POST /api/strategies HTTP/1.1" => {
+            | "POST /api/strategies HTTP/1.1"
+            | "POST /api/scanner HTTP/1.1" => {
                 if !authorized_action(&head) {
                     ("403 Forbidden","application/json",json!({"ok":false,"message":"Only the local dashboard can change settings"}).to_string())
                 } else {
@@ -525,6 +538,12 @@ mod tests {
         assert_eq!(controls.lock().unwrap().ledger.arb_enabled(), true);
         assert_eq!(controls.lock().unwrap().ledger.bond_policy().enabled, true);
         assert!(apply_action(route, r#"{}"# , &controls, &live).is_err());
+        let scan_route = "POST /api/scanner HTTP/1.1";
+        assert!(apply_action(scan_route, r#"{"running":false}"#, &controls, &live).is_ok());
+        assert_eq!(controls.lock().unwrap().scanner_running, false);
+        assert_eq!(controls.lock().unwrap().ledger.snapshot()["scanner_running"], false);
+        assert!(apply_action(scan_route, r#"{"running":true}"#, &controls, &live).is_ok());
+        assert_eq!(controls.lock().unwrap().scanner_running, true);
         drop(controls);
         fs::remove_file(root.join(crate::paper::FILE)).unwrap();
         fs::remove_dir(root).unwrap();
