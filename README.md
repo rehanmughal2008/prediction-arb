@@ -11,13 +11,18 @@ Prediction Arb is a local quantitative research platform for short-horizon crypt
 
 | Market research | Paper portfolio | Infrastructure |
 | :--- | :--- | :--- |
-| 4 24/7 crypto markets (BTC, ETH, SOL, HYPE) | Unified ledger for 15m Arb + 5m Bonds | Adaptive 5–10s polling (core-scoped) |
-| Complementary pricing & depth-aware fees | Strategy filter & paginated trade history | Direct Polymarket US slug fallback |
-| Exact CF Benchmarks RTI rule matching | Configurable take-profit & PM cash cap | Bundled SQLite WAL + rotating gzip logs |
-| 7-day zero-look-ahead bonding backtester | Verified official binary settlement | API usage, latency & bonding telemetry |
+| 4 24/7 crypto markets (BTC, ETH, SOL, HYPE) | Unified ledger for 15m Arb + 5m Bonds | Master scanner & per-strategy Start/Stop |
+| Complementary pricing & depth-aware fees | Strategy filter & paginated trade history | Adaptive 5–10s polling & slug fallback |
+| Exact CF Benchmarks RTI rule matching | Configurable arb TP & PM cash cap | Bundled SQLite WAL + rotating gzip logs |
+| Offline 5m bonding & 15m arb TP backtesters | Active runtime clock & official settlement | Continuous paused 5m telemetry & API stats |
 
 ## Recent Updates & Research Findings
 
+- **Dashboard Redesign & Layout Overhaul**: Rebuilt `src/dashboard.html` with an obsidian-ink dark theme, larger readable typography, streamlined copy, the 12-cell Paper Portfolio KPI grid moved into the pinned left sidebar, the 5-cell Starting Simulation summary in the main Paper Portfolio panel, and the take-profit toggle clarified as **Arb take-profit** (5m bonds always hold to settlement).
+- **Master Scanner & Independent Strategy Controls**: Added a **Master scanner** Start/Stop control (`POST /api/scanner`) that pauses all market scanning, orderbook API calls, and new entries while keeping the dashboard live and letting open positions settle, alongside independent **15m Arbitrage** and **5m Bonding** Start/Stop toggles (`POST /api/strategies`, persisted via `arb_policy` and `bond_policy.enabled`).
+- **Actual Simulation Runtime Tracking**: Added persisted `Event::Runtime { secs }` checkpoints in `paper-trades-v2.jsonl` (flushed every 60s and immediately on pause) so **Elapsed** tracks true active simulation runtime rather than wall-clock time since the first trade, freezing cleanly while the scanner is paused.
+- **Continuous 5m Bonding Telemetry**: `scan_bonds` now logs full 5m orderbook/ask/depth and spot-price telemetry in read-only mode even when 5m Bonding is paused (`BOND_PAUSED`), and always fetches live spot prices so `spot_usd` and `spot_move_bps` are preserved for backtesting.
+- **15m Arb Take-Profit Backtester & Safe Reset Script**: Added `scripts/backtest-arb-tp.cjs` (zero-dependency Node script sweeping take-profit `%` thresholds vs. hold-to-settlement across local telemetry, archives, and paper trades) and `scripts/reset-data.ps1` (backs up existing logs/archives to `backup-before-reset-<timestamp>` and starts clean zero-entry sheets while keeping starting balance and strategy settings).
 - **Two-Tier 5-Minute TWAP Bonding (2-Tier E)**: Upgraded `src/bonding.rs` to a toggleable two-tier waterfall calibrated across **14 days / 14,592 settled 5m contracts**: **Tier 1 (`120s–61s`)** captures earlier `85c–93c` liquidity with per-asset floors (`BTC 15 / ETH 12 / SOL 12 / HYPE 29 bps`), falling through to **Tier 2 (`60s–5s`)** at `90c–97c` with an `8 bps` floor (`98.69%` 14-day survival, **3.1x** higher tight-book EV than 1-tier, `-$5.64` 1x MaxDD). Full derivations and 14-day tables are in [`docs/prediction-arb-research-paper.tex`](docs/prediction-arb-research-paper.tex).
 - **Direct Polymarket US Slug Fallback & Partial-Catalog Retry**: Fixed rollover `MISSING_CATALOG` dropouts (up to 4m 35s on HYPE) by falling back to deterministic `GET /v1/market/slug/{slug}` lookups in `src/markets.rs` for both 15m and 5m markets, plus a 10-second retry in `src/main.rs` whenever fewer than 4 active 5m contracts are cached.
 - **Dashboard Portfolio & Bonding Enhancements**: Added the **Early tier (120s–61s)** toggle, profit-colored available cash, per-venue `%` profit under Kalshi and Polymarket cash, green/red Win/Loss styling, and a unified Paper Trades **Strategy** filter (`Arbitrage` / `5m Bonding`), backed by 22 unit tests (`tests/dashboard-filters.test.cjs`).
@@ -34,14 +39,20 @@ cargo build --release --locked
 cargo run --release -- --dashboard
 ```
 
-Open **http://127.0.0.1:8788**. Use `cargo run --release -- --diagnose` for read-only live connectivity checks, or run the standalone 5-minute bonding backtester:
+Open **http://127.0.0.1:8788**. Use `cargo run --release -- --diagnose` for read-only live connectivity checks, or run the standalone backtesters and data-reset helper:
 
 ```powershell
-# 14-day 1-tier vs 2-tier head-to-head comparison (cached incrementally)
+# 14-day 1-tier vs 2-tier 5m bonding comparison (cached incrementally)
 node scripts/backtest-bonds.cjs --hours=336 --compare-tiers
 
-# Offline frequency & profitability optimizer on cached contracts
+# Offline frequency & profitability optimizer on cached 5m contracts
 node scripts/backtest-bonds.cjs --cache-only --optimize
+
+# 15m arbitrage take-profit sweep vs hold-to-settlement (local telemetry + archives)
+node scripts/backtest-arb-tp.cjs --days=30 --confirm-scans=2
+
+# Back up existing logs/archives and reset all data sheets to zero entries (keeps settings)
+.\scripts\reset-data.ps1
 ```
 
 > [!IMPORTANT]
@@ -94,9 +105,9 @@ The first launch creates paper-trades-v2.jsonl with the previously saved startin
 
 ## Data and controls
 
-`research-logs.db` (SQLite, WAL mode) stores quote estimates (`markets`), quote-survival research (`forward`), and top-of-book prices (`prices`, with chart breaks at market rollover and gaps). Archive research logs checkpoints and moves `research-logs.db` (plus any legacy CSV logs) and the current `research-telemetry.jsonl` to a dated history directory, leaving the portfolio and both paper journals intact.
+`research-logs.db` (SQLite, WAL mode) stores quote estimates (`markets`), quote-survival research (`forward`), and top-of-book prices (`prices`, with chart breaks at market rollover and gaps). Archive research logs checkpoints and moves `research-logs.db` (plus any legacy CSV logs) and the current `research-telemetry.jsonl` to a dated history directory, leaving the portfolio and both paper journals intact. To start a completely clean test run from zero entries while keeping your current balance and strategy parameters, run `.\scripts\reset-data.ps1` (which moves all existing data files into a timestamped `backup-before-reset-*` folder first).
 
-The live dashboard refreshes every 2 seconds and includes per-contract prices, depth-adjusted estimates, independent venue balances, pending settlement and paper-trade history.
+The live dashboard refreshes every 2 seconds and includes per-contract prices, depth-adjusted estimates, independent venue balances, active simulation runtime tracking, pending settlement, paper-trade history, and live **Master scanner**, **15m Arbitrage**, and **5m Bonding** Start/Stop controls. Pausing **5m Bonding** while the Master scanner is running continues logging read-only 5m orderbook and spot telemetry (`BOND_PAUSED`) for offline backtesting.
 
 ## Verification
 
