@@ -396,7 +396,8 @@ mod tests {
         );
         // At 100s left (Tier 1), 95c ask is rejected because Tier 1 caps at 93c
         assert_eq!(
-            evaluate_candidate(&m, &b, 50 * ONE, 0, policy, start + 200, Some(100_350.0)).unwrap_err(),
+            evaluate_candidate(&m, &b, 50 * ONE, 0, policy, start + 200, Some(100_350.0))
+                .unwrap_err(),
             "PRICE_OUT_OF_BAND"
         );
         // Too late (3s left)
@@ -534,22 +535,44 @@ mod tests {
         // BTC at 100s left: 14 bps rejected, 15 bps accepted as Tier 1
         let btc = sample_poly_5m(start);
         assert_eq!(
-            evaluate_candidate(&btc, &early_book, 50 * ONE, 0, policy, start + 200, Some(100_140.0))
-                .unwrap_err(),
+            evaluate_candidate(
+                &btc,
+                &early_book,
+                50 * ONE,
+                0,
+                policy,
+                start + 200,
+                Some(100_140.0)
+            )
+            .unwrap_err(),
             "MOVE_BELOW_THRESHOLD"
         );
-        let btc_t1 =
-            find_candidate(&btc, &early_book, 50 * ONE, 0, policy, start + 200, Some(100_150.0))
-                .unwrap();
+        let btc_t1 = find_candidate(
+            &btc,
+            &early_book,
+            50 * ONE,
+            0,
+            policy,
+            start + 200,
+            Some(100_150.0),
+        )
+        .unwrap();
         assert_eq!(btc_t1.tier, 1);
 
         // ETH at 100s left: 12 bps accepted as Tier 1
         let mut eth = sample_poly_5m(start);
         eth.asset = Asset::Eth;
         eth.id = "cpceth-eth-updown-5m-test".into();
-        let eth_t1 =
-            find_candidate(&eth, &early_book, 50 * ONE, 0, policy, start + 200, Some(100_120.0))
-                .unwrap();
+        let eth_t1 = find_candidate(
+            &eth,
+            &early_book,
+            50 * ONE,
+            0,
+            policy,
+            start + 200,
+            Some(100_120.0),
+        )
+        .unwrap();
         assert_eq!(eth_t1.tier, 1);
 
         // HYPE at 100s left: 20 bps rejected, 29 bps accepted as Tier 1; 8 bps accepted in Tier 2 (30s left)
@@ -557,17 +580,39 @@ mod tests {
         hype.asset = Asset::Hype;
         hype.id = "cpchype-hype-updown-5m-test".into();
         assert_eq!(
-            evaluate_candidate(&hype, &early_book, 50 * ONE, 0, policy, start + 200, Some(100_200.0))
-                .unwrap_err(),
+            evaluate_candidate(
+                &hype,
+                &early_book,
+                50 * ONE,
+                0,
+                policy,
+                start + 200,
+                Some(100_200.0)
+            )
+            .unwrap_err(),
             "MOVE_BELOW_THRESHOLD"
         );
-        let hype_t1 =
-            find_candidate(&hype, &early_book, 50 * ONE, 0, policy, start + 200, Some(100_290.0))
-                .unwrap();
+        let hype_t1 = find_candidate(
+            &hype,
+            &early_book,
+            50 * ONE,
+            0,
+            policy,
+            start + 200,
+            Some(100_290.0),
+        )
+        .unwrap();
         assert_eq!(hype_t1.tier, 1);
-        let hype_t2 =
-            find_candidate(&hype, &early_book, 50 * ONE, 0, policy, start + 270, Some(100_080.0))
-                .unwrap();
+        let hype_t2 = find_candidate(
+            &hype,
+            &early_book,
+            50 * ONE,
+            0,
+            policy,
+            start + 270,
+            Some(100_080.0),
+        )
+        .unwrap();
         assert_eq!(hype_t2.tier, 2);
 
         // Disabling early_tier_enabled rejects 100s left as OUTSIDE_WINDOW
@@ -576,8 +621,16 @@ mod tests {
             ..policy
         };
         assert_eq!(
-            evaluate_candidate(&btc, &early_book, 50 * ONE, 0, one_tier, start + 200, Some(100_350.0))
-                .unwrap_err(),
+            evaluate_candidate(
+                &btc,
+                &early_book,
+                50 * ONE,
+                0,
+                one_tier,
+                start + 200,
+                Some(100_350.0)
+            )
+            .unwrap_err(),
             "OUTSIDE_WINDOW"
         );
     }

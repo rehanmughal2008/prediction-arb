@@ -1,166 +1,743 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Prediction Arb</title><style>
-*{box-sizing:border-box}body{margin:0;background:#10151d;color:#e8edf4;font:14px system-ui,sans-serif}main{max-width:1400px;margin:auto;padding:28px}header{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}h1{font-size:26px;margin:0}h2{font-size:16px;margin:0 0 15px}p{color:#9daebf;line-height:1.5}.tag{color:#83d4b1;background:#17372f;padding:8px 12px;border-radius:6px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:20px 0}.panel{background:#18212c;border:1px solid #2a3849;border-radius:12px;padding:18px;margin-bottom:15px}.grid .panel{margin:0}.label{color:#9daebf;font-size:12px}strong{display:block;font-size:26px;margin:8px 0;font-variant-numeric:tabular-nums}.controls{display:flex;align-items:end;gap:12px;flex-wrap:wrap}input,button,select{font:inherit;background:#202c3b;color:#e8edf4;border:1px solid #40546a;border-radius:7px;padding:10px 12px}button{cursor:pointer;background:#256c61;border-color:#357e72}button:hover{filter:brightness(1.15)}button.danger{background:#493238;border-color:#74474d}input{width:125px}canvas{display:block;width:100%;height:250px}table{width:100%;border-collapse:collapse;font-size:12px}td,th{text-align:left;padding:10px;border-bottom:1px solid #2a3849}th{color:#9daebf}td{overflow-wrap:anywhere}tr:last-child td{border:0}.scroll{overflow:auto}.positive{color:#81e1ad}.negative{color:#f2a3a4}details{border-top:1px solid #2c3b4b;padding:12px 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#b7c5d4}.small{font-size:12px;color:#a3b3c6}.small.positive{color:#81e1ad}.small.negative{color:#f2a3a4}textarea{width:100%;height:145px;background:#10151d;color:#b7c5d4;border:1px solid #40546a;padding:10px;border-radius:6px}#message{min-height:20px}
-.title-clip{display:block;max-width:min(100%,42ch);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;cursor:help;outline-offset:3px}.title-clip:focus-visible{outline:1px solid #79d7bd;border-radius:3px}.event-cell{width:24%;max-width:350px}.event-cell .title-clip{max-width:100%}.venue-label{display:block;font-size:11px;color:#a3b3c6;margin-bottom:3px}.candidate-heading{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:12px;padding-left:8px}.candidate-heading .title-clip{max-width:100%}.candidate-label{display:block;font-size:11px;color:#a3b3c6}.candidate-heading .small{white-space:normal}.cross-card{border:1px solid #344458;border-radius:8px;padding:12px;margin-bottom:10px}table{table-layout:fixed;min-width:1240px}th:nth-child(2){width:24%}th:nth-child(11){width:15%}th:nth-child(3){width:5%}th:nth-child(10){width:6%}.route-breakdown{font-size:12px;color:#a3b3c6;margin-top:3px;line-height:1.6}#full-title-tooltip{position:fixed;z-index:9999;max-width:min(620px,calc(100vw - 24px));padding:12px 15px;border:1px solid #52657b;border-radius:8px;background:#0b1119;color:#e8edf4;box-shadow:0 8px 25px #0009;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;pointer-events:none;font-size:13px}#full-title-tooltip[hidden]{display:none}@media(max-width:700px){.candidate-heading{grid-template-columns:minmax(0,1fr)}.candidate-heading .title-clip{max-width:100%}main{padding:15px}}
-.paper-grid{grid-template-columns:repeat(auto-fit,minmax(145px,1fr));margin:0 0 16px}.paper-grid strong{font-size:24px}.paper-graphs{display:grid;grid-template-columns:1fr 1fr;gap:18px}.paper-graphs canvas{height:220px}.paper-table{table-layout:auto;min-width:1080px}.paper-table th{width:auto!important}.paper-table td{white-space:nowrap}.paper-table td:nth-child(2){white-space:normal;min-width:210px}.paper-table td:last-child{white-space:normal}.paper-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.paper-heading h2{margin:0}.paper-note{margin-top:10px}.legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:#a3b3c6}.legend span{display:inline-flex;align-items:center;gap:6px}.dot{width:10px;height:10px;border-radius:50%;display:inline-block}@media(max-width:850px){.paper-graphs{grid-template-columns:1fr}}
-.price-graphs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin-top:15px}.price-graphs>div{min-width:0;background:#151e29;border:1px solid #2a3849;border-radius:8px;padding:12px}.price-graphs h3{font-size:14px;margin:0 0 5px;font-weight:600}.price-graphs canvas{height:235px}.price-graphs .legend{margin-top:3px}.price-meta{margin:4px 0 0;min-height:18px}.table-filter{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.table-filter select{padding:7px 10px}.table-count{margin:7px 0 10px}@media(max-width:850px){.price-graphs{grid-template-columns:1fr}}
-/* Desktop workspace: independent sidebar and research scroll regions. */
-:root{color-scheme:dark}
-.dashboard-sidebar,.dashboard-content,.scroll{scrollbar-width:thin;scrollbar-color:#4a6075 #111820}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Prediction Arb</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg-canvas:#0b0e13;
+  --bg-surface:#12161f;
+  --bg-surface-subtle:#171c27;
+  --bg-surface-hover:#1d2433;
+  --bg-input:#0e121a;
+  --border-subtle:rgba(255,255,255,0.08);
+  --border-strong:rgba(255,255,255,0.15);
+  --border-focus:rgba(45,212,168,0.55);
+  --text-primary:#eef2f6;
+  --text-secondary:#9aa6b5;
+  --text-muted:#7d8a9a;
+  --accent:#2dd4a8;
+  --accent-hover:#3ce0b5;
+  --accent-ink:#07241c;
+  --accent-surface:rgba(45,212,168,0.11);
+  --accent-border:rgba(45,212,168,0.36);
+  --positive:#4ade9a;
+  --negative:#f87171;
+  --danger-bg:rgba(248,113,113,0.10);
+  --danger-border:rgba(248,113,113,0.32);
+  --danger-text:#fca5a5;
+  --font-sans:'Segoe UI Variable','Segoe UI',-apple-system,BlinkMacSystemFont,'Helvetica Neue',sans-serif;
+  --font-mono:'Cascadia Code','Consolas',ui-monospace,SFMono-Regular,Menlo,monospace;
+  --text-kpi:1.5rem;
+  --text-heading:1.2rem;
+  --text-body:0.96875rem;
+  --text-sm:0.9rem;
+  --radius-sm:6px;
+  --radius-md:10px;
+  --radius-lg:12px;
+  --ease-out:cubic-bezier(0.22,1,0.36,1);
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:var(--bg-canvas);color:var(--text-primary);font-family:var(--font-sans);font-size:var(--text-body);line-height:1.5;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+h1,h2,h3,p,figure{margin:0}
+h1{font-size:1.55rem;font-weight:700;letter-spacing:-0.025em;line-height:1.15;color:var(--text-primary)}
+h2{font-size:var(--text-heading);font-weight:600;letter-spacing:-0.015em;line-height:1.3;color:var(--text-primary);margin:0 0 14px}
+h3{font-size:var(--text-body);font-weight:600;line-height:1.35;color:var(--text-primary);margin:0 0 8px}
+p{color:var(--text-secondary);line-height:1.55;max-width:65ch}
+code{font-family:var(--font-mono);font-size:0.875rem;background:var(--bg-surface-subtle);border:1px solid var(--border-subtle);border-radius:4px;padding:1px 5px;color:var(--text-primary)}
+strong{display:block;font-size:var(--text-kpi);font-weight:600;letter-spacing:-0.02em;line-height:1.2;margin:6px 0 4px;font-variant-numeric:tabular-nums;color:var(--text-primary)}
+.inline-strong{display:inline;font-size:inherit;margin:0;letter-spacing:normal;color:var(--text-primary)}
+
+/* Scrollbars */
+.dashboard-sidebar,.dashboard-content,.scroll{scrollbar-width:thin;scrollbar-color:rgba(255,255,255,0.18) transparent}
 #legacy-note:empty{display:none}
-.paper-filter-note{margin-bottom:8px}
-.dashboard-shell{max-width:none;height:100vh;height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr);padding:16px 20px 0;gap:12px}
-.dashboard-shell>header{padding:0 0 12px;border-bottom:1px solid #283645}
-.dashboard-shell>header>div:first-child{display:flex;align-items:center;gap:10px 14px;flex-wrap:wrap;min-width:0}
-.dashboard-shell>header h1{font-size:24px}
-.dashboard-shell>header p{margin:0;font-size:12px}
-.dashboard-layout{display:grid;grid-template-columns:minmax(275px,330px) minmax(0,1fr);gap:16px;min-height:0}
-.dashboard-sidebar,.dashboard-content{min-width:0;min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable;overscroll-behavior:contain;padding-bottom:20px}
-.dashboard-sidebar{padding-right:6px}
-.dashboard-content{padding-right:6px}
-.dashboard-sidebar .grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:0 0 12px}
-.dashboard-sidebar .grid .panel:first-child{grid-column:1/-1}
-.dashboard-sidebar .grid .panel{padding:13px}
-.dashboard-sidebar .grid strong{font-size:22px;margin:6px 0}
-.dashboard-sidebar .grid .label{line-height:1.35;overflow-wrap:anywhere}
-.dashboard-sidebar .small{overflow-wrap:anywhere;line-height:1.45}
-.dashboard-sidebar .panel{padding:14px}
-.dashboard-sidebar .controls{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
-.dashboard-sidebar .controls label,.dashboard-sidebar .controls input,.dashboard-sidebar .controls button{width:100%;min-width:0}
-.dashboard-sidebar .controls input{margin-top:5px}
-.dashboard-sidebar #message:empty{display:none}
-.dashboard-sidebar #bookhealth p,.dashboard-sidebar #crosshealth,.dashboard-sidebar #priority-status{margin:8px 0}
-.dashboard-sidebar #sources{margin-top:12px}
-.dashboard-sidebar #bookhealth{border-top:1px solid #2a3849;margin-top:10px;padding-top:4px}
+#message:empty{display:none}
+
+/* Desktop workspace shell */
+.dashboard-shell{max-width:none;height:100vh;height:100dvh;display:grid;grid-template-rows:auto minmax(0,1fr);padding:0 24px;gap:0}
+.dashboard-shell>header{display:flex;justify-content:space-between;align-items:center;gap:12px 24px;flex-wrap:wrap;padding:14px 0;border-bottom:1px solid var(--border-subtle);min-height:58px}
+.header-brand{display:flex;align-items:baseline;gap:10px 18px;flex-wrap:wrap;min-width:0}
+.header-meta{font-size:var(--text-sm);color:var(--text-secondary);line-height:1.35;max-width:none}
+.header-mode{font-size:var(--text-sm);font-weight:600;color:var(--accent);letter-spacing:-0.005em;white-space:nowrap}
+
+.dashboard-layout{display:grid;grid-template-columns:minmax(320px,376px) minmax(0,1fr);gap:24px;min-height:0}
+.dashboard-sidebar,.dashboard-content{min-width:0;min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable;overscroll-behavior:contain;padding:20px 6px 28px 0}
+.dashboard-sidebar{border-right:1px solid var(--border-subtle);padding-right:20px}
+
+/* Surface panels */
+.panel{background:var(--bg-surface);border:1px solid var(--border-subtle);border-radius:var(--radius-lg);padding:22px 24px;margin-bottom:20px}
+.panel:last-child{margin-bottom:0}
 .dashboard-content>.panel{min-width:0}
-.dashboard-content .paper-graphs{grid-template-columns:repeat(2,minmax(0,1fr))}
-.dashboard-content .paper-graphs>div{min-width:0}
-.dashboard-content .paper-grid{grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}
-.dashboard-content .scroll{max-width:100%;overflow:auto}
-.dashboard-content .paper-table{min-width:1060px}
-.paper-filters{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;margin:10px 0}
-.paper-filter-group{border:0;padding:0;margin:0;min-width:0;display:flex;align-items:center;flex-wrap:wrap;gap:7px}
-.paper-filter-group legend{color:#9daebf;font-size:11px;margin:0 0 6px;padding:0;font-weight:600}
-.paper-filter-option{display:inline-flex;align-items:center;gap:7px;cursor:pointer;border:1px solid #354759;padding:8px 10px;border-radius:7px;background:#202c3b;font-size:12px;white-space:nowrap;transition:background .12s,border-color .12s}
-.paper-filter-option:hover{border-color:#79b6ff}
-.paper-filter-option:has(input:checked){background:#17372f;border-color:#59bd9f;color:#c5f4e0}
-.paper-filter-option input{width:15px;height:15px;accent-color:#65c8ad;margin:0;padding:0;cursor:pointer}
-.paper-filter-option input:focus-visible{outline:2px solid #79b6ff;outline-offset:3px}
-.paper-filter-option .filter-count{font-size:11px;color:#a3b3c6;font-variant-numeric:tabular-nums}
-.paper-filter-option:has(input:checked) .filter-count{color:#c5f4e0}
-.paper-filter-clear{padding:7px 10px;font-size:12px;background:#202c3b;border-color:#40546a;align-self:flex-end}
-.paper-filter-clear:disabled{opacity:.5;cursor:default}
-.paper-filter-note{margin:5px 0 12px}
-.paper-table-count{font-variant-numeric:tabular-nums;margin:4px 0;color:#a3b3c6;font-size:12px}
-@media(max-width:1120px){.dashboard-layout{grid-template-columns:minmax(250px,290px) minmax(0,1fr)}.dashboard-content .paper-graphs,.dashboard-content .price-graphs{grid-template-columns:1fr}}
-@media(max-width:900px){.dashboard-shell{display:block;height:auto;padding:16px}.dashboard-shell>header{margin-bottom:12px}.dashboard-layout{display:block}.dashboard-sidebar,.dashboard-content{overflow:visible;overscroll-behavior:auto;padding:0;scrollbar-gutter:auto}.dashboard-sidebar .grid{grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}.dashboard-sidebar .grid .panel:first-child{grid-column:auto}.dashboard-sidebar .controls{display:flex;align-items:end}.dashboard-sidebar .controls label,.dashboard-sidebar .controls input,.dashboard-sidebar .controls button{width:auto}.dashboard-sidebar .controls input{width:125px}.dashboard-content .paper-graphs,.dashboard-content .price-graphs{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:620px){.dashboard-shell{padding:12px}.dashboard-sidebar .grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dashboard-sidebar .grid .panel:first-child{grid-column:1/-1}.dashboard-content .paper-graphs,.dashboard-content .price-graphs{grid-template-columns:1fr}.dashboard-content .paper-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.paper-filters{gap:10px}}
-.paper-history{margin-top:14px;border:1px solid #344458;border-radius:9px;padding:0;background:#151e29}
-.paper-history>summary{padding:12px 14px;font-weight:600;color:#dce8f4;cursor:pointer}
-.paper-history>summary:hover{background:#1e2a37}
-.paper-history[open]>summary{border-bottom:1px solid #344458}
-.paper-history-body{padding:12px 14px}
-.paper-history-nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0 12px}
-.paper-history-nav button,.paper-history-nav select{padding:7px 11px;font-size:12px}
-.paper-history-nav button{background:#202c3b;border-color:#40546a}
-.paper-history-nav button:disabled,.paper-history-nav select:disabled{opacity:.45;cursor:default}
-.paper-history-nav label{display:flex;align-items:center;gap:6px}
+
+/* Hairline-divided KPI grids (zero nested card cages) */
+.metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:1px;background:var(--border-subtle);border:1px solid var(--border-subtle);border-radius:var(--radius-md);overflow:hidden;margin:16px 0}
+.metric-cell{background:var(--bg-surface);padding:14px 16px;min-width:0;display:flex;flex-direction:column;justify-content:flex-start;gap:2px}
+.metric-cell.metric-emphasis{background:var(--bg-surface-subtle)}
+.label{color:var(--text-secondary);font-size:var(--text-sm);font-weight:500;line-height:1.35}
+.small{font-size:var(--text-sm);color:var(--text-secondary);line-height:1.45}
+.small.positive{color:var(--positive)}
+.small.negative{color:var(--negative)}
+.positive{color:var(--positive)}
+.negative{color:var(--negative)}
+
+/* Sidebar layout */
+.dashboard-sidebar .metric-grid{grid-template-columns:repeat(2,minmax(0,1fr));margin:0 0 16px}
+.dashboard-sidebar .metric-grid .metric-cell:first-child,.dashboard-sidebar .metric-grid .metric-cell:last-child{grid-column:1/-1}
+.dashboard-sidebar .metric-grid .metric-cell{padding:12px 14px}
+.dashboard-sidebar .metric-grid strong{font-size:1.35rem;margin:4px 0 2px}
+.dashboard-sidebar .panel{padding:18px;margin-bottom:16px}
+.dashboard-sidebar .small{overflow-wrap:anywhere}
+.dashboard-sidebar .controls{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;padding:0;background:transparent;border:0}
+.dashboard-sidebar .controls label,.dashboard-sidebar .controls input,.dashboard-sidebar .controls button{width:100%;min-width:0}
+.dashboard-sidebar .controls input{margin-top:6px}
+.sidebar-telemetry{margin-top:16px;padding-top:14px;border-top:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:10px}
+.sidebar-telemetry p,.sidebar-telemetry div{margin:0;max-width:none}
+.dashboard-sidebar #bookhealth{border-top:1px solid var(--border-subtle);padding-top:10px;display:flex;flex-direction:column;gap:6px}
+.dashboard-sidebar #bookhealth:empty{display:none}
+.dashboard-sidebar #bookhealth p{font-size:var(--text-sm);color:var(--text-secondary);line-height:1.45}
+.dashboard-sidebar #priority-status{color:var(--text-primary);font-weight:500}
+.strategy-list{display:flex;flex-direction:column;gap:10px}
+.strategy-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;background:var(--bg-surface-subtle);border:1px solid var(--border-subtle);border-radius:var(--radius-sm)}
+.strategy-info{display:flex;flex-direction:column;gap:2px;min-width:0}
+.strategy-name{font-weight:600;color:var(--text-primary);line-height:1.25}
+.strategy-btn{height:34px;padding:0 14px;min-width:74px}
+#strategy-message{margin-top:10px;color:var(--accent);font-weight:500}
+#strategy-message:empty{display:none}
+
+/* Interactive controls & toolbars */
+.controls{display:flex;align-items:flex-end;gap:12px 14px;flex-wrap:wrap}
+.control-bar{background:var(--bg-surface-subtle);border:1px solid var(--border-subtle);border-radius:var(--radius-md);padding:14px 16px;margin-bottom:14px}
+.control-bar label{display:flex;flex-direction:column;gap:6px;color:var(--text-secondary);font-size:var(--text-sm);font-weight:500}
+.control-bar label.check-field{flex-direction:row;align-items:center;gap:8px;height:40px;color:var(--text-primary);cursor:pointer;padding:0 4px 0 0}
+input,button,select{font:inherit;font-size:var(--text-body);line-height:1.25;border-radius:var(--radius-sm);transition:background-color 160ms var(--ease-out),border-color 160ms var(--ease-out),color 160ms var(--ease-out)}
+input,select{background:var(--bg-input);color:var(--text-primary);border:1px solid var(--border-strong);padding:8px 12px;height:40px}
+input[type="number"]{width:132px;font-variant-numeric:tabular-nums}
+input[type="checkbox"]{width:17px;height:17px;height:auto;padding:0;accent-color:var(--accent);cursor:pointer;background:transparent;border:0}
+input:hover,select:hover{border-color:rgba(255,255,255,0.28)}
+input:focus-visible,select:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid var(--border-focus);outline-offset:2px}
+button{cursor:pointer;height:40px;padding:0 16px;font-weight:600;background:var(--accent);color:var(--accent-ink);border:1px solid transparent;white-space:nowrap}
+button:hover:not(:disabled){background:var(--accent-hover)}
+button:disabled{opacity:0.45;cursor:default}
+button.secondary{background:var(--bg-surface-subtle);color:var(--text-primary);border-color:var(--border-strong)}
+button.secondary:hover:not(:disabled){background:var(--bg-surface-hover);border-color:rgba(255,255,255,0.26)}
+button.danger{background:var(--danger-bg);color:var(--danger-text);border-color:var(--danger-border)}
+button.danger:hover:not(:disabled){background:rgba(248,113,113,0.18);border-color:rgba(248,113,113,0.5)}
+#message,#tp-message,#bond-message{color:var(--accent);font-weight:500}
+#message{margin-top:10px;font-size:var(--text-sm)}
+.control-bar .status-msg{align-self:center;min-height:18px}
+
+/* Section headers & notes */
+.section-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px 16px;flex-wrap:wrap;margin-bottom:14px}
+.section-head h2{margin:0}
+.section-status{font-size:var(--text-sm);font-weight:600;color:var(--accent);font-variant-numeric:tabular-nums}
+.section-divider{border-top:1px solid var(--border-subtle);margin-top:22px;padding-top:20px}
+.helper-copy{margin:8px 0 0;font-size:var(--text-sm);color:var(--text-muted);line-height:1.5;max-width:68ch}
+.helper-copy+.helper-copy{margin-top:6px}
+
+/* Paper portfolio grids */
+.paper-grid{grid-template-columns:repeat(auto-fit,minmax(170px,1fr));margin:18px 0 6px}
+.paper-grid strong{font-size:1.45rem}
+
+/* Paper filters (segmented interactive controls) */
+.paper-filters{display:flex;align-items:flex-end;gap:14px 20px;flex-wrap:wrap;margin:12px 0 10px}
+.paper-filter-group{border:0;padding:0;margin:0;min-width:0;display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.paper-filter-group legend{color:var(--text-muted);font-size:var(--text-sm);margin:0 0 6px;padding:0;font-weight:500}
+.paper-filter-option{display:inline-flex;align-items:center;gap:7px;cursor:pointer;border:1px solid var(--border-strong);padding:7px 12px;border-radius:var(--radius-sm);background:var(--bg-input);color:var(--text-secondary);font-size:var(--text-sm);font-weight:500;white-space:nowrap;transition:background-color 160ms var(--ease-out),border-color 160ms var(--ease-out),color 160ms var(--ease-out)}
+.paper-filter-option:hover{border-color:rgba(255,255,255,0.3);color:var(--text-primary)}
+.paper-filter-option:has(input:checked){background:var(--accent-surface);border-color:var(--accent-border);color:var(--text-primary)}
+.paper-filter-option input{width:14px;height:14px;accent-color:var(--accent);margin:0;cursor:pointer}
+.paper-filter-option .filter-count{font-size:var(--text-sm);color:var(--text-muted);font-variant-numeric:tabular-nums}
+.paper-filter-option:has(input:checked) .filter-count{color:var(--accent)}
+.paper-filter-clear{height:32px;padding:0 12px;font-size:var(--text-sm);font-weight:500;background:var(--bg-surface-subtle);color:var(--text-secondary);border:1px solid var(--border-strong)}
+.paper-filter-clear:hover:not(:disabled){background:var(--bg-surface-hover);color:var(--text-primary)}
+.paper-filter-note{margin:6px 0 12px}
+.paper-table-count{font-variant-numeric:tabular-nums;color:var(--text-secondary);font-size:var(--text-sm)}
+
+/* Tables */
+.scroll{max-width:100%;overflow:auto;border:1px solid var(--border-subtle);border-radius:var(--radius-md);background:var(--bg-canvas)}
+table{width:100%;border-collapse:collapse;font-size:var(--text-sm);font-variant-numeric:tabular-nums;table-layout:fixed;min-width:1160px}
+thead th{position:sticky;top:0;background:var(--bg-surface-subtle);color:var(--text-secondary);font-weight:600;text-align:left;padding:11px 13px;border-bottom:1px solid var(--border-subtle);white-space:nowrap}
+tbody td{text-align:left;padding:11px 13px;border-bottom:1px solid var(--border-subtle);color:var(--text-primary);overflow-wrap:anywhere;vertical-align:top}
+tbody tr{transition:background-color 140ms var(--ease-out)}
+tbody tr:hover{background:rgba(255,255,255,0.025)}
+tbody tr:last-child td{border-bottom:0}
+.research-table th:nth-child(2){width:24%}
+.research-table th:nth-child(3){width:6%}
+.research-table th:nth-child(10){width:7%}
+.research-table th:nth-child(11){width:15%}
+.paper-table{table-layout:auto;min-width:1060px}
+.paper-table th{width:auto}
+.paper-table td{white-space:nowrap}
+.paper-table td:nth-child(2){white-space:normal;min-width:210px}
+.paper-table td:last-child{white-space:normal;min-width:200px}
+.api-table{table-layout:auto;min-width:820px}
+.table-filter{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--text-secondary);font-size:var(--text-sm);font-weight:500}
+.table-filter select{height:34px;padding:4px 10px;font-size:var(--text-sm)}
+.table-count{margin:0 0 8px}
+
+/* Collapsible trade history */
+.paper-history{margin-top:16px;border:1px solid var(--border-subtle);border-radius:var(--radius-md);background:var(--bg-surface-subtle);overflow:hidden}
+.paper-history>summary{padding:12px 16px;font-weight:600;font-size:var(--text-body);color:var(--text-primary);cursor:pointer;list-style-position:inside;transition:background-color 160ms var(--ease-out)}
+.paper-history>summary:hover{background:var(--bg-surface-hover)}
+.paper-history[open]>summary{border-bottom:1px solid var(--border-subtle)}
+.paper-history-body{padding:14px 16px;background:var(--bg-surface)}
+.paper-history-nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0 12px}
+.paper-history-nav button,.paper-history-nav select{height:32px;padding:0 11px;font-size:var(--text-sm)}
+.paper-history-nav button{background:var(--bg-surface-subtle);color:var(--text-primary);border-color:var(--border-strong)}
+.paper-history-nav button:hover:not(:disabled){background:var(--bg-surface-hover)}
+.paper-history-nav label{display:inline-flex;align-items:center;gap:6px;color:var(--text-secondary);font-size:var(--text-sm)}
 .paper-history-nav #paper-history-count{margin-left:auto}
-@media(max-width:620px){.paper-history-body{padding:10px}.paper-history-nav #paper-history-count{margin-left:0;width:100%}}
-</style></head><body><main class="dashboard-shell"><header><div><h1>Prediction Arb</h1><div class="tag">BTC | ETH | SOL | HYPE | 15-minute only</div><p>Kalshi × Polymarket US · Fee-adjusted research</p></div><div class="tag">PAPER TRADING | NO LIVE TRADING</div></header>
-<div class="dashboard-layout"><aside class="dashboard-sidebar" aria-label="Simulation summary and controls" tabindex="0">
-<div class="grid"><div class="panel"><div class="label">Starting simulation balance</div><strong id="budget">—</strong><span class="small">Not a wallet balance</span></div><div class="panel"><div class="label">Latest reviewed cross-venue estimate</div><strong id="net">—</strong><span class="small">Not realized profit</span></div><div class="panel"><div class="label">Reviewed positive estimates</div><strong id="signals">0</strong><span class="small">Last 1,000 rows</span></div><div class="panel"><div class="label">Forward rechecks</div><strong id="forward">0 / 0</strong><span class="small">Survived / tested, model only</span></div><div class="panel"><div class="label">Latest scan duration</div><strong id="latency">—</strong><span class="small" id="status">Connecting</span></div></div>
-<section class="panel"><h2>Simulation controls</h2><div class="controls"><label>Starting USD budget<br><input id="amount" type="number" min="1" max="100000" step=".01"></label><button id="apply">Start new simulation</button><button class="danger" id="clear">Archive research logs</button></div><p id="message"></p><div class="small" id="sources">Awaiting market catalog</div><div id="bookhealth" class="small"></div><p id="crosshealth" class="small"></p><p id="priority-status" class="small">Awaiting opportunity</p></section>
-</aside><div class="dashboard-content" role="region" aria-label="Research and paper portfolio" tabindex="0">
-<section class="panel"><div class="paper-heading"><h2>Paper portfolio</h2><span class="tag" id="paper-status">Simulation only</span></div>
-<div class="controls"><label class="small"><input id="tp-enabled" type="checkbox" style="width:auto"> Automatic take-profit</label><label class="small">Net return target (%)<br><input id="tp-percent" type="number" min="0.01" max="100" step="0.01" value="3"></label><button id="tp-save">Save exit settings</button><span id="tp-message" class="small" role="status"></span></div><p class="small">Take-profit requires discovery plus fresh rechecks at +1s and +2s, adequate liquidity on both legs, and net return after modeled exit and entry costs plus reserve. No partial exits.</p>
-<p class="small">Reviewed pairs only. Paper fills require at least $0.02 estimated net after modeled fees and reserve. One entry per asset and 15-minute window.</p>
-<div class="grid paper-grid">
-<div class="panel"><div class="label">Simulation time elapsed</div><strong id="simulation-elapsed" style="font-variant-numeric:tabular-nums">-</strong><span class="small" id="simulation-started">Since simulation started</span></div>
-<div class="panel"><div class="label">Current balance (book value)</div><strong id="paper-balance">-</strong></div>
-<div class="panel"><div class="label">Available cash (total)</div><strong id="paper-cash">-</strong></div><div class="panel"><div class="label">Kalshi virtual cash</div><strong id="kalshi-cash">-</strong><span class="small" id="kalshi-pct">-</span></div><div class="panel"><div class="label">Polymarket virtual cash</div><strong id="poly-cash">-</strong><span class="small" id="poly-pct">-</span></div>
-<div class="panel"><div class="label">Locked capital</div><strong id="paper-locked">-</strong></div>
-<div class="panel"><div class="label">Realized paper profit / loss</div><strong id="paper-profit">-</strong></div>
-<div class="panel"><div class="label">Profit (%)</div><strong id="paper-return">-</strong></div>
-<div class="panel"><div class="label">Awaiting exchange results</div><strong id="paper-pending">0</strong></div><div class="panel"><div class="label">Positions: open / closed</div><strong id="paper-count">0 / 0</strong></div>
-<div class="panel"><div class="label">Early exits / settlements</div><strong id="paper-exit-count">0 / 0</strong><span class="small" id="paper-exit-profit">-</span></div><div class="panel"><div class="label">Win / Loss (all opened)</div><strong id="paper-wl">0W / 0L</strong><span class="small" id="paper-wl-sub">0 opened</span></div>
-</div>
-<p id="legacy-note" class="small"></p><div class="paper-heading"><h2>Paper trades</h2><span id="paper-table-count" class="paper-table-count" aria-live="polite">Showing all recent trades</span></div>
-<div class="paper-filters" id="paper-filters">
-  <fieldset class="paper-filter-group"><legend>Trade status</legend>
-    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="open">Open <span class="filter-count" id="filter-open-count">0</span></label>
-    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="closed">Closed <span class="filter-count" id="filter-closed-count">0</span></label>
-    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="awaiting">Awaiting results <span class="filter-count" id="filter-awaiting-count">0</span></label>
-  </fieldset>
-  <fieldset class="paper-filter-group"><legend>Profit / loss</legend>
-    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="positive">Positive <span class="filter-count" id="filter-positive-count">0</span></label>
-    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="negative">Negative <span class="filter-count" id="filter-negative-count">0</span></label>
-  </fieldset>
-  <fieldset class="paper-filter-group"><legend>Strategy</legend>
-    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="arb">Arbitrage <span class="filter-count" id="filter-arb-count">0</span></label>
-    <label class="paper-filter-option"><input type="checkbox" data-paper-filter="bond">5m Bonding <span class="filter-count" id="filter-bond-count">0</span></label>
-  </fieldset>
-  <button type="button" class="paper-filter-clear" id="paper-filter-clear" disabled>Clear filters</button>
-</div>
-<p class="small paper-filter-note">Shows the latest 10 matching closed trades plus all matching open and awaiting-results trades. Profit filters use current exit estimates or realized net; unavailable or zero P/L is excluded.</p><div class="scroll"><table class="paper-table"><thead><tr><th>Opened</th><th>Asset / route</th><th>Pairs</th><th>Cost</th><th>Fees</th><th>Reserve</th><th>Current profit</th><th>Net proceeds</th><th>Entry estimate / Realized net</th><th>Status</th></tr></thead><tbody id="paper-trades"></tbody></table></div>
-<details class="paper-history" id="paper-history">
-  <summary>Trade history</summary>
-  <div class="paper-history-body">
-    <p class="small paper-filter-note">Current simulation only. Uses the filters above and orders entries by opening time, newest first.</p>
-    <div class="paper-history-nav">
-      <button type="button" id="paper-history-prev" disabled>Previous</button>
-      <label class="small" for="paper-history-page">Page <select id="paper-history-page" disabled><option value="1">1</option></select></label>
-      <button type="button" id="paper-history-next" disabled>Next</button>
-      <span class="paper-table-count" id="paper-history-count" aria-live="polite">Expand to load history</span>
+
+/* Charts & data visualizations */
+canvas{display:block;width:100%;height:235px;border-radius:var(--radius-sm);background:var(--bg-canvas)}
+.paper-graphs,.price-graphs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.paper-graphs>div,.price-graphs>div{min-width:0}
+.chart-frame{background:var(--bg-canvas);border:1px solid var(--border-subtle);border-radius:var(--radius-md);padding:14px 14px 10px}
+.chart-frame canvas{background:transparent;height:220px}
+.price-graphs .chart-frame canvas{height:235px}
+.price-meta{margin:0 0 10px;min-height:20px;font-variant-numeric:tabular-nums;color:var(--text-muted)}
+.legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:10px;font-size:var(--text-sm);color:var(--text-secondary)}
+.legend span{display:inline-flex;align-items:center;gap:7px}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+.paper-note{margin-top:14px}
+
+/* Telemetry lists */
+.telemetry-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;margin:14px 0}
+.telemetry-block{display:flex;flex-direction:column;gap:16px;min-width:0}
+.telemetry-list{display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--border-subtle);padding-top:10px}
+.telemetry-list p{font-size:var(--text-sm);color:var(--text-secondary);font-variant-numeric:tabular-nums;max-width:none;line-height:1.45}
+.telemetry-footer{margin-top:14px;padding-top:14px;border-top:1px solid var(--border-subtle);display:flex;flex-direction:column;gap:10px}
+
+/* Two-direction comparison & candidates */
+.cross-card{border-top:1px solid var(--border-subtle);padding:14px 0}
+.cross-card:first-child{border-top:0;padding-top:4px}
+.cross-card strong{font-size:var(--text-heading);margin:0 0 4px}
+.cross-card p{margin:4px 0;max-width:none}
+.route-breakdown{font-size:var(--text-sm);color:var(--text-muted);margin:3px 0 8px;line-height:1.55;font-variant-numeric:tabular-nums}
+.title-clip{display:block;max-width:min(100%,42ch);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;cursor:help;outline-offset:3px}
+.title-clip:focus-visible{outline:2px solid var(--border-focus);border-radius:3px}
+.event-cell{width:24%;max-width:350px}
+.event-cell .title-clip{max-width:100%}
+.venue-label{display:block;font-size:var(--text-sm);color:var(--text-muted);margin-bottom:2px}
+#candidates details{border-top:1px solid var(--border-subtle);padding:12px 0}
+#candidates details:first-child{border-top:0}
+#candidates summary{cursor:pointer}
+.candidate-heading{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:14px;padding-left:8px}
+.candidate-heading .title-clip{max-width:100%}
+.candidate-label{display:block;font-size:var(--text-sm);color:var(--text-muted);margin-bottom:2px}
+.candidate-heading .small{white-space:normal;font-weight:600;color:var(--text-secondary)}
+pre{font-family:var(--font-mono);font-size:var(--text-sm);white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text-secondary);background:var(--bg-canvas);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:12px 14px;margin:10px 0;line-height:1.5}
+textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height:145px;background:var(--bg-canvas);color:var(--text-secondary);border:1px solid var(--border-strong);padding:10px 12px;border-radius:var(--radius-sm);margin:6px 0 12px;line-height:1.45}
+
+/* Tooltip */
+#full-title-tooltip{position:fixed;z-index:9999;max-width:min(620px,calc(100vw - 24px));padding:11px 14px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);background:#070a0f;color:var(--text-primary);box-shadow:0 12px 32px rgba(0,0,0,0.65);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;pointer-events:none;font-size:var(--text-sm)}
+#full-title-tooltip[hidden]{display:none}
+
+/* Compact bonding inputs */
+.bond-input-narrow{width:84px !important}
+
+/* Responsive */
+@media(max-width:1180px){
+  .dashboard-layout{grid-template-columns:minmax(265px,300px) minmax(0,1fr);gap:18px}
+  .dashboard-content .paper-graphs,.dashboard-content .price-graphs,.telemetry-grid{grid-template-columns:1fr}
+}
+@media(max-width:900px){
+  .dashboard-shell{display:block;height:auto;padding:0 16px 24px}
+  .dashboard-shell>header{margin-bottom:16px}
+  .dashboard-layout{display:block}
+  .dashboard-sidebar{border-right:0;padding:0 0 18px}
+  .dashboard-content{padding:0}
+  .dashboard-sidebar,.dashboard-content{overflow:visible;overscroll-behavior:auto;scrollbar-gutter:auto}
+  .dashboard-sidebar .metric-grid{grid-template-columns:repeat(auto-fit,minmax(155px,1fr))}
+  .dashboard-sidebar .metric-grid .metric-cell:first-child,.dashboard-sidebar .metric-grid .metric-cell:last-child{grid-column:auto}
+  .dashboard-sidebar .controls{display:flex;align-items:flex-end;flex-wrap:wrap}
+  .dashboard-sidebar .controls label,.dashboard-sidebar .controls input,.dashboard-sidebar .controls button{width:auto}
+  .dashboard-sidebar .controls input{width:132px}
+  .dashboard-content .paper-graphs,.dashboard-content .price-graphs,.telemetry-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:680px){
+  .dashboard-shell{padding:0 12px 20px}
+  .panel{padding:16px}
+  .dashboard-sidebar .metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .dashboard-sidebar .metric-grid .metric-cell:first-child,.dashboard-sidebar .metric-grid .metric-cell:last-child{grid-column:1/-1}
+  .dashboard-content .paper-graphs,.dashboard-content .price-graphs,.telemetry-grid{grid-template-columns:1fr}
+  .paper-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .candidate-heading{grid-template-columns:minmax(0,1fr)}
+  .paper-history-body{padding:12px}
+  .paper-history-nav #paper-history-count{margin-left:0;width:100%}
+}
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{transition-duration:0.01ms !important;animation-duration:0.01ms !important;scroll-behavior:auto !important}
+}
+</style>
+</head>
+<body>
+<main class="dashboard-shell">
+  <header>
+    <div class="header-brand">
+      <h1>Prediction Arb</h1>
+      <p class="header-meta">BTC, ETH, SOL, HYPE · 15m UTC · Kalshi × Polymarket US</p>
     </div>
-    <div class="scroll"><table class="paper-table" aria-label="Paginated paper trade history"><thead><tr><th>Opened</th><th>Asset / route</th><th>Pairs</th><th>Cost</th><th>Fees</th><th>Reserve</th><th>Current profit</th><th>Net proceeds</th><th>Entry estimate / Realized net</th><th>Status</th></tr></thead><tbody id="paper-history-rows"></tbody></table></div></div></details>
-<div style="margin-top:18px"><div class="paper-graphs"><div><h2>Balance over time (USD)</h2><canvas id="paper-balance-chart" width="650" height="240" aria-label="Simulated balance history"></canvas></div><div><h2>Profit over time (%)</h2><canvas id="paper-return-chart" width="650" height="240" aria-label="Simulated percentage return history"></canvas></div></div>
-<p class="small paper-note">Open-position exit estimates include modeled fees and expire when quotes are stale. Early take-profit exits are simulated using full-depth quotes from both venues; otherwise, paper settlement requires reported binary outcomes from both venues. If results are unavailable, funds remain locked. Each venue has its own virtual cash balance. Fills are simulated, not real.</p>
-</div>
-</section>
-<section class="panel"><div class="paper-heading"><h2>Polymarket 5m late-window bonding (Main balance)</h2><span class="tag" id="bond-status">Paper only · Main PM cash</span></div>
-<div class="controls"><label class="small"><input id="bond-enabled" type="checkbox" style="width:auto"> Enable bonding</label><label class="small" title="Tier 1 (120s-61s): 85-93¢, BTC 0.15% / ETH &amp; SOL 0.12% / HYPE 0.29%"><input id="bond-early-tier" type="checkbox" style="width:auto" checked> Early tier (120s–61s)</label><label class="small">Final window (s)<br><input id="bond-window" type="number" min="10" max="120" step="5" value="60" style="width:82px"></label><label class="small">Min price (¢)<br><input id="bond-min" type="number" min="80" max="99" step="0.5" value="90" style="width:78px"></label><label class="small">Max price (¢)<br><input id="bond-max" type="number" min="80" max="99" step="0.5" value="97" style="width:78px"></label><label class="small">Min move (%)<br><input id="bond-move" type="number" min="0" max="5" step="0.01" value="0.08" style="width:78px"></label><label class="small">PM cash cap (%)<br><input id="bond-stake" type="number" min="1" max="80" step="1" value="25" style="width:78px"></label><button id="bond-save">Save bonding</button><span id="bond-message" class="small" role="status"></span></div>
-<p class="small">Runs on the main paper ledger (<code>paper-trades-v2.jsonl</code>) using only Polymarket US 5-minute crypto markets in the final seconds (stopping 5s before expiry) when live spot clears the breakeven strike. Capped at the configured % of Polymarket virtual cash so the rest remains reserved for cross-venue arbitrage.</p>
-<div class="grid paper-grid">
-<div class="panel"><div class="label">Main PM cash (free)</div><strong id="bond-pm-cash">-</strong><span class="small" id="bond-arb-reserve">Arb reserve: -</span></div>
-<div class="panel"><div class="label">Bond cap / available</div><strong id="bond-cap">-</strong><span class="small" id="bond-avail">Available now: -</span></div>
-<div class="panel"><div class="label">Locked in 5m bonds</div><strong id="bond-locked">-</strong><span class="small" id="bond-open">0 open / 0 awaiting</span></div>
-<div class="panel"><div class="label">Bonding realized P&amp;L</div><strong id="bond-profit">-</strong><span class="small">Credited to main PM cash</span></div>
-<div class="panel"><div class="label">Win / Loss</div><strong id="bond-wl">0W / 0L</strong><span class="small" id="bond-wr">Win rate: -</span></div>
-</div>
-<p class="small" style="margin-top:10px">Opened and settled 5m bonding trades appear in the Paper Trades table above (use the <strong>5m Bonding</strong> strategy filter to isolate them).</p>
-</section>
-<section class="panel"><h2>API usage</h2><p class="small">Actual HTTP attempts since program start; includes retries and settlement requests. Cooldown and last success sampled on scans.</p><div class="scroll"><table><thead><tr><th>Venue</th><th>Last 60s</th><th>Total</th><th>OK / Failed</th><th>429</th><th>Retries / Cache rejected</th><th>Avg / Peak ms</th><th>Cooldown</th><th>Last success</th></tr></thead><tbody id="api-usage"></tbody></table></div><p id="storage-health" class="small"></p></section><section class="panel"><h2>Scan reliability and paper valuation</h2><p id="telemetry-sample" class="small">Waiting for scan telemetry</p><div class="paper-graphs"><div><h3>Two-sided books by venue</h3><div id="telemetry-venues"></div><h3>Liquidity and availability limits</h3><div id="telemetry-reasons"></div></div><div><h3>Two-sided books by contract phase</h3><div id="telemetry-phases"></div></div></div><p id="telemetry-valuation" class="small"></p><h3>Priority verification (recent scans)</h3><div id="priority-counts" class="small"></div><p class="small">Two-sided availability is sampled, not continuous uptime; one-sided books may still support a valid route. Missing quotes stay blank; missing marks are excluded from recent drawdown. Kalshi exchange quote age may be unknown.</p></section>
-<section class="panel"><div class="paper-heading"><h2>Exchange YES / NO price history — past hour</h2><label class="small">Asset <select id="price-asset"><option value="BTC">BTC</option><option value="ETH">ETH</option><option value="SOL">SOL</option><option value="HYPE">HYPE</option></select></label></div>
-<div class="price-graphs">
-<div><h3>Kalshi</h3><p id="kalshi-price-meta" class="small price-meta">Waiting for price history</p><canvas id="kalshi-price-chart" width="650" height="240" aria-label="Kalshi historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79d7bd"></i>YES ask</span><span><i class="dot" style="background:#f2a3a4"></i>NO ask</span></div></div>
-<div><h3>Polymarket US</h3><p id="poly-price-meta" class="small price-meta">Waiting for price history</p><canvas id="poly-price-chart" width="650" height="240" aria-label="Polymarket US historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79b6ff"></i>YES ask</span><span><i class="dot" style="background:#f5cb82"></i>NO ask</span></div></div>
-</div><p class="small">Both charts show the same rolling 60-minute window and price scale. Missing sides are gaps, never zero-valued quotes. Top-of-book asks only; lines break at market rollover and gaps in observations. Data logged to <code>research-logs.db</code>.</p></section>
-<section class="panel"><h2>Two-direction comparison</h2><div id="directions">Waiting for fresh cross-exchange books.</div><p class="small">Both opposite-outcome combinations use the same two book snapshots. Unreviewed matches are diagnostics only.</p></section><section class="panel"><h2>Estimated net per scan (USD) — All estimates</h2><canvas id="chart" width="1000" height="250" aria-label="Estimated net history"></canvas><p class="small">Includes all estimates (diagnostics and cross-venue), net of estimated fees and reserve.</p></section>
-<section class="panel"><h2>Potential contract matches — manual review required</h2><p>Matching asset, 15-minute UTC window and target alone do not establish identical settlement. Review outcome direction, full rules, deadlines, fee schedule, and payout before adding approval to approved-templates.json or approved-pairs.json.</p><div id="candidates">No candidates yet.</div></section>
-<section class="panel"><div class="paper-heading"><h2>Recent research estimates</h2><label class="small table-filter" for="pair-filter">Pair type <select id="pair-filter"><option value="all">All pairs</option><option value="Cross-venue">Kalshi / Polymarket</option><option value="Kalshi">Kalshi / Kalshi</option><option value="Polymarket US">Polymarket / Polymarket</option></select></label></div><p id="table-count" class="small table-count" aria-live="polite"></p><p class="small">YES and NO prices are weighted averages per individual contract (aligned outcomes). Combined cost, fees, reserve and estimated net are totals for all matched pairs. The modeled payout is $1 per pair only if outcomes are complementary. Hover over a title to see the full route.</p><div class="scroll"><table><thead><tr><th>Time</th><th>Venue / event</th><th>Pairs</th><th title="Weighted average per contract for the aligned YES outcome">YES price</th><th title="Weighted average per contract for the aligned NO outcome">NO price</th><th>Combined cost</th><th>Fees</th><th>Reserve</th><th>Est. net</th><th>Quote ms</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div></section></div></div></main><div id="full-title-tooltip" role="tooltip" hidden></div>
+    <div class="header-mode">Paper trading</div>
+  </header>
+
+  <div class="dashboard-layout">
+    <aside class="dashboard-sidebar" aria-label="Paper portfolio summary and controls" tabindex="0">
+      <div class="metric-grid paper-grid">
+        <div class="metric-cell metric-emphasis">
+          <div class="label">Current balance</div>
+          <strong id="paper-balance">-</strong>
+          <span class="small" id="simulation-started">Since start</span>
+        </div>
+        <div class="metric-cell metric-emphasis">
+          <div class="label">Realized P&amp;L</div>
+          <strong id="paper-profit">-</strong>
+        </div>
+        <div class="metric-cell metric-emphasis">
+          <div class="label">Return</div>
+          <strong id="paper-return">-</strong>
+        </div>
+        <div class="metric-cell">
+          <div class="label">Elapsed</div>
+          <strong id="simulation-elapsed">-</strong>
+        </div>
+        <div class="metric-cell">
+          <div class="label">Available cash</div>
+          <strong id="paper-cash">-</strong>
+        </div>
+        <div class="metric-cell">
+          <div class="label">Kalshi cash</div>
+          <strong id="kalshi-cash">-</strong>
+          <span class="small" id="kalshi-pct">-</span>
+        </div>
+        <div class="metric-cell">
+          <div class="label">Polymarket cash</div>
+          <strong id="poly-cash">-</strong>
+          <span class="small" id="poly-pct">-</span>
+        </div>
+        <div class="metric-cell">
+          <div class="label">Locked</div>
+          <strong id="paper-locked">-</strong>
+        </div>
+        <div class="metric-cell">
+          <div class="label">Awaiting results</div>
+          <strong id="paper-pending">0</strong>
+        </div>
+        <div class="metric-cell">
+          <div class="label">Open / closed</div>
+          <strong id="paper-count">0 / 0</strong>
+        </div>
+        <div class="metric-cell">
+          <div class="label">TP / settled</div>
+          <strong id="paper-exit-count">0 / 0</strong>
+          <span class="small" id="paper-exit-profit">-</span>
+        </div>
+        <div class="metric-cell">
+          <div class="label">Win / Loss</div>
+          <strong id="paper-wl">0W / 0L</strong>
+          <span class="small" id="paper-wl-sub">0 opened</span>
+        </div>
+      </div>
+
+      <section class="panel">
+        <h2>Strategies</h2>
+        <div class="strategy-list">
+          <div class="strategy-row">
+            <div class="strategy-info">
+              <span class="strategy-name">15m Arbitrage</span>
+              <span id="strat-arb-state" class="small">Running</span>
+            </div>
+            <button type="button" id="strat-arb-btn" class="strategy-btn secondary">Stop</button>
+          </div>
+          <div class="strategy-row">
+            <div class="strategy-info">
+              <span class="strategy-name">5m Bonding</span>
+              <span id="strat-bond-state" class="small">Running</span>
+            </div>
+            <button type="button" id="strat-bond-btn" class="strategy-btn secondary">Stop</button>
+          </div>
+        </div>
+        <p id="strategy-message" class="small" role="status"></p>
+      </section>
+
+      <section class="panel">
+        <h2>Simulation controls</h2>
+        <div class="controls">
+          <label class="small">Starting USD<input id="amount" type="number" min="1" max="100000" step=".01"></label>
+          <button id="apply">Start new simulation</button>
+          <button class="danger" id="clear">Archive logs</button>
+        </div>
+        <p id="message"></p>
+        <div class="sidebar-telemetry">
+          <div class="small" id="sources">Awaiting market catalog</div>
+          <div id="bookhealth" class="small"></div>
+          <p id="crosshealth" class="small"></p>
+          <p id="priority-status" class="small">Awaiting opportunity</p>
+        </div>
+      </section>
+    </aside>
+
+    <div class="dashboard-content" role="region" aria-label="Research and paper portfolio" tabindex="0">
+      <section class="panel">
+        <div class="section-head">
+          <h2>Paper portfolio</h2>
+          <span class="section-status" id="paper-status">Simulation only</span>
+        </div>
+
+        <div class="controls control-bar">
+          <label class="check-field"><input id="tp-enabled" type="checkbox"> Arb take-profit</label>
+          <label>Target (%)<input id="tp-percent" type="number" min="0.01" max="100" step="0.01" value="3"></label>
+          <button id="tp-save">Save exit</button>
+          <span id="tp-message" class="small status-msg" role="status"></span>
+        </div>
+
+        <p class="helper-copy">Arb only · Reviewed pairs · ≥$0.02 net after fees · 1 entry per 15m window.</p>
+
+        <div class="metric-grid paper-grid">
+          <div class="metric-cell metric-emphasis">
+            <div class="label">Starting balance</div>
+            <strong id="budget">-</strong>
+          </div>
+          <div class="metric-cell">
+            <div class="label">Latest estimate</div>
+            <strong id="net">-</strong>
+          </div>
+          <div class="metric-cell">
+            <div class="label">Positive estimates</div>
+            <strong id="signals">0</strong>
+            <span class="small">Last 1,000 rows</span>
+          </div>
+          <div class="metric-cell">
+            <div class="label">Forward rechecks</div>
+            <strong id="forward">0 / 0</strong>
+            <span class="small">Survived / tested</span>
+          </div>
+          <div class="metric-cell">
+            <div class="label">Scan duration</div>
+            <strong id="latency">-</strong>
+            <span class="small" id="status">Connecting</span>
+          </div>
+        </div>
+        <p id="legacy-note" class="helper-copy"></p>
+
+        <div class="section-divider">
+          <div class="section-head">
+            <h2>Paper trades</h2>
+            <span id="paper-table-count" class="paper-table-count" aria-live="polite">Showing all recent trades</span>
+          </div>
+
+          <div class="paper-filters" id="paper-filters">
+            <fieldset class="paper-filter-group">
+              <legend>Trade status</legend>
+              <label class="paper-filter-option"><input type="checkbox" data-paper-filter="open">Open <span class="filter-count" id="filter-open-count">0</span></label>
+              <label class="paper-filter-option"><input type="checkbox" data-paper-filter="closed">Closed <span class="filter-count" id="filter-closed-count">0</span></label>
+              <label class="paper-filter-option"><input type="checkbox" data-paper-filter="awaiting">Awaiting results <span class="filter-count" id="filter-awaiting-count">0</span></label>
+            </fieldset>
+            <fieldset class="paper-filter-group">
+              <legend>Profit / loss</legend>
+              <label class="paper-filter-option"><input type="checkbox" data-paper-filter="positive">Positive <span class="filter-count" id="filter-positive-count">0</span></label>
+              <label class="paper-filter-option"><input type="checkbox" data-paper-filter="negative">Negative <span class="filter-count" id="filter-negative-count">0</span></label>
+            </fieldset>
+            <fieldset class="paper-filter-group">
+              <legend>Strategy</legend>
+              <label class="paper-filter-option"><input type="checkbox" data-paper-filter="arb">Arbitrage <span class="filter-count" id="filter-arb-count">0</span></label>
+              <label class="paper-filter-option"><input type="checkbox" data-paper-filter="bond">5m Bonding <span class="filter-count" id="filter-bond-count">0</span></label>
+            </fieldset>
+            <button type="button" class="paper-filter-clear" id="paper-filter-clear" disabled>Clear filters</button>
+          </div>
+
+          <p class="helper-copy paper-filter-note">Latest 10 closed + all open/awaiting trades.</p>
+
+          <div class="scroll">
+            <table class="paper-table">
+              <thead>
+                <tr>
+                  <th>Opened</th>
+                  <th>Asset / route</th>
+                  <th>Pairs</th>
+                  <th>Cost</th>
+                  <th>Fees</th>
+                  <th>Reserve</th>
+                  <th>Current profit</th>
+                  <th>Net proceeds</th>
+                  <th>Est. / Realized</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="paper-trades"></tbody>
+            </table>
+          </div>
+
+          <details class="paper-history" id="paper-history">
+            <summary>Trade history</summary>
+            <div class="paper-history-body">
+              <p class="helper-copy paper-filter-note">Current simulation · Newest first.</p>
+              <div class="paper-history-nav">
+                <button type="button" id="paper-history-prev" disabled>Previous</button>
+                <label for="paper-history-page">Page <select id="paper-history-page" disabled><option value="1">1</option></select></label>
+                <button type="button" id="paper-history-next" disabled>Next</button>
+                <span class="paper-table-count" id="paper-history-count" aria-live="polite">Expand to load history</span>
+              </div>
+              <div class="scroll">
+                <table class="paper-table" aria-label="Paginated paper trade history">
+                  <thead>
+                    <tr>
+                      <th>Opened</th>
+                      <th>Asset / route</th>
+                      <th>Pairs</th>
+                      <th>Cost</th>
+                      <th>Fees</th>
+                      <th>Reserve</th>
+                      <th>Current profit</th>
+                      <th>Net proceeds</th>
+                      <th>Entry estimate / Realized net</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody id="paper-history-rows"></tbody>
+                </table>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div class="section-divider">
+          <div class="paper-graphs">
+            <div>
+              <h3>Balance over time (USD)</h3>
+              <div class="chart-frame">
+                <canvas id="paper-balance-chart" width="650" height="240" aria-label="Simulated balance history"></canvas>
+              </div>
+            </div>
+            <div>
+              <h3>Profit over time (%)</h3>
+              <div class="chart-frame">
+                <canvas id="paper-return-chart" width="650" height="240" aria-label="Simulated percentage return history"></canvas>
+              </div>
+            </div>
+          </div>
+          <p class="helper-copy paper-note">Simulated fills only. Early exits use full-depth quotes; otherwise positions settle on reported exchange outcomes.</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="section-head">
+          <h2>Polymarket 5m bonding</h2>
+          <span class="section-status" id="bond-status">Paper only · Main PM cash</span>
+        </div>
+
+        <div class="controls control-bar">
+          <label class="check-field"><input id="bond-enabled" type="checkbox"> Enable bonding</label>
+          <label class="check-field" title="Tier 1 (120s-61s): 85-93¢, BTC 0.15% / ETH &amp; SOL 0.12% / HYPE 0.29%"><input id="bond-early-tier" type="checkbox" checked> Early tier (120s-61s)</label>
+          <label>Window (s)<input id="bond-window" class="bond-input-narrow" type="number" min="10" max="120" step="5" value="60"></label>
+          <label>Min (¢)<input id="bond-min" class="bond-input-narrow" type="number" min="80" max="99" step="0.5" value="90"></label>
+          <label>Max (¢)<input id="bond-max" class="bond-input-narrow" type="number" min="80" max="99" step="0.5" value="97"></label>
+          <label>Min move (%)<input id="bond-move" class="bond-input-narrow" type="number" min="0" max="5" step="0.01" value="0.08"></label>
+          <label>PM cap (%)<input id="bond-stake" class="bond-input-narrow" type="number" min="1" max="80" step="1" value="25"></label>
+          <button id="bond-save">Save</button>
+          <span id="bond-message" class="small status-msg" role="status"></span>
+        </div>
+
+        <p class="helper-copy">Uses main Polymarket cash (up to cap) on 5m crypto markets in the final window, stopping 5s before expiry.</p>
+
+        <div class="metric-grid paper-grid">
+          <div class="metric-cell">
+            <div class="label">PM cash (free)</div>
+            <strong id="bond-pm-cash">-</strong>
+            <span class="small" id="bond-arb-reserve">Arb reserve: -</span>
+          </div>
+          <div class="metric-cell">
+            <div class="label">Bond cap</div>
+            <strong id="bond-cap">-</strong>
+            <span class="small" id="bond-avail">Available: -</span>
+          </div>
+          <div class="metric-cell">
+            <div class="label">Locked in bonds</div>
+            <strong id="bond-locked">-</strong>
+            <span class="small" id="bond-open">0 open / 0 awaiting</span>
+          </div>
+          <div class="metric-cell metric-emphasis">
+            <div class="label">Bond P&amp;L</div>
+            <strong id="bond-profit">-</strong>
+          </div>
+          <div class="metric-cell">
+            <div class="label">Win / Loss</div>
+            <strong id="bond-wl">0W / 0L</strong>
+            <span class="small" id="bond-wr">Win rate: -</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="section-head">
+          <h2>API usage</h2>
+        </div>
+        <p class="helper-copy" style="margin:0 0 14px">HTTP attempts since start (including retries and settlements).</p>
+        <div class="scroll">
+          <table class="api-table">
+            <thead>
+              <tr>
+                <th>Venue</th>
+                <th>Last 60s</th>
+                <th>Total</th>
+                <th>OK / Failed</th>
+                <th>429</th>
+                <th>Retries / Cache rejected</th>
+                <th>Avg / Peak ms</th>
+                <th>Cooldown</th>
+                <th>Last success</th>
+              </tr>
+            </thead>
+            <tbody id="api-usage"></tbody>
+          </table>
+        </div>
+        <p id="storage-health" class="helper-copy" style="margin-top:12px"></p>
+      </section>
+
+      <section class="panel">
+        <div class="section-head">
+          <h2>Scan reliability</h2>
+          <span id="telemetry-sample" class="small">Waiting for telemetry</span>
+        </div>
+        <div class="telemetry-grid">
+          <div class="telemetry-block">
+            <div>
+              <h3>Two-sided books by venue</h3>
+              <div id="telemetry-venues" class="telemetry-list"></div>
+            </div>
+            <div>
+              <h3>Liquidity limits</h3>
+              <div id="telemetry-reasons" class="telemetry-list"></div>
+            </div>
+          </div>
+          <div class="telemetry-block">
+            <div>
+              <h3>Two-sided books by phase</h3>
+              <div id="telemetry-phases" class="telemetry-list"></div>
+            </div>
+          </div>
+        </div>
+        <div class="telemetry-footer">
+          <p id="telemetry-valuation" class="small" style="color:var(--text-primary);font-weight:500;max-width:none"></p>
+          <div>
+            <h3>Priority verification</h3>
+            <div id="priority-counts" class="telemetry-list"></div>
+          </div>
+          <p class="helper-copy" style="margin-top:2px">Sampled on scans; missing quotes and marks are omitted.</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="section-head">
+          <h2>YES / NO price history (1h)</h2>
+          <label class="table-filter">Asset <select id="price-asset"><option value="BTC">BTC</option><option value="ETH">ETH</option><option value="SOL">SOL</option><option value="HYPE">HYPE</option></select></label>
+        </div>
+        <div class="price-graphs">
+          <div>
+            <h3>Kalshi</h3>
+            <p id="kalshi-price-meta" class="small price-meta">Waiting for price history</p>
+            <div class="chart-frame">
+              <canvas id="kalshi-price-chart" width="650" height="240" aria-label="Kalshi historical YES and NO ask prices"></canvas>
+            </div>
+            <div class="legend">
+              <span><i class="dot" style="background:#4ade9a"></i>YES ask</span>
+              <span><i class="dot" style="background:#f87171"></i>NO ask</span>
+            </div>
+          </div>
+          <div>
+            <h3>Polymarket US</h3>
+            <p id="poly-price-meta" class="small price-meta">Waiting for price history</p>
+            <div class="chart-frame">
+              <canvas id="poly-price-chart" width="650" height="240" aria-label="Polymarket US historical YES and NO ask prices"></canvas>
+            </div>
+            <div class="legend">
+              <span><i class="dot" style="background:#60a5fa"></i>YES ask</span>
+              <span><i class="dot" style="background:#f5b95b"></i>NO ask</span>
+            </div>
+          </div>
+        </div>
+        <p class="helper-copy" style="margin-top:14px">Rolling 60m top-of-book asks. Gaps indicate missing quotes or market rollover.</p>
+      </section>
+
+      <section class="panel">
+        <h2>Two-direction comparison</h2>
+        <div id="directions" class="small">Waiting for cross-exchange books.</div>
+        <p class="helper-copy" style="margin-top:12px">Same-snapshot routes · Unreviewed matches are diagnostic only.</p>
+      </section>
+
+      <section class="panel">
+        <h2>Estimated net per scan (USD)</h2>
+        <div class="chart-frame">
+          <canvas id="chart" width="1000" height="250" aria-label="Estimated net history"></canvas>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Pending contract matches</h2>
+        <p class="helper-copy" style="margin:0 0 12px">Verify settlement rules, deadlines, and fees before adding to <code>approved-templates.json</code> or <code>approved-pairs.json</code>.</p>
+        <div id="candidates" class="small">No candidates yet.</div>
+      </section>
+
+      <section class="panel">
+        <div class="section-head">
+          <h2>Recent research estimates</h2>
+          <label class="table-filter" for="pair-filter">Pair type <select id="pair-filter"><option value="all">All pairs</option><option value="Cross-venue">Kalshi / Polymarket</option><option value="Kalshi">Kalshi / Kalshi</option><option value="Polymarket US">Polymarket / Polymarket</option></select></label>
+        </div>
+        <p id="table-count" class="small table-count" aria-live="polite"></p>
+        <p class="helper-copy" style="margin:0 0 14px">Weighted avg YES/NO per contract · Totals cover all matched pairs · Hover title for full route.</p>
+        <div class="scroll">
+          <table class="research-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Venue / event</th>
+                <th>Pairs</th>
+                <th title="Weighted average per contract for the aligned YES outcome">YES price</th>
+                <th title="Weighted average per contract for the aligned NO outcome">NO price</th>
+                <th>Combined cost</th>
+                <th>Fees</th>
+                <th>Reserve</th>
+                <th>Est. net</th>
+                <th>Quote ms</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+</main>
+<div id="full-title-tooltip" role="tooltip" hidden></div>
 <script>
 const $=id=>document.getElementById(id);let current=null,editing=false,lastRevision=null,tpEditing=false,bondEditing=false;
 const usdPrecise=n=>Number.isFinite(n)?new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',minimumFractionDigits:2,maximumFractionDigits:6}).format(n):'-';
-const usd=n=>Number.isFinite(n)?(n<0?'-$':'$')+Math.abs(n).toFixed(2):'—';
+const usd=n=>Number.isFinite(n)?(n<0?'-$':'$')+Math.abs(n).toFixed(2):'-';
+const chartFont="13px 'Segoe UI Variable','Segoe UI',system-ui,sans-serif";
+const chartGrid='rgba(255,255,255,0.08)';
+const chartText='#9aa6b5';
 function el(tag,text){const n=document.createElement(tag);n.textContent=text;return n}
-function chart(rows){const c=$('chart'),ctx=c.getContext('2d'),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);ctx.font='13px system-ui';ctx.fillStyle='#9daebf';const r=(rows||[]).slice(-200);if(!r.length){ctx.fillText('No estimates yet.',22,32);return}const lo=Math.min(0,...r.map(x=>x.net)),hi=Math.max(0,...r.map(x=>x.net)),span=Math.max(.02,hi-lo),Y=n=>h-25-(n-lo)/span*(h-48);ctx.strokeStyle='#33475b';ctx.beginPath();ctx.moveTo(70,Y(0));ctx.lineTo(w-12,Y(0));ctx.stroke();ctx.fillText('$0',10,Y(0)-3);ctx.fillText(usd(hi),10,14);ctx.fillText(usd(lo),10,h-6);ctx.strokeStyle='#79d7bd';ctx.lineWidth=2;ctx.beginPath();r.forEach((x,i)=>{let px=70+i/Math.max(1,r.length-1)*(w-85),py=Y(x.net);i?ctx.lineTo(px,py):ctx.moveTo(px,py)});ctx.stroke();ctx.fillStyle='#79d7bd';ctx.beginPath();ctx.arc(70+(r.length-1)/Math.max(1,r.length-1)*(w-85),Y(r.at(-1).net),4,0,Math.PI*2);ctx.fill()}
+function chart(rows){const c=$('chart'),ctx=c.getContext('2d'),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);ctx.font=chartFont;ctx.fillStyle=chartText;const r=(rows||[]).slice(-200);if(!r.length){ctx.fillText('No estimates yet.',22,32);return}const lo=Math.min(0,...r.map(x=>x.net)),hi=Math.max(0,...r.map(x=>x.net)),span=Math.max(.02,hi-lo),Y=n=>h-25-(n-lo)/span*(h-48);ctx.strokeStyle=chartGrid;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(70,Y(0));ctx.lineTo(w-12,Y(0));ctx.stroke();ctx.fillText('$0',10,Y(0)-3);ctx.fillText(usd(hi),10,14);ctx.fillText(usd(lo),10,h-6);ctx.strokeStyle='#4ade9a';ctx.lineWidth=2;ctx.beginPath();r.forEach((x,i)=>{let px=70+i/Math.max(1,r.length-1)*(w-85),py=Y(x.net);i?ctx.lineTo(px,py):ctx.moveTo(px,py)});ctx.stroke();ctx.fillStyle='#4ade9a';ctx.beginPath();ctx.arc(70+(r.length-1)/Math.max(1,r.length-1)*(w-85),Y(r.at(-1).net),4,0,Math.PI*2);ctx.fill()}
 function priceChart(prices){
   const asset=$('price-asset').value;
   const hiT=Math.floor(Date.now()/1000),loT=hiT-3600;
   const rows=(prices||[]).filter(p=>p.asset===asset&&Number.isFinite(p.time)&&p.time>=loT&&p.time<=hiT).sort((a,b)=>a.time-b.time);
-  drawVenuePrices('kalshi-price-chart','kalshi-price-meta',rows,'Kalshi',asset,loT,hiT,['#79d7bd','#f2a3a4']);
-  drawVenuePrices('poly-price-chart','poly-price-meta',rows,'Polymarket US',asset,loT,hiT,['#79b6ff','#f5cb82']);
+  drawVenuePrices('kalshi-price-chart','kalshi-price-meta',rows,'Kalshi',asset,loT,hiT,['#4ade9a','#f87171']);
+  drawVenuePrices('poly-price-chart','poly-price-meta',rows,'Polymarket US',asset,loT,hiT,['#60a5fa','#f5b95b']);
 }
 function drawVenuePrices(id,metaId,rows,venue,asset,loT,hiT,colors){
   const c=$(id),ctx=c.getContext('2d'),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);
-  ctx.font='12px system-ui';ctx.fillStyle='#a3b3c6';ctx.textAlign='left';
+  ctx.font=chartFont;ctx.fillStyle=chartText;ctx.textAlign='left';
   const pts=rows.filter(r=>r.venue===venue);
-  $(metaId).textContent=pts.length?pts.length+' observations | Last: '+new Date(pts.at(-1).time*1000).toLocaleString():'No '+asset+' observations in the past hour';
+  $(metaId).textContent=pts.length?pts.length+' observations · Last: '+new Date(pts.at(-1).time*1000).toLocaleString():'No '+asset+' observations in the past hour';
   const X=t=>65+(t-loT)/(hiT-loT)*(w-80),Y=v=>h-30-v*(h-50);
-  for(let i=0;i<=4;i++){const v=i*0.25,y=Y(v);ctx.strokeStyle='#33475b';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(65,y);ctx.lineTo(w-15,y);ctx.stroke();ctx.fillText('$'+v.toFixed(2),10,y+4)}
+  for(let i=0;i<=4;i++){const v=i*0.25,y=Y(v);ctx.strokeStyle=chartGrid;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(65,y);ctx.lineTo(w-15,y);ctx.stroke();ctx.fillText('$'+v.toFixed(2),10,y+4)}
   for(let i=0;i<=4;i++){
     const t=loT+i*900,x=X(t);
-    ctx.strokeStyle='#33475b';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x,20);ctx.lineTo(x,h-30);ctx.stroke();
+    ctx.strokeStyle=chartGrid;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x,20);ctx.lineTo(x,h-30);ctx.stroke();
     ctx.textAlign=i===0?'left':i===4?'right':'center';
     ctx.fillText(new Date(t*1000).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}),x,h-8);
   }
@@ -176,7 +753,6 @@ function drawVenuePrices(id,metaId,rows,venue,asset,loT,hiT,colors){
       prev=p;
     });
     ctx.stroke();
-    // Points remain visible even if they are isolated by a rollover or gap.
     ctx.fillStyle=colors[j];
     pts.forEach(p=>{if(Number.isFinite(p[side])&&p[side]>=0&&p[side]<=1){ctx.beginPath();ctx.arc(X(p.time),Y(p[side]),2,0,Math.PI*2);ctx.fill()}});
   });
@@ -190,17 +766,17 @@ window.addEventListener('resize',positionTooltip);window.addEventListener('scrol
 function held(container){return activeTitle&&container.contains(activeTitle)}
 function paperGraph(id,history,key,format,color){
   const c=$(id),ctx=c.getContext('2d'),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);
-  ctx.font='12px system-ui';ctx.fillStyle='#a3b3c6';
-  if(!history.length){ctx.fillText('No simulation history yet.',16,25);return}
+  ctx.font=chartFont;ctx.fillStyle=chartText;
+  if(!history.length){ctx.fillText('No simulation history yet.',16,28);return}
   const data=history.slice(),last=data.at(-1);data.push({...last,time:Math.max(last.time,Math.floor(Date.now()/1000))});
   const vals=data.map(x=>x[key]),low=Math.min(...vals),high=Math.max(...vals),pad=Math.max((high-low)*.15,key==='balance'?.01:.1);
   const min=low-pad,max=high+pad,loT=data[0].time,hiT=Math.max(loT+1,data.at(-1).time);
   const X=t=>75+(t-loT)/(hiT-loT)*(w-90),Y=v=>h-35-(v-min)/(max-min)*(h-55);
-  for(let i=0;i<=4;i++){const v=min+(max-min)*i/4,y=Y(v);ctx.strokeStyle='#33475b';ctx.beginPath();ctx.moveTo(75,y);ctx.lineTo(w-15,y);ctx.stroke();ctx.fillText(format(v),7,y+4)}
+  for(let i=0;i<=4;i++){const v=min+(max-min)*i/4,y=Y(v);ctx.strokeStyle=chartGrid;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(75,y);ctx.lineTo(w-15,y);ctx.stroke();ctx.fillText(format(v),7,y+4)}
   ctx.strokeStyle=color;ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(X(data[0].time),Y(data[0][key]));
   for(let i=1;i<data.length;i++){ctx.lineTo(X(data[i].time),Y(data[i-1][key]));ctx.lineTo(X(data[i].time),Y(data[i][key]))}ctx.stroke();
   ctx.fillStyle=color;ctx.beginPath();ctx.arc(X(data.at(-1).time),Y(last[key]),4,0,Math.PI*2);ctx.fill();
-  ctx.fillStyle='#a3b3c6';ctx.fillText(new Date(loT*1000).toLocaleTimeString(),75,h-10);ctx.textAlign='right';ctx.fillText(new Date(hiT*1000).toLocaleTimeString(),w-15,h-10);ctx.textAlign='left';
+  ctx.fillStyle=chartText;ctx.fillText(new Date(loT*1000).toLocaleTimeString(),75,h-10);ctx.textAlign='right';ctx.fillText(new Date(hiT*1000).toLocaleTimeString(),w-15,h-10);ctx.textAlign='left';
 }
 const pct=n=>Number.isFinite(n)?(n>0?'+':'')+n.toFixed(2)+'%':'-';
 function formatElapsed(start,now){
@@ -232,13 +808,18 @@ function renderPaper(p){
   $('poly-pct').textContent=pct(pPct);$('poly-pct').className='small'+(pPct>0?' positive':pPct<0?' negative':'');
   $('paper-pending').textContent=p.pending_count||0;$('legacy-note').textContent=p.legacy_present?'Legacy journal preserved separately. Previous assumed gains are not included in this simulation.':'';$('paper-profit').textContent=usdPrecise(p.profit);$('paper-return').textContent=pct(p.return_pct);
   ['paper-cash','paper-profit','paper-return'].forEach(id=>$(id).className=p.profit>0?'positive':p.profit<0?'negative':'');
-  $('paper-count').textContent=p.open_count+' / '+(p.closed_count??p.settled_count);$('paper-status').textContent=p.faulted?'Ledger unavailable':'Automatic paper simulation';
+  const arbOn=p.arb_enabled!==false;
+  $('paper-count').textContent=p.open_count+' / '+(p.closed_count??p.settled_count);$('paper-status').textContent=p.faulted?'Ledger unavailable':(arbOn?'15m Arb running':'15m Arb paused');
+  $('strat-arb-state').textContent=arbOn?'Running':'Paused';
+  $('strat-arb-state').className='small'+(arbOn?' positive':'');
+  $('strat-arb-btn').textContent=arbOn?'Stop':'Start';
+  $('strat-arb-btn').className='strategy-btn'+(arbOn?' secondary':'');
   const wins=p.wins||0,losses=p.losses||0,decided=wins+losses+(p.breakeven||0),opened=p.total_opened||(p.open_count+(p.closed_count??p.settled_count));
   $('paper-exit-count').textContent=(p.take_profit_count||0)+' / '+(p.settled_count||0);
   $('paper-exit-profit').textContent='Net: '+usdPrecise(p.take_profit_profit)+' / '+usdPrecise(p.settlement_profit);
   renderWL('paper-wl',wins,losses);
   $('paper-wl-sub').textContent=opened+' opened'+(decided?' · '+Math.round(wins/decided*100)+'% win rate':'');
-  paperGraph('paper-balance-chart',p.history||[],'balance',usd,'#79d7bd');paperGraph('paper-return-chart',p.history||[],'return_pct',pct,'#79b6ff');
+  paperGraph('paper-balance-chart',p.history||[],'balance',usd,'#4ade9a');paperGraph('paper-return-chart',p.history||[],'return_pct',pct,'#60a5fa');
   renderPaperTrades(p);
 }
 function paperTradeStatus(t){
@@ -363,18 +944,18 @@ function renderResearchRows(rows){
   }
 }
 function renderTelemetry(t){
-  t=t||{};const rows=(id,list)=>{$(id).replaceChildren();(list||[]).forEach(r=>$(id).append(el("p",r.name.replaceAll("_"," ").replace(" | "," — ")+": "+r.usable+"/"+r.total+" ("+r.pct.toFixed(1)+"%)")));if(!list?.length)$(id).append(el("p","No observations yet"))};
+  t=t||{};const rows=(id,list)=>{$(id).replaceChildren();(list||[]).forEach(r=>$(id).append(el("p",r.name.replaceAll("_"," ").replace(" | "," · ")+": "+r.usable+"/"+r.total+" ("+r.pct.toFixed(1)+"%)")));if(!list?.length)$(id).append(el("p","No observations yet"))};
   const stages=Object.entries(t.priority||{});$("priority-counts").replaceChildren(...(stages.length?stages.map(([name,count])=>el("p",name.replaceAll("_"," ")+": "+count)):[el("p","No priority candidates yet")]));
   $("telemetry-sample").textContent=(t.scans||0)+" recent scans (up to 240; local telemetry)";
   rows("telemetry-venues",t.venues); rows("telemetry-phases",t.phases);
   const reasons=Object.entries(t.reasons||{});$("telemetry-reasons").replaceChildren(...(reasons.length?reasons.map(([name,count])=>el("p",name.replaceAll("_"," ")+": "+count)):[el("p","No recorded rejections")]));
-  const last=t.liquidation?.at(-1);$("telemetry-valuation").textContent="Latest sampled liquidation equity: "+(last?.value==null?"Unavailable":usd(last.value))+" | Recent observed drawdown: "+(t.drawdown_pct==null?"Unavailable":t.drawdown_pct.toFixed(2)+"%");
+  const last=t.liquidation?.at(-1);$("telemetry-valuation").textContent="Latest sampled liquidation equity: "+(last?.value==null?"Unavailable":usd(last.value))+" · Recent observed drawdown: "+(t.drawdown_pct==null?"Unavailable":t.drawdown_pct.toFixed(2)+"%");
 }
 function render(s){
   renderTelemetry(s.telemetry);
   const apiRows=(s.live?.api_usage||[]).map(a=>{const tr=el('tr','');[a.venue,a.per_minute,a.total,a.success+' / '+a.failed,a.rate_limited,a.retries+' / '+a.cache_rejected,(a.average_ms??'—')+' / '+a.peak_ms,a.cooldown_secs+'s',a.last_success?new Date(a.last_success*1000).toLocaleTimeString():'—'].forEach(v=>tr.append(el('td',String(v))));return tr});
   $('api-usage').replaceChildren(...apiRows);
-  $('storage-health').textContent=s.storage_error?'Research storage: '+s.storage_error:'Research log cache healthy | Active research logs: '+((s.active_log_bytes||0)/1048576).toFixed(2)+' MB | Process RAM: '+(s.process_memory_bytes==null?'unavailable':(s.process_memory_bytes/1048576).toFixed(1)+' MB')+' | Dashboard prep: '+(s.dashboard_ms??'—')+' ms';
+  $('storage-health').textContent=s.storage_error?'Research storage: '+s.storage_error:'Research log cache healthy · Active research logs: '+((s.active_log_bytes||0)/1048576).toFixed(2)+' MB · Process RAM: '+(s.process_memory_bytes==null?'unavailable':(s.process_memory_bytes/1048576).toFixed(1)+' MB')+' · Dashboard prep: '+(s.dashboard_ms??'—')+' ms';
   renderPaper(s.paper);
   renderBonding(s.bonding,s.revision);
   priceChart(s.prices);
@@ -390,13 +971,13 @@ function render(s){
   $('sources').textContent='Kalshi: '+(l.kalshi||'waiting')+' | Polymarket US: '+(l.poly||'waiting')+' | Reviewed pairs: '+(l.reviewed_pairs||0)+' | '+(l.polling?.interval_secs??s.interval)+'s scan interval'+(l.polling?.slowed?' (liquidity backoff)':'')+(l.polling?' | Liquidity-impaired streak: '+l.polling.liquidity_streak:'');
   $('bookhealth').replaceChildren();(l.book_health||[]).forEach(h=>$('bookhealth').append(el('p',h)));
   $('priority-status').textContent=l.priority_status||'Awaiting profitable opportunity';
-  $('crosshealth').textContent=(l.candidate_count??0)+' same-window candidates | '+(l.cross_status||'Awaiting cross-exchange scan');
+  $('crosshealth').textContent=(l.candidate_count??0)+' same-window candidates · '+(l.cross_status||'Awaiting cross-exchange scan');
   const dirs=$('directions'),cross=Array.isArray(l.cross)?l.cross:(l.cross?[l.cross]:[]),df=JSON.stringify(cross);
   if(!held(dirs)&&dirs.dataset.fingerprint!==df){
     dirs.dataset.fingerprint=df;dirs.replaceChildren();
     if(!cross.length)dirs.textContent='No eligible equal-target cross-exchange quote yet.';
     cross.forEach(c=>{const card=el('div','');card.className='cross-card';card.append(el('strong',c.asset||'15 min'),clipped(c.event),el('p',c.reviewed?'Reviewed model estimate':'Unverified match'));
-      (c.routes||[]).forEach((r,i)=>{const line=el('p',r.label+': '+(r.status==='INSUFFICIENT_LIQUIDITY'?'Insufficient liquidity':r.status==='INSUFFICIENT_DEPTH_OR_BUDGET'?'Insufficient depth or budget':usdPrecise(r.net))+(r.qty===null?'':' | '+r.qty+' pairs')+(i===c.best?' | Best modeled route':''));line.className=r.net>0?'positive':r.net<0?'negative':'';card.append(line);if(Number.isFinite(r.qty)){const d=el('div','YES outcome: '+usdPrecise(r.yes_price)+' | NO outcome: '+usdPrecise(r.no_price)+' per contract | Total cost: '+usdPrecise(r.cost)+' | Fees: '+usdPrecise(r.fees)+' | Reserve: '+usdPrecise(r.buffer));d.className='route-breakdown';card.append(d)}});dirs.append(card)})
+      (c.routes||[]).forEach((r,i)=>{const line=el('p',r.label+': '+(r.status==='INSUFFICIENT_LIQUIDITY'?'Insufficient liquidity':r.status==='INSUFFICIENT_DEPTH_OR_BUDGET'?'Insufficient depth or budget':usdPrecise(r.net))+(r.qty===null?'':' · '+r.qty+' pairs')+(i===c.best?' · Best modeled route':''));line.className=r.net>0?'positive':r.net<0?'negative':'';card.append(line);if(Number.isFinite(r.qty)){const d=el('div','YES outcome: '+usdPrecise(r.yes_price)+' · NO outcome: '+usdPrecise(r.no_price)+' per contract · Total cost: '+usdPrecise(r.cost)+' · Fees: '+usdPrecise(r.fees)+' · Reserve: '+usdPrecise(r.buffer));d.className='route-breakdown';card.append(d)}});dirs.append(card)})
   }
   renderResearchRows(rows);
   const list=$('candidates'),cand=l.candidates||[],fingerprint=JSON.stringify(cand);
@@ -420,7 +1001,12 @@ function renderBonding(b,rev){
   if(!b)return;
   const p=b.policy||{};
   const earlyOn=p.early_tier_enabled!==false;
-  $('bond-status').textContent=p.enabled?(earlyOn?'Active · 2-Tier E (120s+60s)':'Active · 1-Tier ('+(p.window_secs??60)+'s)'):'Paused · Polymarket 5m';
+  const bondOn=!!p.enabled;
+  $('bond-status').textContent=bondOn?(earlyOn?'Active · 2-Tier E (120s+60s)':'Active · 1-Tier ('+(p.window_secs??60)+'s)'):'Paused · Polymarket 5m';
+  $('strat-bond-state').textContent=bondOn?'Running':'Paused';
+  $('strat-bond-state').className='small'+(bondOn?' positive':'');
+  $('strat-bond-btn').textContent=bondOn?'Stop':'Start';
+  $('strat-bond-btn').className='strategy-btn'+(bondOn?' secondary':'');
   if(!bondEditing&&lastRevision!==rev){
     $('bond-enabled').checked=!!p.enabled;
     $('bond-early-tier').checked=earlyOn;
@@ -448,6 +1034,13 @@ $('bond-save').onclick=async()=>{
   try{const r=await fetch('/api/bonding',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('bond-enabled').checked,early_tier_enabled:$('bond-early-tier').checked,window_secs:Number($('bond-window').value),min_cents:Number($('bond-min').value),max_cents:Number($('bond-max').value),min_move_pct:Number($('bond-move').value),max_poly_alloc_pct:Number($('bond-stake').value)})});const x=await r.json();$('bond-message').textContent=x.message;if(x.ok){bondEditing=false;lastRevision=null;await update()}}
   catch(e){$('bond-message').textContent='Could not save bonding settings: '+e.message}finally{b.disabled=false}
 };
+async function toggleStrategy(payload,btn){
+  btn.disabled=true;
+  try{const r=await fetch('/api/strategies',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify(payload)});const x=await r.json();$('strategy-message').textContent=x.message;if(x.ok){bondEditing=false;lastRevision=null;await update()}}
+  catch(e){$('strategy-message').textContent='Could not update strategy: '+e.message}finally{btn.disabled=false}
+}
+$('strat-arb-btn').onclick=()=>toggleStrategy({arb_enabled:!(current?.paper?.arb_enabled!==false)},$('strat-arb-btn'));
+$('strat-bond-btn').onclick=()=>toggleStrategy({bond_enabled:!(current?.bonding?.policy?.enabled===true)},$('strat-bond-btn'));
 $('tp-save').onclick=async()=>{
   const b=$('tp-save');b.disabled=true;
   try{const r=await fetch('/api/take-profit',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('tp-enabled').checked,percent:$('tp-percent').value})});const x=await r.json();$('tp-message').textContent=x.message;if(x.ok){tpEditing=false;await update()}}
@@ -461,4 +1054,6 @@ $('paper-history-prev').onclick=()=>goPaperHistoryPage(historyPage-1);
 $('paper-history-next').onclick=()=>goPaperHistoryPage(historyPage+1);
 document.querySelectorAll('.dashboard-sidebar,.dashboard-content').forEach(pane=>pane.addEventListener('scroll',positionTooltip,{passive:true}));
 update();setInterval(update,2000);setInterval(()=>renderElapsed(current?.paper),1000);
-</script></body></html>
+</script>
+</body>
+</html>

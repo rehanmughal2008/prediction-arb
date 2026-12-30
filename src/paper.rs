@@ -166,6 +166,9 @@ enum Event {
         time: u64,
         outcome_yes: bool,
     },
+    ArbPolicy {
+        enabled: bool,
+    },
 }
 impl Event {
     fn to_json(&self) -> Value {
@@ -230,6 +233,10 @@ impl Event {
                 "time":time,
                 "outcome_yes":outcome_yes
             }),
+            Self::ArbPolicy { enabled } => json!({
+                "kind":"arb_policy",
+                "enabled":enabled
+            }),
         }
     }
     fn from_json(v: Value) -> Result<Self> {
@@ -250,6 +257,9 @@ impl Event {
             Some("take_profit_policy") => Ok(Self::TakeProfitPolicy {
                 enabled: b(&v, "enabled")?,
                 bps: n(&v, "bps")?,
+            }),
+            Some("arb_policy") => Ok(Self::ArbPolicy {
+                enabled: b(&v, "enabled")?,
             }),
             Some("take_profit") => Ok(Self::TakeProfit {
                 key: s(&v, "key")?,
@@ -373,6 +383,7 @@ struct State {
     history: Vec<(u64, u64)>,
     take_profit: TakeProfitPolicy,
     bond_policy: BondPolicy,
+    arb_disabled: bool,
 }
 impl State {
     fn bonds_locked(&self) -> u64 {
@@ -414,6 +425,7 @@ impl State {
             bonds_open: self.bonds_open.clone(),
             take_profit: self.take_profit,
             bond_policy: self.bond_policy,
+            arb_disabled: self.arb_disabled,
             ..Default::default()
         };
         probe.apply(event)
@@ -429,6 +441,9 @@ impl State {
                     enabled: *enabled,
                     bps: *bps,
                 };
+            }
+            Event::ArbPolicy { enabled } => {
+                self.arb_disabled = !*enabled;
             }
             Event::TakeProfit {
                 key,
@@ -512,6 +527,7 @@ impl State {
                     history: vec![(*time, *starting)],
                     take_profit: self.take_profit,
                     bond_policy: self.bond_policy,
+                    arb_disabled: self.arb_disabled,
                     ..Default::default()
                 };
             }
@@ -821,6 +837,12 @@ impl Ledger {
     pub fn set_take_profit(&mut self, enabled: bool, bps: u64) -> Result<()> {
         self.commit(Event::TakeProfitPolicy { enabled, bps })
     }
+    pub fn arb_enabled(&self) -> bool {
+        !self.state.arb_disabled
+    }
+    pub fn set_arb_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.commit(Event::ArbPolicy { enabled })
+    }
     pub fn bond_policy(&self) -> BondPolicy {
         self.state.bond_policy
     }
@@ -985,7 +1007,7 @@ impl Ledger {
         if history.first() != s.history.first() {
             history.insert(0, s.history[0]);
         }
-        json!({"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len(),"pending_count":s.open.iter().filter(|t|crate::now()>=t.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count(),"closed_count":s.settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT").count(),"take_profit_profit":realized_by_source("TAKE_PROFIT"),"settlement_profit":realized_by_source("VENUE_RESULTS"),"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"total_opened":s.open.len()+s.settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
+        json!({"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len(),"pending_count":s.open.iter().filter(|t|crate::now()>=t.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count(),"closed_count":s.settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT").count(),"take_profit_profit":realized_by_source("TAKE_PROFIT"),"settlement_profit":realized_by_source("VENUE_RESULTS"),"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"arb_enabled":!s.arb_disabled,"total_opened":s.open.len()+s.settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
     }
     pub fn bonding_snapshot(&self) -> Value {
         let s = &self.state;

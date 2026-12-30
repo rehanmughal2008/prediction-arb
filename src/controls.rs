@@ -71,6 +71,27 @@ impl Controls {
         self.revision = next;
         Ok(())
     }
+    pub fn set_strategies(
+        &mut self,
+        arb_enabled: Option<bool>,
+        bond_enabled: Option<bool>,
+    ) -> Result<()> {
+        ensure!(
+            arb_enabled.is_some() || bond_enabled.is_some(),
+            "Specify arb_enabled and/or bond_enabled"
+        );
+        let next = self.revision.checked_add(1).context("revision overflow")?;
+        if let Some(enabled) = arb_enabled {
+            self.ledger.set_arb_enabled(enabled)?;
+        }
+        if let Some(enabled) = bond_enabled {
+            let mut policy = self.ledger.bond_policy();
+            policy.enabled = enabled;
+            self.ledger.set_bond_policy(policy)?;
+        }
+        self.revision = next;
+        Ok(())
+    }
     pub fn archive_history(&mut self) -> Result<(usize, Option<String>)> {
         let next = self.revision.checked_add(1).context("revision overflow")?;
         let _io = RESEARCH_IO

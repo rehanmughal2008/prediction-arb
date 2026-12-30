@@ -139,6 +139,25 @@ fn apply_action(
         };
         c.set_bonding_policy(policy)?;
         json!({"ok":true,"message":"Polymarket 5m bonding settings updated"})
+    } else if path == "POST /api/strategies HTTP/1.1" {
+        let value: Value = serde_json::from_str(body)?;
+        let arb_enabled = match value.get("arb_enabled") {
+            Some(v) => Some(v.as_bool().context("arb_enabled must be a boolean")?),
+            None => None,
+        };
+        let bond_enabled = match value.get("bond_enabled") {
+            Some(v) => Some(v.as_bool().context("bond_enabled must be a boolean")?),
+            None => None,
+        };
+        c.set_strategies(arb_enabled, bond_enabled)?;
+        let arb_now = c.ledger.arb_enabled();
+        let bond_now = c.ledger.bond_policy().enabled;
+        json!({
+            "ok":true,
+            "arb_enabled":arb_now,
+            "bond_enabled":bond_now,
+            "message":format!("15m Arb {} · 5m Bonding {}", if arb_now {"running"} else {"paused"}, if bond_now {"running"} else {"paused"})
+        })
     } else {
         let value: Value = serde_json::from_str(body)?;
         ensure!(
@@ -312,7 +331,8 @@ fn serve(
             "POST /api/balance HTTP/1.1"
             | "POST /api/clear HTTP/1.1"
             | "POST /api/take-profit HTTP/1.1"
-            | "POST /api/bonding HTTP/1.1" => {
+            | "POST /api/bonding HTTP/1.1"
+            | "POST /api/strategies HTTP/1.1" => {
                 if !authorized_action(&head) {
                     ("403 Forbidden","application/json",json!({"ok":false,"message":"Only the local dashboard can change settings"}).to_string())
                 } else {
@@ -474,6 +494,37 @@ mod tests {
             controls.lock().unwrap().ledger.snapshot()["take_profit_enabled"],
             false
         );
+        drop(controls);
+        fs::remove_file(root.join(crate::paper::FILE)).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn strategies_endpoint_toggles_arb_and_bonding_independently() {
+        let root = std::env::temp_dir().join(format!(
+            "pred-strat-api-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let controls = Arc::new(Mutex::new(
+            crate::controls::Controls::new(&root, 10_000_000, true).unwrap(),
+        ));
+        let live = Arc::new(Mutex::new(json!({})));
+        let route = "POST /api/strategies HTTP/1.1";
+        assert_eq!(controls.lock().unwrap().ledger.snapshot()["arb_enabled"], true);
+        assert!(apply_action(route, r#"{"arb_enabled":false}"#, &controls, &live).is_ok());
+        assert_eq!(controls.lock().unwrap().ledger.arb_enabled(), false);
+        assert_eq!(controls.lock().unwrap().ledger.bond_policy().enabled, true);
+        assert!(apply_action(route, r#"{"bond_enabled":false}"#, &controls, &live).is_ok());
+        assert_eq!(controls.lock().unwrap().ledger.arb_enabled(), false);
+        assert_eq!(controls.lock().unwrap().ledger.bond_policy().enabled, false);
+        assert!(apply_action(route, r#"{"arb_enabled":true,"bond_enabled":true}"#, &controls, &live).is_ok());
+        assert_eq!(controls.lock().unwrap().ledger.arb_enabled(), true);
+        assert_eq!(controls.lock().unwrap().ledger.bond_policy().enabled, true);
+        assert!(apply_action(route, r#"{}"# , &controls, &live).is_err());
         drop(controls);
         fs::remove_file(root.join(crate::paper::FILE)).unwrap();
         fs::remove_dir(root).unwrap();

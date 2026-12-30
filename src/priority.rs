@@ -275,6 +275,7 @@ fn check(
             ..
         } => {
             ensure!(auto_paper_enabled(), "automatic paper entry disabled");
+            ensure!(g.ledger.arb_enabled(), "15m arbitrage strategy paused");
             let approved_now = approved(&pair.kalshi, &pair.poly, &read_approvals())
                 .or_else(|| approved_by_template(&pair.kalshi, &pair.poly, &read_templates()));
             ensure!(

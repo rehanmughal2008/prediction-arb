@@ -1131,10 +1131,13 @@ impl Scanner {
                         found += 1;
                         latest.push(format!("{asset} {status}: {} USD", money(e.net)));
                         let cutoff = min_secs_before_close();
+                        let arb_enabled = guard.ledger.arb_enabled();
                         let mut decision = if !pair.reviewed {
                             "UNREVIEWED"
                         } else if !auto_paper_enabled() {
                             "AUTO_DISABLED"
+                        } else if !arb_enabled {
+                            "ARB_PAUSED"
                         } else if pair.kalshi.window_end.saturating_sub(now()) < cutoff {
                             "TOO_CLOSE_TO_EXPIRY"
                         } else {
@@ -1152,7 +1155,7 @@ impl Scanner {
                             });
                         }
                         // Only the priority sequence may commit a paper fill.
-                        if pair.reviewed && auto_paper_enabled() && secs_left >= cutoff {
+                        if pair.reviewed && auto_paper_enabled() && arb_enabled && secs_left >= cutoff {
                             let key = format!("{}:{}", asset, pair.kalshi.window_start);
                             if guard.ledger.seen(&key) {
                                 decision = "ALREADY_TRADED_WINDOW";
