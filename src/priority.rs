@@ -241,6 +241,7 @@ fn book_health(books: &[(Market, Result<Book>)], m: &Market) -> Value {
         Err(e) => json!({"status":"REJECTED","error":format!("{e:#}")}),
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn check(
     c: &Candidate,
     stage: u8,
@@ -301,7 +302,7 @@ fn check(
                     g.ledger.open(
                         key,
                         pair.kalshi.asset.name().into(),
-                        direction_label(pair, *reverse).into(),
+                        direction_label(pair, *reverse),
                         pair.kalshi.id.clone(),
                         pair.poly.id.clone(),
                         !*reverse,

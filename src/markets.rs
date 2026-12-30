@@ -772,8 +772,14 @@ impl Api {
     }
     pub async fn poly_5m_catalog(&self) -> Result<Vec<Market>> {
         let mut out = vec![];
-        if let Ok(v) = self.poly_nearby_window(300).await {
-            out.extend(v);
+        let mut ok_count = 0usize;
+        let mut last_err: Option<anyhow::Error> = None;
+        match self.poly_nearby_window(300).await {
+            Ok(v) => {
+                ok_count += 1;
+                out.extend(v);
+            }
+            Err(e) => last_err = Some(e),
         }
         let (btc, eth, sol, hype) = tokio::join!(
             self.poly_search_window(Asset::Btc.poly_query_5m(), 300),
@@ -782,9 +788,18 @@ impl Api {
             self.poly_search_window(Asset::Hype.poly_query_5m(), 300)
         );
         for r in [btc, eth, sol, hype] {
-            if let Ok(v) = r {
-                out.extend(v);
+            match r {
+                Ok(v) => {
+                    ok_count += 1;
+                    out.extend(v);
+                }
+                Err(e) => last_err = Some(e),
             }
+        }
+        if ok_count == 0 {
+            return Err(last_err.unwrap_or_else(|| {
+                anyhow::anyhow!("all Polymarket 5m catalog requests failed")
+            }));
         }
         out.retain(|m| m.active_at(crate::now()));
         let mut selected = select_current(out);
@@ -1134,7 +1149,7 @@ pub struct Estimate {
     pub net: i128,
 }
 fn ceil(n: u128, d: u128) -> Option<u64> {
-    u64::try_from(n / d + u128::from(n % d != 0)).ok()
+    u64::try_from(n / d + u128::from(!n.is_multiple_of(d))).ok()
 }
 fn leg(levels: &[Level], q: u64, coef: u64, mult: u64) -> Option<(u64, u64)> {
     let mut rem = q;
@@ -1249,12 +1264,13 @@ pub fn optimize_with_caps(
             buffer: reserve,
             net,
         };
-        if best.map_or(true, |b| net > b.net) {
+        if best.is_none_or(|b| net > b.net) {
             best = Some(e);
         }
     }
     best
 }
+#[allow(clippy::too_many_arguments)]
 pub fn estimate_exact(
     yes: &[Level],
     no: &[Level],
@@ -1379,7 +1395,7 @@ mod tests {
         assert!(!compatible_target(&k, &diff));
         assert_eq!(target_status(&k, &diff), "TARGET MISMATCH");
         assert_eq!(
-            discovery(&[k.clone()], &[diff])[0]["status"],
+            discovery(std::slice::from_ref(&k), &[diff])[0]["status"],
             "TARGET MISMATCH"
         );
         let mut other = same.clone();
@@ -1542,7 +1558,7 @@ mod tests {
             1000,
             10 * ONE,
             10_000,
-            1 * ONE,
+            ONE,
             9 * ONE,
         )
         .unwrap();

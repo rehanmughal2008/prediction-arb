@@ -109,7 +109,7 @@ impl Bond {
         );
         ensure!(markets::valid_id(&self.market_id), "invalid bond market id");
         ensure!(
-            self.window_start % WINDOW_SECS == 0
+            self.window_start.is_multiple_of(WINDOW_SECS)
                 && self.window_start <= self.opened
                 && self.opened < self.window_start.saturating_add(WINDOW_SECS)
                 && self.matures == self.window_start.saturating_add(WINDOW_SECS + SETTLEMENT_DELAY),
@@ -201,9 +201,7 @@ pub fn find_candidate(
         }
         if policy.min_move_bps > 0 {
             let req = policy.min_move_bps as i64;
-            let Some(m) = move_bps else {
-                return None;
-            };
+            let m = move_bps?;
             let clear = if side_yes { m >= req } else { m <= -req };
             if !clear {
                 continue;
@@ -241,7 +239,7 @@ pub fn find_candidate(
                 fee,
                 spot_move_bps: move_bps,
             };
-            if best.as_ref().map_or(true, |b| candidate.est_net() > b.est_net()) {
+            if best.as_ref().is_none_or(|b| candidate.est_net() > b.est_net()) {
                 best = Some(candidate);
             }
         }

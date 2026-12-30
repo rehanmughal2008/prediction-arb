@@ -674,6 +674,7 @@ impl Scanner {
             )
             .await;
         if result.is_ok() && !force {
+            self.scan_bonds(api, control, revision).await;
             let candidates = std::mem::take(&mut self.priority);
             result = priority::run(api, control, revision, live, candidates, &mut audit).await;
         }
@@ -700,6 +701,7 @@ impl Scanner {
         audit.finish(status, error)?;
         result
     }
+    #[allow(clippy::too_many_arguments)]
     async fn scan_inner(
         &mut self,
         api: &Api,
@@ -739,7 +741,7 @@ impl Scanner {
             || expired
             || self
                 .catalog_at
-                .map_or(true, |x| x.elapsed() >= Duration::from_secs(refresh_every))
+                .is_none_or(|x| x.elapsed() >= Duration::from_secs(refresh_every))
         {
             self.refresh(api).await?;
             audit.value["catalog_refresh"] = json!(if force {
@@ -1073,16 +1075,15 @@ impl Scanner {
                         && policy.meets(t.total(), current_net)
                         && at.saturating_add(2) < t.window_start + 900
                         && timing(k, p)
+                        && !force
                     {
-                        if !force {
-                            self.priority.push(priority::Candidate::exit(
-                                t.clone(),
-                                policy,
-                                current_net as u64,
-                                k_exit,
-                                p_exit,
-                            ));
-                        }
+                        self.priority.push(priority::Candidate::exit(
+                            t.clone(),
+                            policy,
+                            current_net as u64,
+                            k_exit,
+                            p_exit,
+                        ));
                     }
                 }
             }
@@ -1217,100 +1218,7 @@ impl Scanner {
                 }
             }
         }
-        let bond_policy = guard.ledger.bond_policy();
         drop(guard);
-        if !force && auto_paper_enabled() && bond_policy.enabled {
-            let at_now = now();
-            let refresh_5m = self.poly_5m.is_empty()
-                || self.poly_5m.iter().any(|m| !m.active_at(at_now))
-                || self
-                    .poly_5m_refreshed
-                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(60));
-            if refresh_5m {
-                match api.poly_5m_catalog().await {
-                    Ok(ms) => {
-                        self.poly_5m = ms;
-                        self.poly_5m_refreshed = Some(Instant::now());
-                    }
-                    Err(e) => console::warning(&format!("Polymarket 5m catalog refresh failed: {e:#}")),
-                }
-            }
-            let at_bond = now();
-            let eligible_5m: Vec<Market> = {
-                let g = control.lock().unwrap();
-                self.poly_5m
-                    .iter()
-                    .filter(|m| {
-                        !g.ledger.seen_bond(&bonding::bond_key(m))
-                            && (5..=bond_policy.window_secs)
-                                .contains(&m.window_end.saturating_sub(at_bond))
-                    })
-                    .cloned()
-                    .collect()
-            };
-            if !eligible_5m.is_empty() {
-                let mut bond_books = tokio::task::JoinSet::new();
-                for m in eligible_5m {
-                    let api = api.clone();
-                    bond_books.spawn(async move {
-                        let b = api.book(&m).await;
-                        (m, b)
-                    });
-                }
-                let spots = if bond_policy.min_move_bps > 0 {
-                    api.spot_prices().await
-                } else {
-                    std::collections::HashMap::new()
-                };
-                let mut fetched_5m = Vec::new();
-                while let Some(res) = bond_books.join_next().await {
-                    if let Ok((m, Ok(b))) = res {
-                        fetched_5m.push((m, b));
-                    }
-                }
-                let mut guard = control.lock().unwrap();
-                if guard.revision == revision {
-                    let at = now();
-                    for (market, book) in &fetched_5m {
-                        let key = bonding::bond_key(market);
-                        if guard.ledger.seen_bond(&key) {
-                            continue;
-                        }
-                        let (_, poly_cash) = guard.ledger.cash_by_venue();
-                        let bonds_locked = guard.ledger.bonds_locked();
-                        let spot = spots.get(&market.asset).copied();
-                        if let Some(bond) = bonding::find_candidate(
-                            market,
-                            book,
-                            poly_cash,
-                            bonds_locked,
-                            bond_policy,
-                            at,
-                            spot,
-                        ) {
-                            let side = if bond.side_yes { "YES" } else { "NO" };
-                            let avg =
-                                bond.cost as f64 / (bond.qty as f64 * markets::ONE as f64) * 100.0;
-                            let est = money(bond.est_net());
-                            let secs = bond.secs_left;
-                            let move_str = bond
-                                .spot_move_bps
-                                .map(|m| format!("{:+.2}%", m as f64 / 100.0))
-                                .unwrap_or_else(|| "n/a".into());
-                            let asset_name = bond.asset.clone();
-                            let qty = bond.qty;
-                            if let Err(e) = guard.ledger.open_bond(bond) {
-                                console::warning(&format!("Bond open failed: {e:#}"));
-                            } else {
-                                println!(
-                                    "[BOND OPEN] Polymarket US 5m {asset_name} {side} x{qty} @ {avg:.1}c ({secs}s left, move {move_str}) | est net {est} USD"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
         let cross_status = if self.discovery.is_empty() {
             "No equal-window 15-minute crypto contract candidates".to_owned()
         } else if self.pairs.is_empty() {
@@ -1344,6 +1252,120 @@ impl Scanner {
             &cross_status,
         );
         Ok(())
+    }
+    async fn scan_bonds(&mut self, api: &Api, control: &controls::Shared, revision: u64) {
+        if !auto_paper_enabled() {
+            return;
+        }
+        let bond_policy = {
+            let Ok(guard) = controls::lock_revision(control, revision) else {
+                return;
+            };
+            guard.ledger.bond_policy()
+        };
+        if !bond_policy.enabled {
+            return;
+        }
+        let at_now = now();
+        let secs_left_5m = 300 - (at_now % 300);
+        if !(5..=bond_policy.window_secs).contains(&secs_left_5m) {
+            return;
+        }
+        let current_5m_end = at_now + secs_left_5m;
+        let refresh_5m = self.poly_5m.is_empty()
+            || self
+                .poly_5m
+                .iter()
+                .any(|m| m.window_end != current_5m_end || !m.active_at(at_now))
+            || self
+                .poly_5m_refreshed
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+        if refresh_5m {
+            match api.poly_5m_catalog().await {
+                Ok(ms) => {
+                    self.poly_5m = ms;
+                    self.poly_5m_refreshed = Some(Instant::now());
+                }
+                Err(e) => {
+                    console::warning(&format!("Polymarket 5m catalog refresh failed: {e:#}"))
+                }
+            }
+        }
+        let at_bond = now();
+        let eligible_5m: Vec<Market> = {
+            let g = control.lock().unwrap();
+            self.poly_5m
+                .iter()
+                .filter(|m| {
+                    !g.ledger.seen_bond(&bonding::bond_key(m))
+                        && (5..=bond_policy.window_secs)
+                            .contains(&m.window_end.saturating_sub(at_bond))
+                })
+                .cloned()
+                .collect()
+        };
+        if eligible_5m.is_empty() {
+            return;
+        }
+        let mut bond_books = tokio::task::JoinSet::new();
+        for m in eligible_5m {
+            let api = api.clone();
+            bond_books.spawn(async move {
+                let b = api.book(&m).await;
+                (m, b)
+            });
+        }
+        let spots = if bond_policy.min_move_bps > 0 {
+            api.spot_prices().await
+        } else {
+            std::collections::HashMap::new()
+        };
+        let mut fetched_5m = Vec::new();
+        while let Some(res) = bond_books.join_next().await {
+            if let Ok((m, Ok(b))) = res {
+                fetched_5m.push((m, b));
+            }
+        }
+        let mut guard = control.lock().unwrap();
+        if guard.revision == revision {
+            let at = now();
+            for (market, book) in &fetched_5m {
+                let key = bonding::bond_key(market);
+                if guard.ledger.seen_bond(&key) {
+                    continue;
+                }
+                let (_, poly_cash) = guard.ledger.cash_by_venue();
+                let bonds_locked = guard.ledger.bonds_locked();
+                let spot = spots.get(&market.asset).copied();
+                if let Some(bond) = bonding::find_candidate(
+                    market,
+                    book,
+                    poly_cash,
+                    bonds_locked,
+                    bond_policy,
+                    at,
+                    spot,
+                ) {
+                    let side = if bond.side_yes { "YES" } else { "NO" };
+                    let avg = bond.cost as f64 / (bond.qty as f64 * markets::ONE as f64) * 100.0;
+                    let est = money(bond.est_net());
+                    let secs = bond.secs_left;
+                    let move_str = bond
+                        .spot_move_bps
+                        .map(|m| format!("{:+.2}%", m as f64 / 100.0))
+                        .unwrap_or_else(|| "n/a".into());
+                    let asset_name = bond.asset.clone();
+                    let qty = bond.qty;
+                    if let Err(e) = guard.ledger.open_bond(bond) {
+                        console::warning(&format!("Bond open failed: {e:#}"));
+                    } else {
+                        println!(
+                            "[BOND OPEN] Polymarket US 5m {asset_name} {side} x{qty} @ {avg:.1}c ({secs}s left, move {move_str}) | est net {est} USD"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 fn audit_portfolio(ledger: &paper::Ledger, audit: &mut telemetry::ScanAudit) {
