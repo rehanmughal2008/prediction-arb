@@ -714,7 +714,7 @@ impl Scanner {
             .iter()
             .chain(&self.poly)
             .any(|m| !m.active_at(t));
-        let missing = [markets::Asset::Btc, markets::Asset::Eth].iter().any(|a| {
+        let missing = markets::Asset::ALL.iter().any(|a| {
             !self.kalshi.iter().any(|m| m.asset == *a) || !self.poly.iter().any(|m| m.asset == *a)
         });
         let unknown = self
@@ -761,10 +761,8 @@ impl Scanner {
             .ledger
             .open_trades();
         for t in held {
-            let asset = if t.asset == "BTC" {
-                markets::Asset::Btc
-            } else {
-                markets::Asset::Eth
+            let Some(asset) = markets::Asset::from_name(&t.asset) else {
+                continue;
             };
             let end = t.window_start + 900;
             if now() >= end {
@@ -853,13 +851,14 @@ impl Scanner {
                 .find(|(x, _)| x.venue == m.venue && x.id == m.id && x.active_at(now()))
                 .map(|(_, b)| b)
         };
-        // Exactly four expected venue/asset slots even when catalog discovery fails.
+        // Track all venue/asset slots; scope global liquidity backoff to core BTC/ETH
+        // so thinner altcoin books do not slow down BTC/ETH scan cadence.
         let at = now();
         let mut gaps = 0;
         let mut liquidity_impaired = false;
         let mut all_two_sided = true;
         for venue in [Venue::Kalshi, Venue::Poly] {
-            for asset in [markets::Asset::Btc, markets::Asset::Eth] {
+            for asset in markets::Asset::ALL {
                 let catalog = if venue == Venue::Kalshi {
                     &self.kalshi
                 } else {
@@ -900,8 +899,10 @@ impl Scanner {
                 } else {
                     "BOOK_REJECTED"
                 };
-                liquidity_impaired |= matches!(status, "ONE_SIDED_LIQUIDITY" | "NO_LIQUIDITY");
-                all_two_sided &= status == "USABLE";
+                if asset.is_core() {
+                    liquidity_impaired |= matches!(status, "ONE_SIDED_LIQUIDITY" | "NO_LIQUIDITY");
+                    all_two_sided &= status == "USABLE";
+                }
                 // Catalog recovery targets transport/discovery failures, not ordinary thin markets.
                 if matches!(
                     status,
@@ -1212,7 +1213,7 @@ impl Scanner {
             }
         }
         let cross_status = if self.discovery.is_empty() {
-            "No equal-window BTC/ETH contract candidates".to_owned()
+            "No equal-window 15-minute crypto contract candidates".to_owned()
         } else if self.pairs.is_empty() {
             self.discovery
                 .iter()

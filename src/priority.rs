@@ -73,11 +73,7 @@ impl Candidate {
         match self {
             Self::Entry { pair, .. } => (pair.kalshi.clone(), pair.poly.clone()),
             Self::Exit { trade, .. } => {
-                let asset = if trade.asset == "BTC" {
-                    markets::Asset::Btc
-                } else {
-                    markets::Asset::Eth
-                };
+                let asset = markets::Asset::from_name(&trade.asset).unwrap_or(markets::Asset::Btc);
                 let held = |venue, id: &String| Market {
                     venue,
                     asset,

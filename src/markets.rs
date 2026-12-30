@@ -30,18 +30,50 @@ impl Venue {
 pub enum Asset {
     Btc,
     Eth,
+    Sol,
+    Xrp,
+    Bnb,
 }
 impl Asset {
+    pub const ALL: [Self; 5] = [Self::Btc, Self::Eth, Self::Sol, Self::Xrp, Self::Bnb];
     pub fn name(self) -> &'static str {
         match self {
             Self::Btc => "BTC",
             Self::Eth => "ETH",
+            Self::Sol => "SOL",
+            Self::Xrp => "XRP",
+            Self::Bnb => "BNB",
         }
+    }
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.to_ascii_uppercase().as_str() {
+            "BTC" => Some(Self::Btc),
+            "ETH" => Some(Self::Eth),
+            "SOL" => Some(Self::Sol),
+            "XRP" => Some(Self::Xrp),
+            "BNB" => Some(Self::Bnb),
+            _ => None,
+        }
+    }
+    pub fn is_core(self) -> bool {
+        matches!(self, Self::Btc | Self::Eth)
     }
     fn series(self) -> &'static str {
         match self {
             Self::Btc => "KXBTC15M",
             Self::Eth => "KXETH15M",
+            Self::Sol => "KXSOL15M",
+            Self::Xrp => "KXXRP15M",
+            Self::Bnb => "KXBNB15M",
+        }
+    }
+    fn poly_query(self) -> &'static str {
+        match self {
+            Self::Btc => "BTC Up or Down 15 min",
+            Self::Eth => "ETH Up or Down 15 min",
+            Self::Sol => "SOL Up or Down 15 min",
+            Self::Xrp => "XRP Up or Down 15 min",
+            Self::Bnb => "BNB Up or Down 15 min",
         }
     }
 }
@@ -424,16 +456,7 @@ fn poly_market(x: &Value, now: u64) -> Option<Market> {
     if terms.pointer("/asset/assetClass").and_then(Value::as_str) != Some("ASSET_CLASS_CRYPTO") {
         return None;
     }
-    let asset = match terms
-        .pointer("/asset/symbol")
-        .and_then(Value::as_str)?
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "btc" => Asset::Btc,
-        "eth" => Asset::Eth,
-        _ => return None,
-    };
+    let asset = Asset::from_name(terms.pointer("/asset/symbol").and_then(Value::as_str)?)?;
     let start = crate::utc_seconds(terms.get("windowStart")?.as_str()?)?;
     let end = crate::utc_seconds(terms.get("windowEnd")?.as_str()?)?;
     if end.checked_sub(start) != Some(900)
@@ -486,7 +509,7 @@ fn poly_market(x: &Value, now: u64) -> Option<Market> {
     })
 }
 pub fn scope_counts(markets: &[Market]) -> String {
-    [Asset::Btc, Asset::Eth]
+    Asset::ALL
         .map(|a| {
             format!(
                 "{} 15m={}",
@@ -693,11 +716,7 @@ impl Api {
                 .and_then(Value::as_array)
                 .context("missing Polymarket markets")?;
             out.extend(arr.iter().filter_map(|x| poly_market(x, crate::now())));
-            if arr.len() < 100
-                || [Asset::Btc, Asset::Eth]
-                    .iter()
-                    .all(|a| out.iter().any(|m| m.asset == *a))
-            {
+            if arr.len() < 100 || Asset::ALL.iter().all(|a| out.iter().any(|m| m.asset == *a)) {
                 break;
             }
         }
@@ -725,11 +744,20 @@ impl Api {
         let mut out = vec![];
         let mut notes = vec![];
         if venue == Venue::Kalshi {
-            let (b, e) = tokio::join!(
+            let (btc, eth, sol, xrp, bnb) = tokio::join!(
                 self.kalshi_series(Asset::Btc),
-                self.kalshi_series(Asset::Eth)
+                self.kalshi_series(Asset::Eth),
+                self.kalshi_series(Asset::Sol),
+                self.kalshi_series(Asset::Xrp),
+                self.kalshi_series(Asset::Bnb)
             );
-            for (asset, r) in [(Asset::Btc, b), (Asset::Eth, e)] {
+            for (asset, r) in [
+                (Asset::Btc, btc),
+                (Asset::Eth, eth),
+                (Asset::Sol, sol),
+                (Asset::Xrp, xrp),
+                (Asset::Bnb, bnb),
+            ] {
                 match r {
                     Ok(v) => {
                         notes.push(format!("{} series: {} eligible", asset.name(), v.len()));
@@ -748,11 +776,21 @@ impl Api {
             }
             // Always sample targeted search as a fallback, even when nearby catalog has a slug.
             {
-                let (b, e) = tokio::join!(
-                    self.poly_search("BTC Up or Down 15 min"),
-                    self.poly_search("ETH Up or Down 15 min")
+                let (btc, eth, sol, xrp, bnb) = tokio::join!(
+                    self.poly_search(Asset::Btc.poly_query()),
+                    self.poly_search(Asset::Eth.poly_query()),
+                    self.poly_search(Asset::Sol.poly_query()),
+                    self.poly_search(Asset::Xrp.poly_query()),
+                    self.poly_search(Asset::Bnb.poly_query())
                 );
-                for (q, r) in [("BTC", b), ("ETH", e)] {
+                for (asset, r) in [
+                    (Asset::Btc, btc),
+                    (Asset::Eth, eth),
+                    (Asset::Sol, sol),
+                    (Asset::Xrp, xrp),
+                    (Asset::Bnb, bnb),
+                ] {
+                    let q = asset.name();
                     match r {
                         Ok(v) => {
                             notes.push(format!("{q} targeted search: {}", v.len()));

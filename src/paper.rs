@@ -84,7 +84,7 @@ impl Trade {
     }
     fn validate(&self) -> Result<()> {
         ensure!(
-            matches!(self.asset.as_str(), "BTC" | "ETH")
+            markets::Asset::from_name(&self.asset).is_some()
                 && self.key == format!("{}:{}", self.asset, self.window_start),
             "invalid asset/window key"
         );
