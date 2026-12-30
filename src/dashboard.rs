@@ -170,8 +170,13 @@ fn apply_action(
         c.set_balance(balance)?;
         json!({"ok":true,"paper_balance":c.paper as f64/1_000_000.0,"message":"New simulation started; previous session retained in journal"})
     } else {
+        let value: Value = serde_json::from_str(body)?;
+        ensure!(
+            value["confirm_archive"].as_bool() == Some(true),
+            "Confirm archiving research logs"
+        );
         let (count, archive) = c.archive_history()?;
-        json!({"ok":true,"count":count,"archive":archive,"message":"All CSV history and paper trading orders cleared and archived"})
+        json!({"ok":true,"count":count,"archive":archive,"message":"Research CSV logs archived; paper portfolio and journals preserved"})
     };
     if let Ok(mut state) = live.lock() {
         *state = json!({"status":"Settings updated; awaiting next scan"});

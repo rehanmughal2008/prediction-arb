@@ -1,29 +1,65 @@
-# Prediction Arb V1.6 — BTC and ETH 15-minute only
-Read-only Rust research for Kalshi and Polymarket US. No order submissions, API keys, wallets or deposits. Paper fills and settlement are explicitly modeled, never real.
+# Prediction Arb 2.0 — BTC and ETH 15-minute research
 
-## Start
-Stop any old dashboard with Ctrl+C, then run .\target\release\prediction-arb.exe --dashboard or double-click Start Dashboard.cmd. Local dashboard: http://127.0.0.1:8788.
-Run .\target\release\prediction-arb.exe --diagnose to see available current-window catalogs, valid book depth, matched windows, and target mismatch warnings, without writing CSV.
-Other flags: --once, --watch, --dashboard-only, --demo, --help.
+A local Rust application for **paper trading only** using publicly available Kalshi and Polymarket US market data. No credentials, wallets, deposits, trading endpoints, or real orders. Nothing here establishes that a strategy is profitable.
 
-## Strict scope and cadence
-- Kalshi queries exactly KXBTC15M and KXETH15M public market series, validates market identity, binary/open status and current quarter-hour window.
-- Polymarket US queries a bounded near-term market catalog, with two targeted BTC/ETH 15-minute searches as fallback; requires structured crypto asset symbol BTC or ETH, active/open status, 900-second aligned UTC start/end, directional contract type or explicit up/down question. Nonmatching metadata may be fetched but is never sent to order-book scanning. Missing or unrecognized terms fail closed.
-- One current contract per asset per venue (maximum 4 books), requested in parallel every 5 seconds when available; reuse those snapshots for both cross-market directions, same-book diagnostics and forward rechecks.
-- Refresh catalog every 30 seconds, every 10 seconds if missing assets or price targets, and at rollover/expiry. Slow calls can skip ticks; there is no overlap.
-- Identical BTC/ETH asset, exact UTC window, and equal known USD price target are required for any cross-market model estimate. A candidate with missing or different target displays status only, never hypothetical guaranteed payout or profit. Different price-index sources, averaging conventions, tie treatment, cancellation and settlement rules can produce different results even when windows and targets match. Explicit manual approval with exact saved rule text still required; do not assume approval carries across windows.
-- Quote depth, fixed-point calculations, whole-contract sizing, half-budget-per-venue cross allocation, modeled taker fees and 1 cent per-pair reserve, minimum reviewed net of 2 cents, freshness checks and rechecks remain enabled. Paper simulation is separate from real trading. No real profit is credited.
-- Starting budget is preserved. New CSV files btc-eth-15m-markets.csv and btc-eth-15m-forward.csv isolate this strategy. Old history stays untouched; Clear CSV history archives only these two new files.
-- Titles are visually clipped to fit; hover or keyboard focus shows the full recorded title in a popup; candidate review details retain full contract rules. New CSV rows no longer truncate event/route fields at 250 characters (existing CSV format still replaces commas/newlines with spaces).
+## Launch on Windows
 
-References: https://docs.kalshi.com/api-reference/market/get-markets and https://docs.polymarket.us/api-reference/markets/get-markets and https://docs.polymarket.us/api-reference/search/search. Actual live availability of these contracts and exact metadata must be verified on your connection.
+Stop any older dashboard (Ctrl+C), then run:
 
-- V1.6 separates weighted-average YES and NO prices per contract from total combined cost, fees, reserve and estimated net. Both live directions and existing CSV history use the same breakdown; CSV schema and safeguards are unchanged.
+    cargo build --release --locked
+    .\target\release\prediction-arb.exe --dashboard
 
-## Paper simulation (V1.7)
-- The first launch uses the previously saved simulation budget (default $10). Set a new starting balance using Start new simulation and confirm. This resets the active model session, including any open paper positions; prior events remain in the journal.
-- A fresh, manually reviewed cross-venue match must pass existing target, window, direction, depth, timing, fees and reserve checks. Estimated net must be at least $0.02. Paper sizing is recomputed using available virtual cash. One trade per BTC or ETH window per session prevents repeated fills of the same quote. No same-venue or unreviewed estimates are executed.
-- The model assumes both quoted legs fill simultaneously. The modeled acquisition, fees and reserve are deducted from available cash and held as position book value; no unrealized gain is counted. At window end + 60 seconds, the model assumes complementary settlement, credits $1 per pair, and counts net after all modeled costs. Actual settlement, fill probability, partial fills, platform-specific funding, and transfers are not verified or simulated; the pooled cash model may overstate returns.
-- Balance = free cash + locked cost basis. Profit = balance minus starting balance; return = profit / starting balance * 100. Charts show book value and cumulative settled modeled return, not mark-to-market or real P&L.
-- paper-trades.jsonl is a local append-only journal of resets, opens and modeled settlements. It is exclusive-locked by the running scanner and replayed at startup; corrupted records stop the simulation. Clear CSV history archives research logs only, not the paper journal. --dashboard-only displays saved state without starting scans or settling trades; resumed scanning processes due positions. PRED_INPUT_USD applies only when creating a new journal. Do not run two versions simultaneously.
-- Manual approvals remain contract-specific; if no eligible reviewed pairs exist, trades and returns will remain at zero. Do not select unverified matches merely to cause trades.
+Alternatively double-click Start Dashboard.cmd after building. The dashboard listens only on http://127.0.0.1:8788.
+
+- --dashboard: scanner and dashboard (also the default with no arguments).
+- --dashboard-only: display saved simulation without fetching books or settling positions.
+- --diagnose: read-only live API/catalog/book checks, without creating research or paper logs.
+- --once: a single research scan; no paper fill without a prior confirming scan.
+- --watch: scanner without dashboard.
+- --demo: synthetic math demonstration only.
+- --help: command list.
+
+## Scope and market review
+
+- BTC and ETH current UTC-aligned 15-minute directional markets only, up to four books. Kalshi uses KXBTC15M and KXETH15M; Polymarket US uses a bounded catalog and targeted fallback searches.
+- Exact asset, window and known equal USD price target are required before comparing routes. Matching targets alone do NOT prove equivalent settlement. Missing/mismatched data fails closed.
+- Catalog refreshes on expiration and every 30 seconds (10 when assets/targets are missing). Books are requested concurrently with a 5-second target interval, skipped ticks instead of overlapping requests, 2-second local age limit, 750-ms inter-venue skew and Polymarket server-time check.
+- Unreviewed matches are **research diagnostics only**, never paper positions. To authorize a pair, inspect the full rules, price index, averaging period, ties, cancellation, payout and applicable fee terms; then populate the exact approval example shown in the dashboard. approved-pairs.json compares the full IDs, rules and closing times.
+- Reusable template approvals must explicitly have schema_version: 2 and exact kalshi_template/poly_template text, from the dashboard or --diagnose. Only the machine-generated window/target metadata is normalized; every numeric settlement term in the underlying rules remains unchanged. Older hash-based templates are preserved in approved-templates.json but ignored until reviewed and replaced with v2 entries. No prior approval is assumed valid.
+- Paper entries require a reviewed match, two successive fresh observations of the same route and quantity (within 15 seconds), remaining window time of at least 60 seconds, adequate depth, and minimum $0.02 total net after modeled fees/reserve. The second quote must independently satisfy all entry checks, including venue cash. A paper fill is an assumption, not a real or guaranteed fill.
+- The fee calculation uses fixed-point USD microdollars, whole-contract depth, modeled taker fees, and $0.01 per pair safety reserve charged as a conservative simulated cost. Verify fee schedules and approved venue multipliers before trusting estimates. No rebates or actual fees are claimed.
+- Research direction comparisons use a hypothetical half-budget-per-venue allocation; actual paper entries use each venue's independently tracked available cash.
+
+## Paper portfolio v2
+
+The first launch creates paper-trades-v2.jsonl with the previously saved starting budget (default $10) split equally between the two virtual exchanges. The original paper-trades.jsonl remains untouched: its older positions and assumed gains are excluded from the v2 results because they cannot be verified.
+
+- Each exchange has separate available cash. A position locks acquisition cost, fees and reserve independently for each venue; no virtual transfers, deposits or automatic rebalancing.
+- Only one entry per asset/window/session. Positions stay locked until BOTH venues return verified binary settlement results. The engine queries Kalshi market details and Polymarket US's documented market metadata and settlement endpoint. It rejects wrong IDs, non-final or non-binary results; unsupported, cancelled, missing and ambiguous outcomes remain pending indefinitely. There is no timed or assumed-payout fallback.
+- A winning leg credits $1 per contract to its own venue. Both legs can lose or win if outcomes differ. The reported portfolio P&L reflects venue outcomes applied to **hypothetical** fills and modeled fees, not actual trading performance.
+- Open positions use fresh complementary bids and estimated exit fees for displayed liquidation P&L. Stale or insufficient depth is unavailable; no automatic exit or partial fill is simulated. Total balance is book cost plus cash, not liquidation value.
+- Entry estimates, pending settlement and realized simulated outcomes are shown separately. Win/loss and settled return use only confirmed venue-outcome records. A losing or unresolved position is not replaced with a winning assumption.
+- The v2 ledger uses exclusive file locking, strictly validated append-only records, durable writes, and deterministic replay. Start new simulation requires explicit UI confirmation, resets virtual balances and open positions, and keeps prior records in the journal. Do not run multiple versions simultaneously.
+- PRED_INPUT_USD sets a new journal starting balance only. PRED_AUTO_PAPER=0 pauses new paper entries while continuing research and result lookup. PRED_MIN_SECS_BEFORE_CLOSE sets a more conservative minimum (at least 60 seconds).
+
+## Data and controls
+
+btc-eth-15m-markets.csv stores quote estimates, including unreviewed diagnostics. btc-eth-15m-forward.csv stores quote-survival research. btc-eth-15m-prices.csv stores top-of-book prices (chart breaks at market rollover and gaps). Archive research CSVs moves only these three logs to a dated history directory, leaving the portfolio, both paper journals and older research CSVs intact.
+
+The live dashboard refreshes every 2 seconds and includes per-contract prices, depth-adjusted estimates, independent venue balances, pending settlement and paper-trade history.
+
+## Verification
+
+    cargo fmt --check
+    cargo test --locked
+    cargo build --release --locked
+
+Unit tests cover strict market filters, depth/fees, book identity, approval templates with numerical rule changes, settlement identity/finality, per-venue funding, stale marks, replay and history-archive isolation. Public data endpoints are subject to provider changes; use --diagnose before trusting current feeds. The simulation still cannot model actual execution, partial fills, queue priority, price impact, outages or transfer limitations.
+
+Official API references:
+- https://docs.kalshi.com/api-reference/market/get-market
+- https://docs.kalshi.com/api-reference/market/get-markets
+- https://docs.polymarket.us/api-reference/markets/get-market-by-slug
+- https://docs.polymarket.us/api-reference/markets/get-market-settlement
+- https://docs.polymarket.us/api-reference/markets/get-market-book
+

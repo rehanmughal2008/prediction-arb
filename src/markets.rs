@@ -110,7 +110,7 @@ fn text(v: &Value, keys: &[&str]) -> String {
         .unwrap_or("")
         .to_owned()
 }
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 250
         && id
@@ -212,7 +212,7 @@ pub struct Catalog {
     pub markets: Vec<Market>,
     pub summary: String,
 }
-fn utc_format(secs: u64) -> String {
+pub fn utc_format(secs: u64) -> String {
     let mut days = secs / 86400;
     let rem = secs % 86400;
     let mut y = 1970u64;
@@ -444,7 +444,7 @@ impl Api {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .redirect(reqwest::redirect::Policy::none())
-                .user_agent("PredictionArbResearch/1.5")
+                .user_agent("PredictionArbResearch/2.0")
                 .build()?,
         })
     }
@@ -625,53 +625,75 @@ impl Api {
         if !valid_id(id) {
             return None;
         }
-        let url = if venue == Venue::Kalshi {
-            format!("{K}/markets/{id}")
-        } else {
-            format!("{P}/markets/slug/{id}")
-        };
-        let v = self.get(&url).await.ok()?;
-        let m = v.get("market").unwrap_or(&v);
-        if venue == Venue::Kalshi {
-            match m
-                .get("result")
-                .and_then(Value::as_str)
-                .map(str::to_ascii_lowercase)
-                .as_deref()
-            {
-                Some("yes") => Some(true),
-                Some("no") => Some(false),
-                _ => None,
+        match venue {
+            Venue::Kalshi => {
+                let v = self.get(&format!("{K}/markets/{id}")).await.ok()?;
+                parse_kalshi_settlement(&v, id)
             }
-        } else {
-            for key in ["settlementOutcome", "winningOutcome", "outcome", "result"] {
-                if let Some(s) = m.get(key).and_then(Value::as_str) {
-                    match s.to_ascii_lowercase().as_str() {
-                        "yes" | "up" | "long" => return Some(true),
-                        "no" | "down" | "short" => return Some(false),
-                        _ => {}
-                    }
-                }
+            Venue::Poly => {
+                // The documented market metadata endpoint is singular /market/slug.
+                let metadata_url = format!("{P}/market/slug/{id}");
+                let price_url = format!("{P}/markets/{id}/settlement");
+                let (metadata, price) = tokio::join!(self.get(&metadata_url), self.get(&price_url));
+                parse_poly_settlement(&metadata.ok()?, &price.ok()?, id)
             }
-            None
         }
     }
 }
-pub fn exit_proceeds(opp_levels: &[Level], q: u64) -> Option<u64> {
-    let mut rem = q;
-    let mut buy_opp_cost = 0u64;
-    for l in opp_levels {
-        let take = rem.min(l.qty);
-        if take == 0 {
-            continue;
-        }
-        buy_opp_cost = buy_opp_cost.checked_add(l.price.checked_mul(take)?)?;
-        rem -= take;
-        if rem == 0 {
-            return q.checked_mul(ONE)?.checked_sub(buy_opp_cost);
-        }
+fn binary_price(v: &Value) -> Option<bool> {
+    // Require an exact decimal 0 or 1. Never round a fractional/cancelled payout.
+    let s = v
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| v.is_number().then(|| v.to_string()))?;
+    let (whole, fraction) = s.split_once('.').unwrap_or((&s, ""));
+    if !fraction.bytes().all(|b| b == b'0') {
+        return None;
     }
-    None
+    match whole {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+fn parse_kalshi_settlement(v: &Value, id: &str) -> Option<bool> {
+    let m = v.get("market")?;
+    if m["ticker"].as_str() != Some(id)
+        || m["market_type"].as_str() != Some("binary")
+        || !matches!(m["status"].as_str(), Some("finalized" | "settled"))
+    {
+        return None;
+    }
+    let result = match m["result"].as_str()? {
+        "yes" => true,
+        "no" => false,
+        _ => return None,
+    };
+    if binary_price(&m["settlement_value_dollars"])? != result {
+        return None;
+    }
+    Some(result)
+}
+fn parse_poly_settlement(metadata: &Value, price: &Value, id: &str) -> Option<bool> {
+    let m = metadata.get("market")?;
+    if m["slug"].as_str() != Some(id)
+        || m["closed"].as_bool() != Some(true)
+        || price["slug"].as_str() != Some(id)
+    {
+        return None;
+    }
+    binary_price(&price["settlement"])
+}
+pub fn exit_proceeds(opp_levels: &[Level], q: u64, venue: Venue, kmult: u64) -> Option<i128> {
+    // Selling a long at the complementary bid costs the same modeled fee
+    // as buying the opposite ask, since p*(1-p) is symmetric.
+    let (cost, fee) = leg(
+        opp_levels,
+        q,
+        venue.coefficient(),
+        if venue == Venue::Kalshi { kmult } else { 1000 },
+    )?;
+    Some(i128::from(q.checked_mul(ONE)?) - i128::from(cost) - i128::from(fee))
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Estimate {
@@ -679,6 +701,8 @@ pub struct Estimate {
     pub yes_cost: u64,
     pub no_cost: u64,
     pub fees: u64,
+    pub yes_fee: u64,
+    pub no_fee: u64,
     pub buffer: u64,
     pub net: i128,
 }
@@ -703,8 +727,8 @@ fn leg(levels: &[Level], q: u64, coef: u64, mult: u64) -> Option<(u64, u64)> {
         fee_num = fee_num.checked_add(num)?;
         rem -= take;
         if rem == 0 {
-            let fee = ceil(fee_num, ONE as u128 * ONE as u128 * 1000 * 10_000)?
-                .checked_mul(10_000)?;
+            let fee =
+                ceil(fee_num, ONE as u128 * ONE as u128 * 1000 * 10_000)?.checked_mul(10_000)?;
             return Some((cost, fee));
         }
     }
@@ -718,6 +742,25 @@ pub fn optimize(
     kmult: u64,
     budget: u64,
     buffer_per_pair: u64,
+) -> Option<Estimate> {
+    let (cap1, cap2) = if v1 != v2 {
+        (budget / 2, budget - budget / 2)
+    } else {
+        (budget, budget)
+    };
+    optimize_with_caps(yes, no, v1, v2, kmult, budget, buffer_per_pair, cap1, cap2)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_with_caps(
+    yes: &[Level],
+    no: &[Level],
+    v1: Venue,
+    v2: Venue,
+    kmult: u64,
+    budget: u64,
+    buffer_per_pair: u64,
+    cap1: u64,
+    cap2: u64,
 ) -> Option<Estimate> {
     let mut best: Option<Estimate> = None;
     let cross = v1 != v2;
@@ -745,9 +788,7 @@ pub fn optimize(
         let reserve = q.checked_mul(buffer_per_pair)?;
         let total = y.checked_add(n)?.checked_add(fees)?.checked_add(reserve)?;
         if total > budget
-            || cross
-                && (y + yf + reserve / 2 > budget / 2
-                    || n + nf + reserve - reserve / 2 > budget - budget / 2)
+            || cross && (y + yf + reserve / 2 > cap1 || n + nf + reserve - reserve / 2 > cap2)
         {
             break;
         }
@@ -757,6 +798,8 @@ pub fn optimize(
             yes_cost: y,
             no_cost: n,
             fees,
+            yes_fee: yf,
+            no_fee: nf,
             buffer: reserve,
             net,
         };
@@ -775,6 +818,37 @@ pub fn estimate_exact(
     budget: u64,
     buffer_per_pair: u64,
     q: u64,
+) -> Option<Estimate> {
+    let (cap1, cap2) = if v1 != v2 {
+        (budget / 2, budget - budget / 2)
+    } else {
+        (budget, budget)
+    };
+    estimate_exact_with_caps(
+        yes,
+        no,
+        v1,
+        v2,
+        kmult,
+        budget,
+        buffer_per_pair,
+        q,
+        cap1,
+        cap2,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_exact_with_caps(
+    yes: &[Level],
+    no: &[Level],
+    v1: Venue,
+    v2: Venue,
+    kmult: u64,
+    budget: u64,
+    buffer_per_pair: u64,
+    q: u64,
+    cap1: u64,
+    cap2: u64,
 ) -> Option<Estimate> {
     if q == 0 || q > 1000 {
         return None;
@@ -795,9 +869,7 @@ pub fn estimate_exact(
     let reserve = q.checked_mul(buffer_per_pair)?;
     let total = y.checked_add(n)?.checked_add(fees)?.checked_add(reserve)?;
     if total > budget
-        || v1 != v2
-            && (y + yf + reserve / 2 > budget / 2
-                || n + nf + reserve - reserve / 2 > budget - budget / 2)
+        || v1 != v2 && (y + yf + reserve / 2 > cap1 || n + nf + reserve - reserve / 2 > cap2)
     {
         return None;
     }
@@ -806,6 +878,8 @@ pub fn estimate_exact(
         yes_cost: y,
         no_cost: n,
         fees,
+        yes_fee: yf,
+        no_fee: nf,
         buffer: reserve,
         net: i128::from(q * ONE) - i128::from(total),
     })
@@ -906,6 +980,59 @@ mod tests {
         assert!(e.qty <= 4);
         assert!(e.yes_cost + e.no_cost + e.fees + e.buffer <= 10 * ONE);
         assert!(e.net > 0);
+    }
+    #[test]
+    fn settlement_requires_identity_finality_and_exact_binary_payout() {
+        let mut k = json!({"market":{"ticker":"K","market_type":"binary","status":"finalized","result":"yes","settlement_value_dollars":"1.0000"}});
+        assert_eq!(parse_kalshi_settlement(&k, "K"), Some(true));
+        assert_eq!(parse_kalshi_settlement(&k, "X"), None);
+        k["market"]["status"] = json!("closed");
+        assert_eq!(parse_kalshi_settlement(&k, "K"), None);
+        let mut p = json!({"market":{"slug":"p","closed":true}});
+        assert_eq!(
+            parse_poly_settlement(&p, &json!({"slug":"p","settlement":0}), "p"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_poly_settlement(&p, &json!({"slug":"p","settlement":0.5}), "p"),
+            None
+        );
+        assert_eq!(
+            parse_poly_settlement(&p, &json!({"slug":"other","settlement":1}), "p"),
+            None
+        );
+        p["market"]["closed"] = json!(false);
+        assert_eq!(
+            parse_poly_settlement(&p, &json!({"slug":"p","settlement":1}), "p"),
+            None
+        );
+    }
+    #[test]
+    fn asymmetric_funding_and_exit_fees() {
+        let a = [Level {
+            price: 200_000,
+            qty: 100,
+        }];
+        let b = [Level {
+            price: 650_000,
+            qty: 100,
+        }];
+        let e = optimize_with_caps(
+            &a,
+            &b,
+            Venue::Kalshi,
+            Venue::Poly,
+            1000,
+            10 * ONE,
+            10_000,
+            1 * ONE,
+            9 * ONE,
+        )
+        .unwrap();
+        assert!(e.yes_cost + e.yes_fee + e.buffer / 2 <= ONE);
+        assert!(e.no_cost + e.no_fee + e.buffer - e.buffer / 2 <= 9 * ONE);
+        assert!(exit_proceeds(&a, 1, Venue::Kalshi, 1000).unwrap() < 800_000);
+        assert_eq!(exit_proceeds(&a, 101, Venue::Kalshi, 1000), None);
     }
     #[test]
     fn rounds_fee_once_per_leg_across_levels() {

@@ -1,4 +1,4 @@
-use crate::markets::{Estimate, ONE};
+use crate::markets::{self, Estimate, ONE};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -8,9 +8,10 @@ use std::{
     path::Path,
 };
 
-const FILE: &str = "paper-trades.jsonl";
+pub const FILE: &str = "paper-trades-v2.jsonl";
 const MIN_NET: i128 = 20_000;
 const SETTLEMENT_DELAY: u64 = 60;
+const MARK_TTL: u64 = 7;
 
 #[derive(Clone, Debug)]
 pub struct Trade {
@@ -21,19 +22,80 @@ pub struct Trade {
     pub poly_id: String,
     pub kalshi_side_yes: bool,
     pub poly_side_yes: bool,
+    pub kmult: u64,
     pub opened: u64,
+    pub window_start: u64,
     pub matures: u64,
     pub qty: u64,
-    pub cost: u64,
-    pub fees: u64,
-    pub reserve: u64,
+    pub kalshi_cost: u64,
+    pub poly_cost: u64,
+    pub kalshi_fee: u64,
+    pub poly_fee: u64,
+    pub kalshi_reserve: u64,
+    pub poly_reserve: u64,
 }
 impl Trade {
+    fn kalshi_total(&self) -> u64 {
+        self.kalshi_cost + self.kalshi_fee + self.kalshi_reserve
+    }
+    fn poly_total(&self) -> u64 {
+        self.poly_cost + self.poly_fee + self.poly_reserve
+    }
     pub fn total(&self) -> u64 {
-        self.cost + self.fees + self.reserve
+        self.kalshi_total() + self.poly_total()
     }
     pub fn payout(&self) -> u64 {
         self.qty * ONE
+    }
+    fn cost(&self) -> u64 {
+        self.kalshi_cost + self.poly_cost
+    }
+    fn fees(&self) -> u64 {
+        self.kalshi_fee + self.poly_fee
+    }
+    fn reserve(&self) -> u64 {
+        self.kalshi_reserve + self.poly_reserve
+    }
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(self.asset.as_str(), "BTC" | "ETH")
+                && self.key == format!("{}:{}", self.asset, self.window_start),
+            "invalid asset/window key"
+        );
+        ensure!(
+            markets::valid_id(&self.kalshi_id)
+                && markets::valid_id(&self.poly_id)
+                && !self.route.contains("UNVERIFIED")
+                && self.kmult > 0
+                && self.kmult <= 10_000,
+            "unreviewed or invalid trade identity"
+        );
+        ensure!(
+            self.window_start % 900 == 0
+                && self.window_start <= self.opened
+                && self.opened < self.window_start.saturating_add(900)
+                && self.matures == self.window_start.saturating_add(900 + SETTLEMENT_DELAY),
+            "invalid paper maturity"
+        );
+        ensure!(
+            (1..=1000).contains(&self.qty)
+                && [
+                    self.kalshi_cost,
+                    self.poly_cost,
+                    self.kalshi_fee,
+                    self.poly_fee,
+                    self.kalshi_reserve,
+                    self.poly_reserve
+                ]
+                .iter()
+                .all(|x| *x <= 1000 * ONE),
+            "invalid trade amounts"
+        );
+        ensure!(
+            i128::from(self.payout()) - i128::from(self.total()) >= MIN_NET,
+            "nonprofitable estimate"
+        );
+        Ok(())
     }
 }
 #[derive(Clone, Debug)]
@@ -48,8 +110,8 @@ enum Event {
     Settle {
         key: String,
         time: u64,
-        actual_payout: Option<u64>,
-        source: String,
+        kalshi_yes: bool,
+        poly_yes: bool,
     },
 }
 impl Event {
@@ -58,47 +120,35 @@ impl Event {
             Self::Reset { time, starting } => {
                 json!({"kind":"reset","time":time,"starting":starting})
             }
-            Self::Open { trade: t } => {
-                json!({
-                    "kind":"open",
-                    "trade":{
-                        "key":t.key,
-                        "asset":t.asset,
-                        "route":t.route,
-                        "kalshi_id":t.kalshi_id,
-                        "poly_id":t.poly_id,
-                        "kalshi_side_yes":t.kalshi_side_yes,
-                        "poly_side_yes":t.poly_side_yes,
-                        "opened":t.opened,
-                        "matures":t.matures,
-                        "qty":t.qty,
-                        "cost":t.cost,
-                        "fees":t.fees,
-                        "reserve":t.reserve
-                    }
-                })
-            }
+            Self::Open { trade: t } => json!({"kind":"open","trade":{
+                "key":t.key,"asset":t.asset,"route":t.route,"kalshi_id":t.kalshi_id,"poly_id":t.poly_id,
+                "kalshi_side_yes":t.kalshi_side_yes,"poly_side_yes":t.poly_side_yes,"kmult":t.kmult,"opened":t.opened,
+                "window_start":t.window_start,"matures":t.matures,"qty":t.qty,"kalshi_cost":t.kalshi_cost,"poly_cost":t.poly_cost,
+                "kalshi_fee":t.kalshi_fee,"poly_fee":t.poly_fee,"kalshi_reserve":t.kalshi_reserve,"poly_reserve":t.poly_reserve
+            }}),
             Self::Settle {
                 key,
                 time,
-                actual_payout,
-                source,
+                kalshi_yes,
+                poly_yes,
             } => {
-                json!({"kind":"settle","key":key,"time":time,"actual_payout":actual_payout,"source":source})
+                json!({"kind":"settle","key":key,"time":time,"kalshi_yes":kalshi_yes,"poly_yes":poly_yes})
             }
         }
     }
     fn from_json(v: Value) -> Result<Self> {
         fn n(v: &Value, k: &str) -> Result<u64> {
-            v.get(k)
-                .and_then(Value::as_u64)
-                .with_context(|| format!("missing or invalid paper field {k}"))
+            v[k].as_u64()
+                .with_context(|| format!("invalid journal field {k}"))
         }
         fn s(v: &Value, k: &str) -> Result<String> {
-            v.get(k)
-                .and_then(Value::as_str)
+            v[k].as_str()
                 .map(str::to_owned)
-                .with_context(|| format!("missing or invalid paper field {k}"))
+                .with_context(|| format!("invalid journal field {k}"))
+        }
+        fn b(v: &Value, k: &str) -> Result<bool> {
+            v[k].as_bool()
+                .with_context(|| format!("invalid journal field {k}"))
         }
         match v["kind"].as_str() {
             Some("reset") => Ok(Self::Reset {
@@ -112,44 +162,31 @@ impl Event {
                         key: s(t, "key")?,
                         asset: s(t, "asset")?,
                         route: s(t, "route")?,
-                        kalshi_id: t
-                            .get("kalshi_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        poly_id: t
-                            .get("poly_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        kalshi_side_yes: t
-                            .get("kalshi_side_yes")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true),
-                        poly_side_yes: t
-                            .get("poly_side_yes")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false),
+                        kalshi_id: s(t, "kalshi_id")?,
+                        poly_id: s(t, "poly_id")?,
+                        kalshi_side_yes: b(t, "kalshi_side_yes")?,
+                        poly_side_yes: b(t, "poly_side_yes")?,
+                        kmult: n(t, "kmult")?,
                         opened: n(t, "opened")?,
+                        window_start: n(t, "window_start")?,
                         matures: n(t, "matures")?,
                         qty: n(t, "qty")?,
-                        cost: n(t, "cost")?,
-                        fees: n(t, "fees")?,
-                        reserve: n(t, "reserve")?,
+                        kalshi_cost: n(t, "kalshi_cost")?,
+                        poly_cost: n(t, "poly_cost")?,
+                        kalshi_fee: n(t, "kalshi_fee")?,
+                        poly_fee: n(t, "poly_fee")?,
+                        kalshi_reserve: n(t, "kalshi_reserve")?,
+                        poly_reserve: n(t, "poly_reserve")?,
                     },
                 })
             }
             Some("settle") => Ok(Self::Settle {
                 key: s(&v, "key")?,
                 time: n(&v, "time")?,
-                actual_payout: v.get("actual_payout").and_then(Value::as_u64),
-                source: v
-                    .get("source")
-                    .and_then(Value::as_str)
-                    .unwrap_or("MODEL_ASSUMED")
-                    .to_owned(),
+                kalshi_yes: b(&v, "kalshi_yes")?,
+                poly_yes: b(&v, "poly_yes")?,
             }),
-            _ => anyhow::bail!("unknown paper ledger record"),
+            _ => anyhow::bail!("unknown v2 journal event"),
         }
     }
 }
@@ -157,13 +194,14 @@ impl Event {
 struct SettledTrade {
     trade: Trade,
     closed: u64,
-    payout: u64,
-    source: String,
+    kalshi_payout: u64,
+    poly_payout: u64,
 }
 #[derive(Clone, Default)]
 struct State {
     starting: u64,
-    cash: u64,
+    kalshi_cash: u64,
+    poly_cash: u64,
     open: Vec<Trade>,
     settled: Vec<SettledTrade>,
     history: Vec<(u64, u64)>,
@@ -172,80 +210,81 @@ impl State {
     fn locked(&self) -> u64 {
         self.open.iter().map(Trade::total).sum()
     }
+    fn cash(&self) -> u64 {
+        self.kalshi_cash + self.poly_cash
+    }
     fn equity(&self) -> u64 {
-        self.cash + self.locked()
+        self.cash() + self.locked()
     }
     fn seen(&self, key: &str) -> bool {
-        self.open.iter().any(|t| t.key == key)
-            || self.settled.iter().any(|s| s.trade.key == key)
+        self.open.iter().any(|t| t.key == key) || self.settled.iter().any(|s| s.trade.key == key)
     }
     fn apply(&mut self, event: &Event) -> Result<()> {
         match event {
             Event::Reset { time, starting } => {
                 ensure!(
                     (ONE..=100_000 * ONE).contains(starting),
-                    "invalid starting paper balance"
+                    "invalid starting balance"
                 );
                 *self = Self {
                     starting: *starting,
-                    cash: *starting,
+                    kalshi_cash: starting / 2,
+                    poly_cash: starting - starting / 2,
                     history: vec![(*time, *starting)],
                     ..Default::default()
                 };
             }
             Event::Open { trade: t } => {
+                t.validate()?;
                 ensure!(
                     self.starting > 0 && !self.seen(&t.key),
-                    "duplicate or uninitialized paper trade"
+                    "duplicate or uninitialized trade"
                 );
                 ensure!(
-                    t.qty > 0
-                        && t.qty <= 1000
-                        && t.cost <= 1000 * ONE
-                        && t.fees <= 1000 * ONE
-                        && t.reserve <= 1000 * ONE,
-                    "invalid paper trade amounts"
+                    t.kalshi_total() <= self.kalshi_cash && t.poly_total() <= self.poly_cash,
+                    "insufficient per-venue funds"
                 );
-                ensure!(
-                    t.total() <= self.cash
-                        && i128::from(t.payout()) - i128::from(t.total()) >= MIN_NET,
-                    "insufficient cash or nonprofitable paper trade"
-                );
-                ensure!(t.matures > t.opened, "invalid paper maturity");
-                self.cash -= t.total();
+                self.kalshi_cash -= t.kalshi_total();
+                self.poly_cash -= t.poly_total();
                 self.open.push(t.clone());
                 self.history.push((t.opened, self.equity()));
             }
             Event::Settle {
                 key,
                 time,
-                actual_payout,
-                source,
+                kalshi_yes,
+                poly_yes,
             } => {
                 let i = self
                     .open
                     .iter()
                     .position(|t| &t.key == key)
                     .context("paper position absent")?;
-                ensure!(
-                    *time >= self.open[i].matures,
-                    "paper settlement before maturity"
-                );
+                ensure!(*time >= self.open[i].matures, "settlement before maturity");
                 let t = self.open.remove(i);
-                let payout = actual_payout.unwrap_or_else(|| t.payout());
-                ensure!(
-                    payout <= t.qty.saturating_mul(2 * ONE),
-                    "invalid settlement payout"
-                );
-                self.cash = self
-                    .cash
-                    .checked_add(payout)
-                    .context("paper cash overflow")?;
+                let kp = if t.kalshi_side_yes == *kalshi_yes {
+                    t.payout()
+                } else {
+                    0
+                };
+                let pp = if t.poly_side_yes == *poly_yes {
+                    t.payout()
+                } else {
+                    0
+                };
+                self.kalshi_cash = self
+                    .kalshi_cash
+                    .checked_add(kp)
+                    .context("Kalshi cash overflow")?;
+                self.poly_cash = self
+                    .poly_cash
+                    .checked_add(pp)
+                    .context("Polymarket cash overflow")?;
                 self.settled.push(SettledTrade {
                     trade: t,
                     closed: *time,
-                    payout,
-                    source: source.clone(),
+                    kalshi_payout: kp,
+                    poly_payout: pp,
                 });
                 self.history.push((*time, self.equity()));
             }
@@ -256,8 +295,9 @@ impl State {
 pub struct Ledger {
     file: File,
     state: State,
-    live_marks: HashMap<String, i128>,
+    live_marks: HashMap<String, (u64, i128)>,
     faulted: bool,
+    legacy_present: bool,
 }
 impl Ledger {
     pub fn load(root: &Path, starting: u64, time: u64) -> Result<Self> {
@@ -265,13 +305,14 @@ impl Ledger {
         if let Ok(meta) = fs::symlink_metadata(&path) {
             ensure!(
                 meta.file_type().is_file(),
-                "paper ledger is not a regular file"
+                "paper ledger not a regular file"
             );
         }
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path)?;
         file.try_lock()
             .context("paper ledger already open; stop the other scanner")?;
@@ -282,23 +323,23 @@ impl Ledger {
             state: State::default(),
             live_marks: HashMap::new(),
             faulted: false,
+            legacy_present: root.join("paper-trades.jsonl").is_file(),
         };
         if data.is_empty() {
             ledger.reset(starting, time)?;
         } else {
             ensure!(
                 data.ends_with('\n'),
-                "paper ledger incomplete; inspect before restarting"
+                "incomplete journal; inspect before restarting"
             );
             for line in data.lines() {
-                let event: Event = Event::from_json(
-                    serde_json::from_str(line).context("invalid paper ledger record")?,
-                )?;
-                ledger.state.apply(&event)?;
+                ledger.state.apply(&Event::from_json(
+                    serde_json::from_str::<Value>(line).context("invalid v2 journal")?,
+                )?)?;
             }
             ensure!(
                 ledger.state.starting > 0,
-                "paper ledger has no starting balance"
+                "journal missing starting balance"
             );
         }
         Ok(ledger)
@@ -306,7 +347,7 @@ impl Ledger {
     fn commit(&mut self, event: Event) -> Result<()> {
         ensure!(
             !self.faulted,
-            "paper ledger write failed; restart after inspecting file"
+            "paper ledger write failed; restart after inspecting"
         );
         let mut next = self.state.clone();
         next.apply(&event)?;
@@ -326,23 +367,9 @@ impl Ledger {
         Ok(())
     }
     pub fn reset(&mut self, starting: u64, time: u64) -> Result<()> {
+        self.commit(Event::Reset { starting, time })?;
         self.live_marks.clear();
-        self.commit(Event::Reset { starting, time })
-    }
-    pub fn clear_and_archive(&mut self, archive_dir: &Path, starting: u64, time: u64) -> Result<()> {
-        let mut data = Vec::new();
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.read_to_end(&mut data)?;
-        if !data.is_empty() {
-            fs::write(archive_dir.join(FILE), &data)?;
-        }
-        self.file.set_len(0)?;
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.sync_data()?;
-        self.state = State::default();
-        self.live_marks.clear();
-        self.faulted = false;
-        self.commit(Event::Reset { starting, time })
+        Ok(())
     }
     pub fn starting(&self) -> u64 {
         self.state.starting
@@ -351,7 +378,10 @@ impl Ledger {
         self.state.equity()
     }
     pub fn cash(&self) -> u64 {
-        self.state.cash
+        self.state.cash()
+    }
+    pub fn cash_by_venue(&self) -> (u64, u64) {
+        (self.state.kalshi_cash, self.state.poly_cash)
     }
     pub fn seen(&self, key: &str) -> bool {
         self.state.seen(key)
@@ -367,8 +397,11 @@ impl Ledger {
             .cloned()
             .collect()
     }
+    pub fn clear_marks(&mut self) {
+        self.live_marks.clear();
+    }
     pub fn update_mark(&mut self, key: String, mark_net: i128) {
-        self.live_marks.insert(key, mark_net);
+        self.live_marks.insert(key, (crate::now(), mark_net));
     }
     #[allow(clippy::too_many_arguments)]
     pub fn open(
@@ -380,13 +413,22 @@ impl Ledger {
         poly_id: String,
         kalshi_side_yes: bool,
         poly_side_yes: bool,
+        kmult: u64,
         opened: u64,
         window_end: u64,
         e: Estimate,
+        reverse: bool,
     ) -> Result<bool> {
         if self.seen(&key) || e.net < MIN_NET || opened >= window_end {
             return Ok(false);
         }
+        let first = (e.yes_cost, e.yes_fee, e.buffer / 2);
+        let second = (e.no_cost, e.no_fee, e.buffer - e.buffer / 2);
+        let (k, p) = if reverse {
+            (second, first)
+        } else {
+            (first, second)
+        };
         let trade = Trade {
             key,
             asset,
@@ -395,14 +437,21 @@ impl Ledger {
             poly_id,
             kalshi_side_yes,
             poly_side_yes,
+            kmult,
             opened,
+            window_start: window_end.checked_sub(900).context("window underflow")?,
             matures: window_end.saturating_add(SETTLEMENT_DELAY),
             qty: e.qty,
-            cost: e.yes_cost + e.no_cost,
-            fees: e.fees,
-            reserve: e.buffer,
+            kalshi_cost: k.0,
+            poly_cost: p.0,
+            kalshi_fee: k.1,
+            poly_fee: p.1,
+            kalshi_reserve: k.2,
+            poly_reserve: p.2,
         };
-        if trade.total() > self.cash() {
+        if trade.kalshi_total() > self.state.kalshi_cash
+            || trade.poly_total() > self.state.poly_cash
+        {
             return Ok(false);
         }
         self.commit(Event::Open { trade })?;
@@ -412,30 +461,16 @@ impl Ledger {
         &mut self,
         key: &str,
         time: u64,
-        actual_payout: Option<u64>,
-        source: &str,
+        kalshi_yes: bool,
+        poly_yes: bool,
     ) -> Result<()> {
         self.commit(Event::Settle {
             key: key.to_owned(),
             time,
-            actual_payout,
-            source: source.to_owned(),
+            kalshi_yes,
+            poly_yes,
         })?;
         self.live_marks.remove(key);
-        Ok(())
-    }
-    #[allow(dead_code)]
-    pub fn settle_due(&mut self, time: u64) -> Result<()> {
-        let keys: Vec<_> = self
-            .state
-            .open
-            .iter()
-            .filter(|t| t.matures <= time)
-            .map(|t| t.key.clone())
-            .collect();
-        for key in keys {
-            self.settle_one(&key, time, None, "MODEL_ASSUMED")?;
-        }
         Ok(())
     }
     pub fn snapshot(&self) -> Value {
@@ -443,58 +478,27 @@ impl Ledger {
         let usd = |x: u64| x as f64 / ONE as f64;
         let usdi = |x: i128| x as f64 / ONE as f64;
         let percent = |x: u64| (x as f64 / s.starting as f64 - 1.0) * 100.0;
-        let mut wins = 0u64;
-        let mut losses = 0u64;
-        let mut breakeven = 0u64;
+        let mut wins = 0;
+        let mut losses = 0;
+        let mut breakeven = 0;
         for st in &s.settled {
-            let net = i128::from(st.payout) - i128::from(st.trade.total());
+            let net = i128::from(st.kalshi_payout + st.poly_payout) - i128::from(st.trade.total());
             if net > 0 {
-                wins += 1;
+                wins += 1
             } else if net < 0 {
-                losses += 1;
+                losses += 1
             } else {
-                breakeven += 1;
+                breakeven += 1
             }
         }
-        let open_rows = s.open.iter().map(|t| {
-            let est_net = i128::from(t.payout()) - i128::from(t.total());
-            let current_net = self.live_marks.get(&t.key).copied().map(usdi);
-            json!({
-                "asset": t.asset,
-                "route": t.route,
-                "opened": t.opened,
-                "matures": t.matures,
-                "closed": Value::Null,
-                "qty": t.qty,
-                "cost": usd(t.cost),
-                "fees": usd(t.fees),
-                "reserve": usd(t.reserve),
-                "payout": usd(t.payout()),
-                "net": usdi(est_net),
-                "current_net": current_net,
-                "settlement_source": Value::Null
-            })
+        let open=s.open.iter().map(|t|{
+            let mark=self.live_marks.get(&t.key).filter(|(at,_)|crate::now().saturating_sub(*at)<=MARK_TTL).map(|(_,n)|usdi(*n));
+            json!({"asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":Value::Null,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(i128::from(t.payout())-i128::from(t.total())),"current_net":mark,"settlement_source":Value::Null,"awaiting_settlement":crate::now()>=t.matures})
         });
-        let settled_rows = s.settled.iter().rev().take(100).map(|st| {
-            let t = &st.trade;
-            let actual_net = i128::from(st.payout) - i128::from(t.total());
-            json!({
-                "asset": t.asset,
-                "route": t.route,
-                "opened": t.opened,
-                "matures": t.matures,
-                "closed": st.closed,
-                "qty": t.qty,
-                "cost": usd(t.cost),
-                "fees": usd(t.fees),
-                "reserve": usd(t.reserve),
-                "payout": usd(st.payout),
-                "net": usdi(actual_net),
-                "current_net": Value::Null,
-                "settlement_source": st.source
-            })
+        let settled=s.settled.iter().rev().take(100).map(|st|{
+            let t=&st.trade;let payout=st.kalshi_payout+st.poly_payout;
+            json!({"asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":st.closed,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":usd(payout),"net":usdi(i128::from(payout)-i128::from(t.total())),"current_net":Value::Null,"settlement_source":"VENUE_RESULTS"})
         });
-        let trades: Vec<Value> = open_rows.chain(settled_rows).collect();
         let mut history = s
             .history
             .iter()
@@ -506,113 +510,101 @@ impl Ledger {
         if history.first() != s.history.first() {
             history.insert(0, s.history[0]);
         }
-        json!({
-            "starting": usd(s.starting),
-            "cash": usd(s.cash),
-            "locked": usd(s.locked()),
-            "balance": usd(s.equity()),
-            "profit": usd(s.equity()) - usd(s.starting),
-            "return_pct": percent(s.equity()),
-            "open_count": s.open.len(),
-            "settled_count": s.settled.len(),
-            "total_opened": s.open.len() + s.settled.len(),
-            "wins": wins,
-            "losses": losses,
-            "breakeven": breakeven,
-            "trades": trades,
-            "history": history.iter().map(|(time, equity)| {
-                json!({"time": time, "balance": usd(*equity), "return_pct": percent(*equity)})
-            }).collect::<Vec<_>>(),
-            "faulted": self.faulted
-        })
+        json!({"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len(),"pending_count":s.open.iter().filter(|t|crate::now()>=t.matures).count(),"settled_count":s.settled.len(),"total_opened":s.open.len()+s.settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":open.chain(settled).collect::<Vec<_>>(),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn paper_ledger_lifecycle_and_restart() {
-        let root = std::env::temp_dir().join(format!(
-            "paper-test-{}-{}",
+    fn root() -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "paper-v2-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        fs::create_dir(&root).unwrap();
-        let mut p = Ledger::load(&root, 10 * ONE, 1).unwrap();
-        let e = Estimate {
+        fs::create_dir(&p).unwrap();
+        p
+    }
+    fn estimate() -> Estimate {
+        Estimate {
             qty: 5,
             yes_cost: 2 * ONE,
             no_cost: 2 * ONE,
             fees: 100_000,
+            yes_fee: 50_000,
+            no_fee: 50_000,
             buffer: 50_000,
             net: 850_000,
-        };
-        assert!(p
-            .open(
-                "BTC:0".into(),
-                "BTC".into(),
-                "test".into(),
-                "K1".into(),
-                "P1".into(),
-                true,
-                false,
-                10,
-                900,
-                e
-            )
-            .unwrap());
-        p.update_mark("BTC:0".into(), 500_000);
-        assert_eq!(p.snapshot()["trades"][0]["current_net"], 0.5);
-        assert!(!p
-            .open(
-                "BTC:0".into(),
-                "BTC".into(),
-                "test".into(),
-                "K1".into(),
-                "P1".into(),
-                true,
-                false,
-                11,
-                900,
-                e
-            )
-            .unwrap());
-        assert!(!p
-            .open(
-                "ETH:0".into(),
-                "ETH".into(),
-                "test".into(),
-                "K2".into(),
-                "P2".into(),
-                true,
-                false,
-                12,
-                900,
-                Estimate { net: -1, ..e }
-            )
-            .unwrap());
-        assert!(Ledger::load(&root, 10 * ONE, 12).is_err());
+        }
+    }
+    fn open(p: &mut Ledger, key: &str, asset: &str, e: Estimate) -> Result<bool> {
+        p.open(
+            key.into(),
+            asset.into(),
+            "Reviewed route".into(),
+            "K1".into(),
+            "P1".into(),
+            true,
+            false,
+            1000,
+            10,
+            900,
+            e,
+            false,
+        )
+    }
+    #[test]
+    fn lifecycle_actual_results_and_separate_cash() {
+        let r = root();
+        fs::write(r.join("paper-trades.jsonl"), "old simulated profits").unwrap();
+        let mut p = Ledger::load(&r, 10 * ONE, 1).unwrap();
+        assert_eq!(p.cash_by_venue(), (5 * ONE, 5 * ONE));
+        assert!(open(&mut p, "BTC:0", "BTC", estimate()).unwrap());
+        assert_eq!(p.cash_by_venue(), (2_925_000, 2_925_000));
+        assert_eq!(p.equity(), 10 * ONE);
+        assert!(!open(&mut p, "BTC:0", "BTC", estimate()).unwrap());
+        assert!(p.settle_one("BTC:0", 959, true, false).is_err());
+        assert_eq!(p.open_due(960).len(), 1);
+        assert!(Ledger::load(&r, 10 * ONE, 1).is_err());
+        drop(p);
+        let mut p = Ledger::load(&r, 99 * ONE, 2).unwrap();
+        assert_eq!(p.open_due(960).len(), 1);
+        // Both legs lose: this must record a loss, not credit a fictional $1/pair.
+        p.settle_one("BTC:0", 960, false, true).unwrap();
         assert_eq!(p.cash(), 5_850_000);
-        assert_eq!(p.snapshot()["balance"], 10.0);
-        p.settle_due(959).unwrap();
-        assert_eq!(p.snapshot()["settled_count"], 0);
-        drop(p);
-        let mut p = Ledger::load(&root, 99 * ONE, 50).unwrap();
-        p.settle_one("BTC:0", 960, Some(5 * ONE), "ACTUAL").unwrap();
-        assert_eq!(p.cash(), 10_850_000);
-        assert_eq!(p.snapshot()["wins"], 1);
-        assert_eq!(p.snapshot()["losses"], 0);
-        assert_eq!(p.snapshot()["trades"][0]["settlement_source"], "ACTUAL");
-        assert!((p.snapshot()["return_pct"].as_f64().unwrap() - 8.5).abs() < 1e-9);
-        assert!(p.seen("BTC:0"));
+        assert_eq!(p.snapshot()["losses"], 1);
+        assert_eq!(p.snapshot()["legacy_present"], true);
+        assert_eq!(
+            fs::read_to_string(r.join("paper-trades.jsonl")).unwrap(),
+            "old simulated profits"
+        );
         p.reset(20 * ONE, 1000).unwrap();
-        assert_eq!(p.cash(), 20 * ONE);
-        assert_eq!(p.snapshot()["settled_count"], 0);
+        assert_eq!(p.cash_by_venue(), (10 * ONE, 10 * ONE));
         drop(p);
-        fs::remove_file(root.join(FILE)).unwrap();
-        fs::remove_dir(root).unwrap();
+        fs::remove_file(r.join(FILE)).unwrap();
+        fs::remove_file(r.join("paper-trades.jsonl")).unwrap();
+        fs::remove_dir(r).unwrap();
+    }
+    #[test]
+    fn funding_failure_and_stale_mark() {
+        let r = root();
+        let mut p = Ledger::load(&r, 5 * ONE, 1).unwrap();
+        let e = Estimate {
+            yes_cost: 3 * ONE,
+            no_cost: ONE,
+            ..estimate()
+        };
+        assert!(!open(&mut p, "BTC:0", "BTC", e).unwrap());
+        assert!(open(&mut p, "BTC:0", "BTC", estimate()).unwrap());
+        p.live_marks.insert("BTC:0".into(), (0, 100_000));
+        assert!(p.snapshot()["trades"][0]["current_net"].is_null());
+        p.update_mark("BTC:0".into(), 100_000);
+        assert_eq!(p.snapshot()["trades"][0]["current_net"], 0.1);
+        drop(p);
+        fs::remove_file(r.join(FILE)).unwrap();
+        fs::remove_dir(r).unwrap();
     }
 }

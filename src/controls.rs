@@ -89,11 +89,8 @@ impl Controls {
             }
             moved.push(name);
         }
-        // Also archive and clear all paper trading orders so Clear CSV history removes all data.
-        self.ledger
-            .clear_and_archive(&archive, self.paper as u64, crate::now())?;
         self.revision = next;
-        Ok((moved.len() + 1, Some(dir_name)))
+        Ok((moved.len(), Some(dir_name)))
     }
 }
 pub fn parse_balance(s: &str) -> Result<u128> {
@@ -144,7 +141,7 @@ mod tests {
         assert!(parse_balance("100001").is_err());
     }
     #[test]
-    fn clear_archives_csv_logs_and_paper_ledger() {
+    fn clear_archives_only_csv_and_preserves_paper_ledger() {
         let root = std::env::temp_dir().join(format!(
             "pred-arb-test-{}-{}",
             std::process::id(),
@@ -162,7 +159,7 @@ mod tests {
         assert_eq!(c.paper, 55_500_000);
         assert!(Controls::new(&root, 100_000_000, false).is_err());
         let (n, dir) = c.archive_history().unwrap();
-        assert_eq!(n, 3);
+        assert_eq!(n, 2);
         let archive = root.join(dir.unwrap());
         assert_eq!(
             fs::read_to_string(archive.join("btc-eth-15m-markets.csv")).unwrap(),
@@ -179,7 +176,7 @@ mod tests {
         assert_eq!(c.revision, 2);
         let _ = fs::remove_file(archive.join("btc-eth-15m-markets.csv"));
         let _ = fs::remove_file(archive.join("btc-eth-15m-prices.csv"));
-        let _ = fs::remove_file(archive.join("paper-trades.jsonl"));
+        assert!(!archive.join(crate::paper::FILE).exists());
         let _ = fs::remove_dir(archive);
         let _ = fs::remove_file(root.join("unrelated.csv"));
         drop(c);
@@ -187,7 +184,7 @@ mod tests {
             Controls::new(&root, 100_000_000, false).unwrap().paper,
             55_500_000
         );
-        let _ = fs::remove_file(root.join("paper-trades.jsonl"));
+        let _ = fs::remove_file(root.join(crate::paper::FILE));
         let _ = fs::remove_dir(root);
     }
 }
