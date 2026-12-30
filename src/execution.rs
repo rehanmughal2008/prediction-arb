@@ -187,6 +187,7 @@ mod tests {
 }
 
 // Use only contracts included in the submitted quantity and limit.
+#[cfg(test)]
 pub fn clip(levels: &mut Vec<Level>, mut qty: u64, cap: u64) {
     levels.retain_mut(|level| {
         if level.price > cap || qty == 0 {

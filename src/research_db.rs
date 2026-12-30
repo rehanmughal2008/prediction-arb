@@ -156,7 +156,7 @@ pub fn due_observed_markets(
         .map_err(|_| anyhow::anyhow!("research storage unavailable"))?;
     let conn = open_db(path)?;
     let max_window_end = at.saturating_sub(settle_delay) as i64;
-    let min_window_end = at.saturating_sub(86_400) as i64;
+    let min_window_end = at.saturating_sub(7 * 86_400) as i64;
     let mut stmt = conn.prepare(
         "SELECT market_id, asset, timeframe, window_start, window_end, target_usd
          FROM observed_markets

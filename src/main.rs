@@ -1588,7 +1588,8 @@ impl Scanner {
             return;
         }
         let mut requested: Vec<_> = eligible_5m.into_iter().chain(eligible_15m).collect();
-        let mut prior = std::collections::HashMap::<String, (bool, u64, u64)>::new();
+        let mut prior =
+            std::collections::HashMap::<String, (bool, u64, u64, u8, Option<i64>)>::new();
         let mut anchor = Instant::now();
         for stage in 0..=3u32 {
             if requested.is_empty() {
@@ -1635,7 +1636,7 @@ impl Scanner {
                             "seconds_remaining": m.window_end.saturating_sub(now()),
                         });
                         if stage == 3 {
-                            if let Some(&(p_side, p_qty, p_cap)) = prior.get(&m.id) {
+                            if let Some(&(p_side, p_qty, p_cap, _, _)) = prior.get(&m.id) {
                                 rec["fixed_limit_fill"] = json!({
                                     "side": if p_side { "YES" } else { "NO" },
                                     "submitted_qty": p_qty,
@@ -1672,7 +1673,7 @@ impl Scanner {
                         let mut rec =
                             json!({"poly":market.id,"stage":stage,"status":"STALE_OR_LATE"});
                         if stage == 3 {
-                            if let Some(&(p_side, p_qty, p_cap)) = prior.get(&market.id) {
+                            if let Some(&(p_side, p_qty, p_cap, _, _)) = prior.get(&market.id) {
                                 rec["fixed_limit_fill"] = json!({
                                     "side": if p_side { "YES" } else { "NO" },
                                     "submitted_qty": p_qty,
@@ -1686,75 +1687,7 @@ impl Scanner {
                         continue;
                     }
                     let raw_book = book;
-                    let mut adjusted = execution::stressed(book);
-                    // Shadow non-cancellable IOC limit fill at stage 3: simulates what a real
-                    // submitted limit order (side, qty, cap) from stage 2 would fill on the
-                    // post-delay book even if spot reverses or price drops below min_price.
-                    let fixed_limit_fill = if stage == 3 {
-                        let Some(&(p_side, p_qty, p_cap)) = prior.get(&market.id) else {
-                            continue;
-                        };
-                        let stressed_levels = execution::side(&adjusted, p_side);
-                        let stressed_ref =
-                            stressed_levels.first().map(|l| l.price).unwrap_or(p_cap);
-                        let fill = execution::sweep(
-                            stressed_levels,
-                            Venue::Poly,
-                            1000,
-                            p_qty,
-                            p_cap,
-                            u64::MAX,
-                            stressed_ref,
-                        );
-                        let raw_levels = execution::side(raw_book, p_side);
-                        let raw_ref = raw_levels.first().map(|l| l.price).unwrap_or(p_cap);
-                        let raw_fill = execution::sweep(
-                            raw_levels,
-                            Venue::Poly,
-                            1000,
-                            p_qty,
-                            p_cap,
-                            u64::MAX,
-                            raw_ref,
-                        );
-                        let est_net = |f: execution::Leg| -> i128 {
-                            i128::from(f.qty) * i128::from(markets::ONE)
-                                - i128::from(f.cost + f.fee)
-                        };
-                        let fill_status = if fill.qty == p_qty {
-                            "FULL_FILL"
-                        } else if fill.qty > 0 {
-                            "PARTIAL_FILL"
-                        } else {
-                            "NO_FILL"
-                        };
-                        let shadow = json!({
-                            "side": if p_side { "YES" } else { "NO" },
-                            "submitted_qty": p_qty,
-                            "limit_price_micro": p_cap,
-                            "status": fill_status,
-                            "filled_qty": fill.qty,
-                            "cost_micro": fill.cost,
-                            "fee_micro": fill.fee,
-                            "est_net_micro": est_net(fill),
-                            "raw_filled_qty": raw_fill.qty,
-                            "raw_cost_micro": raw_fill.cost,
-                            "raw_fee_micro": raw_fill.fee,
-                            "raw_est_net_micro": est_net(raw_fill),
-                            "filled": fill.qty > 0,
-                            "full_fill": fill.qty == p_qty,
-                        });
-                        if p_side {
-                            adjusted.no.clear();
-                            execution::clip(&mut adjusted.yes, p_qty, p_cap);
-                        } else {
-                            adjusted.yes.clear();
-                            execution::clip(&mut adjusted.no, p_qty, p_cap);
-                        }
-                        Some(shadow)
-                    } else {
-                        None
-                    };
+                    let adjusted = execution::stressed(book);
 
                     let book = &adjusted;
                     let is_15m = market.window_end.saturating_sub(market.window_start)
@@ -1790,14 +1723,6 @@ impl Scanner {
                             source_fresh(stamp) && received.elapsed() <= Duration::from_secs(1)
                         })
                         .map(|x| x.0);
-                    if spot.is_none() {
-                        let mut rec = json!({"poly":market.id,"asset":market.asset.name(),"stage":stage,"status":"MISSING_OR_STALE_SPOT"});
-                        if let Some(ref shadow) = fixed_limit_fill {
-                            rec["fixed_limit_fill"] = shadow.clone();
-                        }
-                        audit.push("bonds", rec);
-                        continue;
-                    }
                     let target_usd = market
                         .target
                         .map(|t| t as f64 / markets::TARGET_SCALE as f64);
@@ -1839,8 +1764,120 @@ impl Scanner {
                         "policy_max_price_micro": tier_spec.map(|t| t.max_price).unwrap_or(bond_policy.max_price),
                         "policy_min_move_bps": tier_spec.map(|t| t.min_move_bps).unwrap_or(bond_policy.min_move_bps),
                     });
-                    if let Some(shadow) = fixed_limit_fill {
-                        entry["fixed_limit_fill"] = shadow;
+                    if stage == 3 {
+                        // Execute the submitted stage-2 IOC limit order directly on the post-delay
+                        // book without hindsight cancellation if spot reversed or price dropped.
+                        let Some(&(p_side, p_qty, p_cap, p_tier, p_move)) = prior.get(&market.id)
+                        else {
+                            continue;
+                        };
+                        let stressed_levels = execution::side(&adjusted, p_side);
+                        let stressed_ref =
+                            stressed_levels.first().map(|l| l.price).unwrap_or(p_cap);
+                        let fill = execution::sweep(
+                            stressed_levels,
+                            Venue::Poly,
+                            1000,
+                            p_qty,
+                            p_cap,
+                            available_budget,
+                            stressed_ref,
+                        );
+                        let raw_levels = execution::side(raw_book, p_side);
+                        let raw_ref = raw_levels.first().map(|l| l.price).unwrap_or(p_cap);
+                        let raw_fill = execution::sweep(
+                            raw_levels,
+                            Venue::Poly,
+                            1000,
+                            p_qty,
+                            p_cap,
+                            available_budget,
+                            raw_ref,
+                        );
+                        let est_net = |f: execution::Leg| -> i128 {
+                            i128::from(f.qty) * i128::from(markets::ONE)
+                                - i128::from(f.cost + f.fee)
+                        };
+                        let fill_status = if fill.qty == p_qty {
+                            "FULL_FILL"
+                        } else if fill.qty > 0 {
+                            "PARTIAL_FILL"
+                        } else {
+                            "NO_FILL"
+                        };
+                        entry["fixed_limit_fill"] = json!({
+                            "side": if p_side { "YES" } else { "NO" },
+                            "submitted_qty": p_qty,
+                            "limit_price_micro": p_cap,
+                            "status": fill_status,
+                            "filled_qty": fill.qty,
+                            "cost_micro": fill.cost,
+                            "fee_micro": fill.fee,
+                            "est_net_micro": est_net(fill),
+                            "raw_filled_qty": raw_fill.qty,
+                            "raw_cost_micro": raw_fill.cost,
+                            "raw_fee_micro": raw_fill.fee,
+                            "raw_est_net_micro": est_net(raw_fill),
+                            "filled": fill.qty > 0,
+                            "full_fill": fill.qty == p_qty,
+                        });
+                        entry["side"] = json!(if p_side { "YES" } else { "NO" });
+                        entry["tier"] = json!(p_tier);
+                        entry["qty"] = json!(fill.qty);
+                        entry["slip_per_contract_micro"] = json!(execution::slip());
+                        entry["delay_ms"] = json!(execution::delay().as_millis());
+                        if fill.qty == 0 {
+                            entry["status"] = json!("NO_FILL");
+                        } else {
+                            let dur = market.window_end.saturating_sub(market.window_start);
+                            let bond = bonding::Bond {
+                                key: key.clone(),
+                                venue: Venue::Poly,
+                                asset: market.asset.name().into(),
+                                market_id: market.id.clone(),
+                                side_yes: p_side,
+                                opened: at,
+                                secs_left,
+                                window_start: market.window_start,
+                                matures: market
+                                    .window_start
+                                    .saturating_add(dur + bonding::SETTLEMENT_DELAY),
+                                qty: fill.qty,
+                                cost: fill.cost,
+                                fee: fill.fee,
+                                spot_move_bps: move_bps.or(p_move),
+                                tier: p_tier,
+                            };
+                            entry["slippage_micro"] = json!(
+                                i128::from(bond.cost)
+                                    - i128::from(bond.qty)
+                                        * i128::from(
+                                            if bond.side_yes { yes_ask } else { no_ask }
+                                                .unwrap_or(0)
+                                        )
+                            );
+                            entry["cost_micro"] = json!(bond.cost);
+                            entry["fee_micro"] = json!(bond.fee);
+                            entry["est_net_micro"] = json!(bond.est_net());
+                            if let Err(e) = guard.ledger.open_bond(bond.clone()) {
+                                let msg = format!("{e:#}");
+                                console::warning(&format!("Bond open failed: {msg}"));
+                                entry["status"] = json!("OPEN_FAILED");
+                                entry["error"] = json!(msg);
+                            } else {
+                                entry["status"] = json!("OPENED");
+                                console::bond_open(&bond);
+                            }
+                        }
+                        audit.push("bonds", entry);
+                        continue;
+                    }
+                    if spot.is_none() {
+                        audit.push(
+                            "bonds",
+                            json!({"poly":market.id,"asset":market.asset.name(),"stage":stage,"status":"MISSING_OR_STALE_SPOT"}),
+                        );
+                        continue;
                     }
                     let mut eval_policy = bond_policy;
                     eval_policy.enabled = true;
@@ -1877,35 +1914,24 @@ impl Scanner {
                                 entry["status"] = json!("REBALANCE_PAUSED");
                             } else if !bond_policy.enabled {
                                 entry["status"] = json!("BOND_PAUSED");
-                            } else if prior.get(&market.id).is_some_and(|&(side, q, cap)| {
-                                side != bond.side_yes
-                                    || (stage == 3
-                                        && (bond.qty > q
-                                            || execution::limit(
-                                                execution::side(book, side),
-                                                bond.qty,
-                                            )
-                                            .is_none_or(|price| price > cap)))
-                            }) {
+                            } else if prior
+                                .get(&market.id)
+                                .is_some_and(|&(side, _, _, _, _)| side != bond.side_yes)
+                            {
                                 entry["status"] = json!("SIDE_SIZE_OR_LIMIT_CHANGED");
-                            } else if stage < 3 {
+                            } else {
                                 let cap = execution::limit(
                                     execution::side(book, bond.side_yes),
                                     bond.qty,
                                 )
                                 .unwrap_or(0);
-                                prior.insert(market.id.clone(), (bond.side_yes, bond.qty, cap));
+                                prior.insert(
+                                    market.id.clone(),
+                                    (bond.side_yes, bond.qty, cap, bond.tier, bond.spot_move_bps),
+                                );
                                 next.push(market.clone());
                                 entry["status"] =
                                     json!(["DISCOVERED", "VERIFIED", "SUBMITTED"][stage as usize]);
-                            } else if let Err(e) = guard.ledger.open_bond(bond.clone()) {
-                                let msg = format!("{e:#}");
-                                console::warning(&format!("Bond open failed: {msg}"));
-                                entry["status"] = json!("OPEN_FAILED");
-                                entry["error"] = json!(msg);
-                            } else {
-                                entry["status"] = json!("OPENED");
-                                console::bond_open(&bond);
                             }
                         }
                         Err(reason) => {
