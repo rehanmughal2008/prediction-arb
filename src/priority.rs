@@ -140,7 +140,9 @@ fn exit_details(t: &paper::Trade, k: markets::ExitQuote, p: markets::ExitQuote) 
 fn stage_event(audit: &mut telemetry::ScanAudit, mut event: Value) -> Result<()> {
     event["scan_id"] = audit.value["scan_id"].clone();
     audit.push("priority", event.clone());
-    telemetry::append(&event)
+    telemetry::append(&event)?;
+    console::priority(&event);
+    Ok(())
 }
 fn show(live: &Live, message: String) {
     if let Ok(mut v) = live.lock() {

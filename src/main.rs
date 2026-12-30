@@ -1,3 +1,4 @@
+mod console;
 mod controls;
 mod dashboard;
 mod markets;
@@ -540,7 +541,7 @@ impl Scanner {
                 }
             }
         }
-        println!("Catalog | Kalshi: {ks} | Polymarket US: {ps} | {} same-window candidates, {} equal-target pairs",self.discovery.len(),self.pairs.len());
+        console::catalog(&ks, &ps, self.discovery.len(), self.pairs.len());
         Ok((ks, ps))
     }
     async fn scan(
@@ -563,6 +564,7 @@ impl Scanner {
         if let Ok(g) = controls::lock_revision(control, revision) {
             audit_portfolio(&g.ledger, &mut audit);
         }
+        console::portfolio(&audit.value["portfolio"]);
         let status = if result.is_ok() { "COMPLETE" } else { "ERROR" };
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         audit.finish(status, error)?;
@@ -1054,13 +1056,12 @@ impl Scanner {
             live,
             json!({"status":if found>0{"Research scan completed"}else{"No eligible quotes"},"scanned":found,"failed":failed,"scan_ms":start.elapsed().as_millis(),"kalshi":src.0,"poly":src.1,"candidates":self.discovery,"reviewed_pairs":self.pairs.iter().filter(|p|p.reviewed).count(),"latest":latest.join(" | "),"cross":comparisons,"book_health":health,"cross_status":cross_status,"candidate_count":self.discovery.len()}),
         );
-        println!(
-            "{} | {} estimates | {} unavailable | {}ms | {}",
-            now(),
+        console::scan(
+            &audit.value,
             found,
             failed,
             start.elapsed().as_millis(),
-            cross_status
+            &cross_status,
         );
         Ok(())
     }
@@ -1122,19 +1123,29 @@ async fn settle_batch(api: &Api, controls: &controls::Shared, cursor: &mut usize
         if let Err(e) = telemetry::append(
             &json!({"schema":1,"kind":"settlement_check","time":now(),"trade_key":t.key,"kalshi":t.kalshi_id,"poly":t.poly_id,"kalshi_result":outcome(&k),"poly_result":outcome(&p)}),
         ) {
-            eprintln!("Settlement telemetry: {e:#}");
+            console::warning(&format!("Settlement telemetry: {e:#}"));
         }
         match (k, p) {
             (Ok(Some(k)), Ok(Some(p))) => {
-                let mut c = controls.lock().unwrap();
-                if c.revision == revision && c.ledger.open_trades().iter().any(|o| o.key == t.key) {
-                    c.ledger.settle_one(&t.key, now(), k, p)?;
+                let settled = {
+                    let mut c = controls.lock().unwrap();
+                    if c.revision == revision
+                        && c.ledger.open_trades().iter().any(|o| o.key == t.key)
+                    {
+                        c.ledger.settle_one(&t.key, now(), k, p)?;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if settled {
+                    console::settled(&t, k, p);
                 }
             }
-            (k, p) => eprintln!(
+            (k, p) => console::warning(&format!(
                 "Settlement pending {} / {} | Kalshi: {:?} | Polymarket: {:?}",
                 t.kalshi_id, t.poly_id, k, p
-            ),
+            )),
         }
     }
     Ok(())
@@ -1333,6 +1344,7 @@ async fn main() -> Result<()> {
         json!({"status":if history{"History only"}else{"Connecting to public markets"}}),
     ));
     let scan_secs = interval_secs("PRED_SCAN_SECS", 5, 3, 60);
+    console::banner(scan_secs, history);
     if gui {
         dashboard::start(live.clone(), controls.clone(), 20_000, scan_secs)?;
     }
@@ -1361,7 +1373,7 @@ async fn main() -> Result<()> {
             loop {
                 timer.tick().await;
                 if let Err(e) = settle_batch(&api, &controls, &mut cursor).await {
-                    eprintln!("Settlement batch error: {e:#}");
+                    console::warning(&format!("Settlement batch error: {e:#}"));
                 }
             }
         }))
@@ -1388,7 +1400,7 @@ async fn main() -> Result<()> {
                     &live,
                     json!({"status":"Scan unavailable","error":e.to_string()}),
                 );
-                eprintln!("{e:#}");
+                console::warning(&format!("{e:#}"));
                 if once {
                     return Err(e);
                 }
