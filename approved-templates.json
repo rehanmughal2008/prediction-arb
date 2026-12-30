@@ -1,0 +1,20 @@
+[
+  {
+    "asset": "BTC",
+    "kalshi_template_hash": "f65b0852f605be32",
+    "poly_template_hash": "ad45f284bbd78c98",
+    "reviewed_binary_payout": true,
+    "review_note": "Both settle on CF Benchmarks BRTI 60s average with ties resolving YES/Up (verified 2026-12-29)",
+    "poly_long_matches_kalshi_yes": true,
+    "kalshi_fee_multiplier_milli": 1000
+  },
+  {
+    "asset": "ETH",
+    "kalshi_template_hash": "7ecb5dd9dd19f654",
+    "poly_template_hash": "5ad2df76d63da9f0",
+    "reviewed_binary_payout": true,
+    "review_note": "Both settle on CF Benchmarks ETH RTI 60s average with ties resolving YES/Up (verified 2026-12-29)",
+    "poly_long_matches_kalshi_yes": true,
+    "kalshi_fee_multiplier_milli": 1000
+  }
+]

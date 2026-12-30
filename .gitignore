@@ -1,0 +1,17 @@
+/target/
+/markets.csv
+/scans.csv
+/forward.csv
+/dashboard-settings.json
+/history-archive/
+/scoped-markets.csv
+/scoped-forward.csv
+/btc-eth-15m-markets.csv
+/btc-eth-15m-forward.csv
+/paper-trades.jsonl
+
+/btc-eth-15m-prices.csv
+/paper-trades-v2.jsonl
+/history-archive-*/
+/.env
+/.env.*
