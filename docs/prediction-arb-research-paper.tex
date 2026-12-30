@@ -1,218 +1,123 @@
 \documentclass[11pt,letterpaper]{article}
-
-\usepackage[letterpaper,margin=20mm]{geometry}
-\usepackage{mathptmx}
-\usepackage{amsmath,amssymb,mathtools}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
 \usepackage{booktabs}
-\usepackage{tabularx}
 \usepackage{xcolor}
-\usepackage{hyperref}
-\usepackage{fancyhdr}
-\usepackage{microtype}
-\usepackage{caption}
-
-\definecolor{primary}{RGB}{24,62,118}
-\definecolor{muted}{RGB}{90,98,110}
-
-\hypersetup{
-  colorlinks=true,
-  linkcolor=primary,
-  citecolor=primary,
-  urlcolor=primary,
-  pdftitle={Microstructure, Catalog Latency, and Two-Tier Late-Window TWAP Bonding in Short-Horizon Crypto Prediction Markets},
-  pdfauthor={Prediction-Arb Research Notes}
-}
-
-\setlength{\parskip}{6pt plus 2pt minus 1pt}
+\usepackage[hidelinks]{hyperref}
+\definecolor{ink}{HTML}{14334A}
+\definecolor{accent}{HTML}{096B63}
 \setlength{\parindent}{0pt}
-
-\pagestyle{fancy}
-\fancyhf{}
-\fancyhead[L]{\small\color{muted}Prediction-Arb Empirical Study}
-\fancyhead[R]{\small\color{muted}Kalshi \& Polymarket US (Dec 2026)}
-\fancyfoot[C]{\small\color{muted}\thepage}
-\renewcommand{\headrulewidth}{0.4pt}
-
-\newcommand{\takeaway}[2]{%
-  \vspace{6pt}\noindent\colorbox{primary!8}{%
-    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
-      \vspace{4pt}\textbf{\color{primary}#1:}\hspace{0.5em}#2\vspace{4pt}%
-    }%
-  }\vspace{6pt}%
-}
-
-\title{\vspace{-12pt}\textbf{\color{primary}Microstructure, Catalog Latency, and Two-Tier Late-Window TWAP Bonding in Short-Horizon Crypto Prediction Markets}}
-\author{Prediction-Arb Research \& Engineering Report}
-\date{December 30, 2026}
-
+\setlength{\parskip}{6pt}
+\raggedbottom
+\newcommand{\heading}[1]{\par\medskip{\large\bfseries\color{ink}#1}\par}
+\newcommand{\labeltext}[1]{{\small\bfseries\color{accent}#1}\par}
 \begin{document}
-\maketitle
 
-\begin{abstract}
-\noindent We present an empirical and systems-level study of short-horizon cryptocurrency binary contracts across Kalshi (15-minute markets) and Polymarket US (5-minute and 15-minute markets) for BTC, ETH, SOL, and HYPE. Combining live order-book telemetry (\texttt{research-telemetry.jsonl}) with a zero-look-ahead 14-day historical calibration spanning $16{,}038$ settled 5-minute Polymarket US contracts ($14{,}592$ with full 1-minute spot coverage, December 16--30, 2026), we examine four operational questions: (i) why cross-venue 15-minute arbitrage opportunities are sparse, (ii) why secondary assets such as HYPE suffer rollover catalog dropouts, (iii) how settlement via a 60-second CF Benchmarks Real-Time Index (RTI) simple average governs late-window bonding survival, and (iv) whether a two-tier entry waterfall improves live trade frequency and expected value over single-tier rules. Over the 7-day baseline ($8{,}064$ contracts), entering at $T-60\text{s}$ with $\ge 15\text{ bps}$ achieved $2{,}134\text{W} / 0\text{L}$ ($100.00\%$), while $\ge 10\text{ bps}$ achieved $3{,}424\text{W} / 5\text{L}$ ($99.85\%$, fee-adjusted break-even ask $98.5\text{\textcent}$). Live telemetry, however, revealed that resting $90\text{\textcent}$--$97\text{\textcent}$ asks frequently vanish inside $T-60\text{s}$ while remaining available around $T-120\text{s}$ to $T-75\text{s}$. Across the 14-day stress test, a per-asset two-tier waterfall (\textbf{2-Tier E}: $120\text{s}$--$61\text{s}$ at $85\text{\textcent}$--$93\text{\textcent}$ with BTC $15$, ETH $12$, SOL $12$, HYPE $29\text{ bps}$, falling through to $60\text{s}$--$5\text{s}$ at $90\text{\textcent}$--$97\text{\textcent}$ with $8\text{ bps}$) achieved $98.69\%$ survival, $3.1\times$ higher expected daily EV under tight late-window liquidity ($+\$5.73/\text{day}$ vs.\ $+\$1.83/\text{day}$), and the lowest two-tier drawdown ($-\$5.64$ at 1x). We document the exact fee mechanics, methodological corrections, production Rust implementation, and live telemetry verification.
-\end{abstract}
+\labeltext{PREDICTION ARB \quad / \quad RESEARCH NOTES \quad / \quad 30 DECEMBER 2026}
+{\LARGE\bfseries\color{ink} Can we get the price we saw?\par}
+{\large Two paper-trading strategies for short crypto prediction markets\par}
 
-\section{Market Architecture and Settlement Parity}
+A Solana trade looked profitable by 2.2 cents. A little over a second later, even the best size the simulator could find would have lost money. We skipped it. That small example explains why we now track what happens between spotting an opportunity and trying to fill it.
 
-The \texttt{prediction-arb} paper-trading platform monitors four crypto assets---BTC, ETH, SOL, and HYPE---across two regulated binary contract venues: Kalshi 15-minute up/down series (\texttt{KXBTC15M}, \texttt{KXETH15M}, \texttt{KXSOL15M}, \texttt{KXHYPE15M}) and Polymarket US 15-minute and 5-minute up/down contracts (\texttt{cpc-btc-updown-\{5m,15m\}-*}, \texttt{cpceth-eth-updown-*}, \texttt{cpcsol-sol-updown-*}, \texttt{cpchype-hype-updown-*}).
+\heading{Buying opposite outcomes on two venues}
 
-Schema-3 template verification (\texttt{approved-templates.json}) confirms that both venues settle identical 15-minute windows against CF Benchmarks Real-Time Indices (\texttt{BRTI}, \texttt{ETHUSD\_RTI}, \texttt{SOLUSD\_RTI}, \texttt{HYPEUSD\_RTI}). Both start and settlement reference values are defined as the simple arithmetic average of 60 one-second RTI observations collected during the final minute prior to the boundary timestamp (rounded to 2 decimal places for BTC and ETH, and 4 decimal places for SOL and HYPE, with exact ties resolving to Yes/Up).
+A winning contract pays one dollar. Suppose one venue offers Yes for 44 cents and another offers No for 51 cents. If the two contracts ask exactly the same question and settle consistently, one side pays a dollar. Buying both leaves five cents before fees. That is the idea behind our 15-minute arbitrage strategy.
 
-\subsection{Exact Polymarket US Taker Fee and Break-Even Pricing}
+We compare Kalshi and Polymarket US markets for Bitcoin, Ether, Solana and HYPE. Similar titles can hide different rules. We check the start and end times, target, price index, rounding and treatment of a tie. We also compare both sides within each venue as a diagnostic. Only reviewed cross-venue pairs qualify for this strategy.
 
-Let contract prices and cash balances be denominated in micro-USD ($1\text{ USD} = 10^6$ micro-USD, $1\text{\textcent} = 10^4$ micro-USD). For a Polymarket US taker fill of $q \in \mathbb{Z}_{>0}$ contracts at price $p \in (0, 10^6)$, the exact modeled fee (\texttt{src/markets.rs}, coefficient $c_{\text{PM}} = 69{,}500$) rounds upward to the nearest cent:
-\begin{equation}
-  \text{fee}(p, q) = \left\lceil \frac{69{,}500 \cdot 1{,}000 \cdot q \cdot p \cdot (10^6 - p)}{10^{12} \cdot 1{,}000 \cdot 10^4} \right\rceil \times 10^4.
-\end{equation}
-For a single-contract late-window bond with empirical win probability $\hat{p}_{\text{win}} \in [0, 1]$, expected net profit at ask price $p$ is
-\begin{equation}
-  \mathbb{E}[\text{Net}(p)] = \hat{p}_{\text{win}} \cdot 10^6 - \bigl(p + \text{fee}(p, 1)\bigr).
-\end{equation}
-We define the fee-adjusted maximum profitable ask (\emph{Max Ask}, $p^*$) as the highest price on a $0.5\text{\textcent}$ grid in $[50\text{\textcent}, 99\text{\textcent}]$ satisfying $\mathbb{E}[\text{Net}(p)] > 0$. Because binary payoffs are sharply asymmetric near par (a single loss at $95\text{\textcent}$ plus fee erases roughly $24$ wins), small drops in win rate compress $p^*$ rapidly.
+\heading{Why the best displayed price can be misleading}
 
-\section{Cross-Venue 15-Minute Arbitrage Sparsity}
+The order book lists prices and the quantity available at each price. If only one contract costs 40 cents and the next two cost 46 cents each, buying three costs \$1.32. Multiplying the cheapest price by three would give \$1.20. That 12-cent difference can erase the entire opportunity.
 
-Early live runs produced frequent cross-venue opportunities, whereas subsequent telemetry showed near-zero executions. Diagnostic inspection of $2{,}089$ cross-venue evaluations revealed that market efficiency---amplified by strict execution gates---drives this sparsity:
-\begin{itemize}
-  \setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
-  \item \textbf{Tight cross-venue spreads}: Across $2{,}089$ paired evaluations, the median fee-adjusted net edge was $-\$0.05$, the 99th percentile was $-\$0.02$, and only $6$ evaluations reached $\ge \$0.02$.
-  \item \textbf{High confirmation attrition}: Out of $11$ priority discoveries, only $1$ trade opened due to strict confirmation latency, rigid quantity matching on recheck, and conservative reserve buffers.
-\end{itemize}
+The simulator works through those price levels, accounts for each venue's fees and sets aside half a cent per matched pair. It checks cash at each venue separately and requires at least two cents of estimated net profit across the order.
 
-To capture transient dislocated quotes without relaxing settlement safety, three criteria updates were deployed in \texttt{src/main.rs} and \texttt{src/priority.rs}: (1) allowing quantity downsizing on recheck ($1 \dots \text{max\_qty}$) when partial depth remains, (2) tightening confirmation to two observations ($t=0$ plus $1\text{s}$), and (3) reducing \texttt{PAIR\_RESERVE} to $5{,}000$ micro-USD ($\$0.005/\text{pair}$).
+\heading{What happened to the Solana opportunity?}
 
-\section{Catalog Indexing Latency and Asset Availability}
-
-Live telemetry across $393$ consecutive scans (\texttt{2026-12-30T07:02:40Z} to \texttt{08:06:56Z}) uncovered why HYPE intermittently disappeared from both 15-minute scanning and 5-minute bonding windows.
-
-\begin{table}[!htbp]
-\centering
-\caption{Live 15-minute Polymarket US slot status and 5-minute bonding window coverage across 393 scans (\texttt{07:02:40Z}--\texttt{08:06:56Z}, Dec 30, 2026).}
-\begin{tabularx}{\linewidth}{lXXXX}
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
 \toprule
-\textbf{Metric (64-min window)} & \textbf{BTC} & \textbf{ETH} & \textbf{SOL} & \textbf{HYPE} \\
+Observation & Pairs priced & Estimated order profit \\
 \midrule
-15m Polymarket US \texttt{USABLE} & 324 & 306 & 306 & \textbf{240} \\
-15m Polymarket US \texttt{MISSING\_CATALOG} & 12 & 12 & 12 & \textbf{56} \\
-15m Polymarket US \texttt{ONE\_SIDED\_LIQUIDITY} & 45 & 63 & 63 & \textbf{85} \\
-5m Bond windows with evals (of 6) & 4 / 6 & 4 / 6 & 5 / 6 & \textbf{3 / 6} \\
+First scan & 16 & +2.2 cents \\
+First recheck, about 1.2 seconds later & 1 & --4.8 cents \\
+Regular scan, about 5 seconds later & 16 & --48.8 cents \\
 \bottomrule
-\end{tabularx}
-\end{table}
+\end{tabular}
+\end{center}
 
-Two architectural bottlenecks drove these dropouts: (1) search indexing lag on newly opened slugs when \texttt{/v1/markets} returned $0$ active matches and \texttt{/v1/search} returned future windows filtered out by \texttt{active\_at(now)} (leaving HYPE missing for $4\text{m }35\text{s}$ at \texttt{08:00Z}), and (2) a $60\text{s}$ non-empty cache in \texttt{Scanner::scan\_bonds()} that prevented retrying partial 5-minute catalogs.
+The first recheck tried smaller orders. Even one pair failed the profit test. The last row revisits the original quantity for research, giving a fairer comparison with the first row. All three amounts were estimates. No trade opened.
 
-\takeaway{Production Discovery Fix}{We added deterministic direct slug fallback (\texttt{GET /v1/market/slug/\{slug\}}) in \texttt{src/markets.rs} for any asset omitted by \texttt{/v1/search} in both 15-minute and 5-minute catalogs, paired with a $10\text{s}$ retry interval in \texttt{src/main.rs} whenever fewer than 4 active 5-minute contracts are cached. Post-fix telemetry confirmed 100\% 4-asset coverage across every 5-minute window with 0 errors.}
+\newpage
+\labeltext{STRATEGY TWO \quad / \quad LATE-WINDOW BUYING}
+{\LARGE\bfseries\color{ink} When is it worth waiting?\par}
 
-\section{7-Day Zero-Look-Ahead 5-Minute Bonding Calibration}
+We also tested buying just the side that was ahead near the end of a Polymarket US contract. We call this strategy \emph{bonding}. It is a directional bet. The simulator holds the position until the venue reports the result.
 
-To calibrate late-window bonding parameters without altering live production code, we built a standalone read-only historical backtester (\texttt{scripts/backtest-bonds.cjs}) querying settled Polymarket US 5-minute contracts and 1-minute Coinbase/Hyperliquid spot candles, backed by an incremental local disk cache (\texttt{scripts/.backtest-bonds-cache.json}, $<0.25\text{s}$ offline re-runs).
+A 95-cent contract can earn five cents before fees if it wins and lose 95 cents if it fails. One loss can wipe out 19 wins at that price, even before fees. That is why we track the price paid alongside how often we picked the winning side.
 
-\subsection{Methodological Pitfalls Eliminated}
+\heading{From one entry window to two}
 
-Initial runs exposed two severe backtesting artifacts that were corrected prior to multi-week calibration:
-\begin{itemize}
-  \setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
-  \item \textbf{1-minute candle look-ahead bias}: Exchange 1-minute candles are timestamped at candle \emph{open}. Reading candle \texttt{close} for $t = T - 60\text{s}$ inadvertently read the expiration price at $T - 0\text{s}$, producing artificial $100\%$ win rates. The corrected evaluator (\texttt{lookupSpotAtNoLookahead}) reads \texttt{candle(floor(t/60)*60).open} (or prior completed candle closes), guaranteeing zero look-ahead. On 1-minute bars, intermediate offsets such as $T - 90\text{s}$ conservatively floor to $T - 120\text{s}$.
-  \item \textbf{Compounding illusion without historical order books}: Polymarket US \texttt{/v1/price-history} returned $0$ intraday points across all settled 5-minute contracts. Compounding assumed $95\text{\textcent}$ fills previously inflated 24-hour virtual returns to $+\$2{,}594$ ($+5{,}188\%$). The corrected backtester suppresses compounding in spot-only mode and reports true directional survival, fee-adjusted \emph{Max Ask}, and flat 1-contract hypothetical P\&L.
-\end{itemize}
+Our first rule waited until the final minute. For the markets we studied, the closing value uses an average of prices over that minute. As the clock runs down, more of that average is already fixed. Waiting can make the likely outcome clearer, but the winning side can become expensive or unavailable.
 
-\subsection{Empirical Results: 60-Second vs.\ 120-Second Entry Windows}
+We tried looking earlier. That gave us more time to find an affordable price, but also more time for the lead to disappear. We kept both windows and made the earlier test stricter. Each contract can produce at most one entry.
 
-Across $168$ hours (\texttt{2026-12-23T08:00Z} to \texttt{2026-12-30T08:15Z}), all $8{,}064 / 8{,}064$ settled 5-minute contracts across BTC, ETH, SOL, and HYPE were retrieved with verified strikes.
-
-\begin{table}[!htbp]
-\centering
-\caption{7-day zero-look-ahead min-move sweep across $8{,}064$ settled 5-minute contracts ($T-60\text{s}$ vs.\ $T-120\text{s}$).}
-\resizebox{\linewidth}{!}{%
-\begin{tabular}{r rrr r rrr r}
+\begin{center}
+\begin{tabular}{@{}lll@{}}
 \toprule
-& \multicolumn{4}{c}{\textbf{Eval at $T - 60\text{s}$}} & \multicolumn{4}{c}{\textbf{Eval at $T - 120\text{s}$}} \\
-\cmidrule(lr){2-5} \cmidrule(lr){6-9}
-\textbf{Min Move} & \textbf{W / L} & \textbf{Win \%} & \textbf{Max Ask} & \textbf{Flat @ 95\textcent} & \textbf{W / L} & \textbf{Win \%} & \textbf{Max Ask} & \textbf{Flat @ 95\textcent} \\
+Default window & Price per contract & Required move from target \\
 \midrule
-0 bps  & 7,403 / 661 & 91.80\%  & 90.5\textcent & $-\$338.44$ & 6,697 / 1,367 & 83.05\% & 81.0\textcent & $-\$1{,}044.44$ \\
-5 bps  & 5,457 / 64  & 98.84\%  & 97.5\textcent & $+\$156.84$ & 4,950 / 423   & 92.13\% & 91.0\textcent & $-\$208.08$ \\
-\textbf{10 bps} & \textbf{3,424 / 5}   & \textbf{99.85\%}  & \textbf{98.5\textcent} & \textbf{+\$132.16} & 3,018 / 98    & 96.85\% & 95.5\textcent & $+\$26.64$ \\
-\textbf{15 bps} & \textbf{2,134 / 0}   & \textbf{100.00\%} & \textbf{98.5\textcent} & \textbf{+\$85.36}  & 1,730 / 23    & 98.69\% & 97.5\textcent & $+\$47.12$ \\
-25 bps & 774 / 0     & 100.00\% & 98.5\textcent & $+\$30.96$  & 574 / 4       & 99.31\% & 98.0\textcent & $+\$19.12$ \\
-40 bps & 230 / 0     & 100.00\% & 98.5\textcent & $+\$9.20$   & 158 / 1       & 99.37\% & 98.0\textcent & $+\$5.36$ \\
+120--61 seconds left & 85--93 cents & Depends on the asset \\
+60--5 seconds left & 90--97 cents & At least 0.08\% \\
 \bottomrule
-\end{tabular}%
-}
-\end{table}
+\end{tabular}
+\end{center}
 
-\subsection{TWAP Variance Reduction at $T-60\text{s}$}
+The early rule requires a move of 0.15\% for Bitcoin, 0.12\% for Ether and Solana, and 0.29\% for HYPE, in the direction of the proposed trade. If no early entry qualifies, the later rule gets a chance. We use a spot price as a guide. The venue decides the final outcome.
 
-The sharp survival jump between $T-120\text{s}$ and $T-60\text{s}$ reflects Asian/TWAP settlement mathematics. Modeling short-horizon log-price increments as arithmetic Brownian motion $X_t = \sigma W_t$ over the 60-second averaging window $[0, \Delta]$ ($\Delta = 60\text{s}$), terminal spot variance is $\operatorname{Var}(X_\Delta) = \sigma^2 \Delta$, whereas the continuous-time average $\bar{X}_\Delta = \frac{1}{\Delta}\int_0^\Delta X_t\,dt$ has variance
-\begin{equation}
-  \operatorname{Var}(\bar{X}_\Delta) = \frac{\sigma^2}{\Delta^2} \int_0^\Delta \int_0^\Delta \min(s, t)\,ds\,dt = \frac{1}{3}\,\sigma^2 \Delta.
-\end{equation}
-At $T - 60\text{s}$, the 60-second CF Benchmarks RTI averaging window begins immediately; reversing a $\ge 8$--$10\text{ bps}$ lead requires spot to cross the strike early and stay beyond it long enough to pull the entire 60-second mean across. At $T - 120\text{s}$, an entire minute of unaveraged spot variance precedes the settlement window, exposing higher-volatility assets like HYPE to early whipsaws ($15/23$ of all $T-120\text{s}$ losses at $15\text{ bps}$).
+\heading{What the historical study found}
 
-\section{Frequency Optimization and Two-Tier Waterfall Analysis}
+The earlier study in the project report at \texttt{c9ef1dc} covered December 16--30, 2026. Of 16,038 settled five-minute contracts, 14,592 had the spot history needed for the comparison. The table counts signals under the study's assumed fills. The percentage is the share of selected signals that finished on the predicted side.
 
-Live telemetry across $12$ minutes ($132$ evaluations) exposed the binding execution bottleneck: inside $T-60\text{s}$, $10/12$ asset-windows cleared $10\text{ bps}$, yet $0/7$ qualifying books had a resting ask in $90\text{\textcent}$--$97\text{\textcent}$ (asks were either empty or pinned at $98\text{\textcent}$--$99\text{\textcent}$), whereas resting $93\text{\textcent}$--$97\text{\textcent}$ asks \emph{did} appear earlier at $76\text{s}$--$84\text{s}$ remaining.
-
-\subsection{Multi-Window, Per-Asset, and Session Optimization (7-Day, $8{,}088$ Contracts)}
-
-Extending \texttt{scripts/backtest-bonds.cjs} with \texttt{--optimize} revealed three concrete levers to increase profitable trade frequency:
-\begin{enumerate}
-  \setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
-  \item \textbf{Tightening the $60\text{s}$ floor to $8\text{ bps}$}: Lowering $T-60\text{s}$ \texttt{min\_move\_bps} from $10$ to $8\text{ bps}$ increases signals by $+21\%$ ($493 \to 596/\text{day}$), maintains $99.64\%$ survival (\emph{Max Ask} $98.5\text{\textcent}$), and maximizes flat 1x daily EV at $97\text{\textcent}$ ($+\$9.79/\text{day}$ vs.\ $+\$9.14/\text{day}$ at $10\text{ bps}$ and $+\$6.17/\text{day}$ at $5\text{ bps}$).
-  \item \textbf{Per-asset early-window thresholds at $120\text{s}$}: For \emph{Max Ask} $\ge 97.5\text{\textcent}$, safe $120\text{s}$ floors diverge sharply across assets: \textbf{BTC $15\text{ bps}$} ($55.0/\text{day}$, $98.70\%$), \textbf{ETH $12\text{ bps}$} ($80.9/\text{day}$, $98.59\%$), \textbf{SOL $12\text{ bps}$} ($86.3/\text{day}$, $98.84\%$), and \textbf{HYPE $29\text{ bps}$} ($18.7/\text{day}$, $99.24\%$). Under a lower $85\text{\textcent}$--$92\text{\textcent}$ cap (\emph{Max Ask} $\ge 93.0\text{\textcent}$), all four converge tightly (ETH/SOL $6$, BTC $7$, HYPE $8\text{ bps}$; $638/\text{day}$ combined). Entering earlier at $180\text{s}$ or $240\text{s}$ degrades survival too rapidly to remain profitable above $93\text{\textcent}$--$95\text{\textcent}$.
-  \item \textbf{UTC trading session asymmetry}: US Peak (\texttt{14--21Z}) and Late US (\texttt{21--00Z}) generate $22.2$--$24.0\text{ sig/hr}$ at $60\text{s}@10\text{ bps}$ versus $18.9$--$19.1\text{ sig/hr}$ in Asia/Europe. During US Peak, $60\text{s}@10\text{ bps}$ remains $99.91\%$, whereas $120\text{s}@15\text{ bps}$ dips to $97.33\%$ (vs.\ $99.09\%$--$99.71\%$ off-peak), confirming that $120\text{s}$ entries must be capped strictly at $\le 93\text{\textcent}$.
-\end{enumerate}
-
-\subsection{14-Day Stress Test: 1-Tier vs.\ 2-Tier Waterfall (\texttt{--compare-tiers})}
-
-To test whether a two-tier waterfall (at most one trade per 5-minute contract: Tier 1 at $120\text{s}$--$61\text{s}$ capped at $85\text{\textcent}$--$93\text{\textcent}$, falling through to Tier 2 at $60\text{s}$--$5\text{s}$ capped at $90\text{\textcent}$--$97\text{\textcent}$) outperforms single-tier policies without double-counting, we expanded the dataset to 14 days (\texttt{2026-12-16T08:55Z} to \texttt{2026-12-30T08:55Z}, $16{,}038$ settled contracts, $14{,}592$ with full 1-minute spot bars).
-
-Signal overlap anatomy (`T1=120s@10bps` vs.\ `T2=60s@8bps`) explains the structural advantage: $393/\text{day}$ contracts signal at both windows ($98.73\%$ T1 / $99.64\%$ T2), $59/\text{day}$ signal at `T1-only` ($77.93\%$ win rate---early moves that fade by $60\text{s}$), and $195/\text{day}$ signal at `T2-only` ($99.20\%$ win rate---minute-4 breakouts missed by any $120\text{s}$-only rule). Table~3 compares 1-tier and 2-tier policies across ideal fills and three realistic $(p_{120}, p_{60})$ fill-probability regimes.
-
-\begin{table}[!htbp]
-\centering
-\caption{14-day head-to-head comparison ($14{,}592$ contracts, Dec 16--30, 2026): ideal 100\% fill metrics, flat 1x max drawdown, and expected daily EV across realistic $(p_{120}/p_{60})$ fill-rate regimes.}
-\resizebox{\linewidth}{!}{%
-\begin{tabular}{l r r r r r r r}
+\begin{center}
+\begin{tabular}{@{}lrr@{}}
 \toprule
-\textbf{Policy (Flat 1x, $\le 1$ trade/contract)} & \textbf{Trd/d} & \textbf{Win \%} & \textbf{Ideal/d} & \textbf{MaxDD} & \textbf{Tight (40/10)} & \textbf{Mod (50/25)} & \textbf{Liq (60/50)} \\
+Rule & Signals per day & Correct direction \\
 \midrule
-1-Tier $60\text{s}@10\text{ bps}$ ($95\text{\textcent}$) [prev.] & 496 & 99.70\% & $+\$18.33$ & $-\$1.92$ & $+\$1.83$ & $+\$4.58$ & $+\$9.17$ \\
-1-Tier $60\text{s}@8\text{ bps}$ ($95\text{\textcent}$)         & 589 & 99.49\% & $+\$20.54$ & $-\$2.84$ & $+\$2.05$ & $+\$5.13$ & $+\$10.27$ \\
-1-Tier $120\text{s}@10\text{ bps}$ ($90\text{\textcent}$)       & 452 & 96.03\% & $+\$22.73$ & $-\$8.79$ & $+\$9.09$ & $+\$11.36$ & $+\$13.64$ \\
-\midrule
-2-Tier A: $120\text{s}@15(93\text{\textcent}) + 60\text{s}@8(95\text{\textcent})$ & 603 & 98.57\% & $+\$20.95$ & $-\$6.60$ & $+\$5.71$ & $+\$8.97$ & $+\$13.42$ \\
-\textbf{2-Tier E: PerAsset($93\text{\textcent}$) + $60\text{s}@8(95\text{\textcent})$} & \textbf{607} & \textbf{98.69\%} & \textbf{+\$21.56} & \textbf{-\$5.64} & \textbf{+\$5.73} & \textbf{+\$9.05} & \textbf{+\$13.60} \\
-\textbf{2-Tier B: $120\text{s}@10(90\text{\textcent}) + 60\text{s}@8(95\text{\textcent})$} & \textbf{647} & \textbf{96.99\%} & \textbf{+\$28.97} & $-\$9.79$ & \textbf{+\$10.57} & \textbf{+\$14.71} & \textbf{+\$19.62} \\
-2-Tier D: $120\text{s}@8(90\text{\textcent}) + 60\text{s}@5(95\text{\textcent})$  & 799 & 95.50\% & $+\$23.48$ & $-\$17.87$ & $+\$9.43$ & $+\$12.94$ & $+\$16.90$ \\
+Final minute only, 0.08\% move & 589 & 99.49\% \\
+Two windows, asset-specific early rule & 607 & 98.69\% \\
+Two windows, looser early rule & 647 & 96.99\% \\
 \bottomrule
-\end{tabular}%
-}
-\end{table}
+\end{tabular}
+\end{center}
 
-The choppier first week (Dec 16--23) exposed key risk trade-offs: `2-Tier D` suffered $-\$17.87$ MaxDD for lower EV than `2-Tier B`, while \textbf{2-Tier E} strictly dominated `2-Tier A` on every metric (higher win rate $98.69\%$, higher EV $+\$21.56/\text{day}$, and $-\$1.00$ smaller MaxDD at $-\$5.64$) by filtering out HYPE's 2-minute reversals. Under tight late-window liquidity ($40\%/10\%$), 2-Tier E delivers $3.1\times$ higher expected daily EV than the prior single-tier baseline ($+\$5.73$ vs.\ $+\$1.83$), while `2-Tier B` reaches $5.8\times$ ($+\$10.57/\text{day}$) once bankroll size supports a $-\$9.79$ drawdown.
+The asset-specific rule added about 18 signals per day and gave up 0.80 percentage points of accuracy. We kept it for paper testing to see whether earlier prices compensate for the extra losses. The study lacked historical order books, so we cannot tell how often those prices were available. The simulator also tests 15-minute bonding. These figures cover five-minute contracts only.
 
-\takeaway{Production 2-Tier E Deployment}{We implemented \textbf{2-Tier E} in \texttt{src/bonding.rs}, \texttt{src/main.rs}, \texttt{src/paper.rs}, \texttt{src/dashboard.rs}, and \texttt{src/dashboard.html} with a live dashboard toggle (\texttt{early\_tier\_enabled}), dynamic balance-scaled contract sizing ($\text{available\_budget} = (\text{poly\_cash} + \text{bonds\_locked}) \times \text{alloc\_pct}/100 - \text{bonds\_locked}$, sweeping $q \in [1, 100]$), and per-tier telemetry logging.}
+\newpage
+\labeltext{EXECUTION \quad / \quad WHAT CHANGED AND WHAT WE OBSERVED}
+{\LARGE\bfseries\color{ink} What survives a second look?\par}
 
-\section{Live Verification and Remaining Limitations}
+\heading{How the simulator changed}
 
-Post-deployment live telemetry (\texttt{2026-12-30T09:13:02Z} to \texttt{09:14:49Z}, 12 scans / 48 asset evaluations) verified that 2-Tier E is executing cleanly across all 4 assets with 0 errors: $24$ Tier 1 evaluations enforced exact per-asset thresholds (`BTC 15 / ETH 12 / SOL 12 / HYPE 29 bps` at `85c--93c`), including rejecting a live $90\text{\textcent}$ BTC NO ask at $107\text{s}$ remaining (`MOVE\_BELOW\_THRESHOLD`), followed by $24$ Tier 2 evaluations inside $60\text{s}$ (`90c--97c`, updated to `8 bps` via the dashboard).
+The published build at \texttt{c9ef1dc} checked a candidate once after a second and assumed both sides filled together. In a short 167-scan sample, nine candidates reached that check. Five fell below the profit threshold, two failed the depth or cash check and two opened. An opening tells us nothing about the eventual profit.
 
-Two caveats remain for ongoing paper validation: (1) even a 14-day window may understate extreme macro-release tail events where a single loss at $93\text{\textcent}$--$97\text{\textcent}$ offsets $15$--$30$ wins; and (2) exact live fill rates in the $85\text{\textcent}$--$93\text{\textcent}$ Tier 1 band versus the $90\text{\textcent}$--$97\text{\textcent}$ Tier 2 band must be measured over 24--48 hours of continuous L2 order-book logging in \texttt{research-telemetry.jsonl} before deciding whether to relax Tier 1 toward \textbf{2-Tier B}.
+The revised local experiment checks again at one and two seconds. It sets limits, waits for a simulated delay and samples the books again. We tested with an extra half-cent of adverse price movement per contract on each side. The planned delay was half a second. The sample below never reached that step.
 
-\begin{thebibliography}{9}
-\bibitem{predictionarb}
-Prediction-Arb Repository, \emph{Kalshi $\times$ Polymarket US 15-Minute Arbitrage \& 5-Minute Two-Tier TWAP Bonding Paper Trader}, local codebase (\texttt{src/bonding.rs}, \texttt{src/markets.rs}, \texttt{src/main.rs}, \texttt{src/paper.rs}, \texttt{scripts/backtest-bonds.cjs}), Dec.\ 2026.
+Suppose Kalshi fills five contracts and Polymarket fills three. The simulator tries to sell the extra two using the available bids. It records fees and any loss. If there are no buyers, the remaining contracts stay exposed until settlement. Bond entries also get fresh price and timing checks.
 
-\bibitem{templates}
-Prediction-Arb Schema-3 Settlement Templates (\texttt{approved-templates.json}), CF Benchmarks Real-Time Index specifications (\texttt{BRTI}, \texttt{ETHUSD\_RTI}, \texttt{SOLUSD\_RTI}, \texttt{HYPEUSD\_RTI}), Dec.\ 2026.
+\heading{What we observed after the restart}
 
-\bibitem{kalshi_hist}
-Kalshi API Documentation, \emph{Historical Data \& Get Historical Trades}, \url{https://docs.kalshi.com/getting_started/historical_data}.
+We examined 99 completed scans on December 30, from 19:55:06 to 20:03:55 UTC. All seven arbitrage candidates fell below the minimum profit on the first recheck. No bond opened either. The two samples cover different times and market conditions. We cannot tell from these counts whether the new rules improved returns.
 
-\bibitem{poly_hist}
-Macro Markets Engineering Note, \emph{Prediction Market Price History API}, \url{https://macro.markets/blog/prediction-market-price-history-api}.
-\end{thebibliography}
+Each scan checked both venues for each asset. Of 198 observations per asset, the simulator classified 180 as usable for Bitcoin, 174 for Ether, 160 for Solana and 128 for HYPE. HYPE had 33 one-sided books, 28 rejected books, eight missing listings and one additional stale observation.
+
+We added direct lookups for missing listings and retries around contract changes. A listing can still have no buyer or seller. The scanner rejects stale prices and normally checks every five seconds. Repeated thin Bitcoin or Ether books can slow that to ten seconds. Kalshi's REST books lack an exchange timestamp, so local receipt time alone cannot prove quote age.
+
+\heading{Exits, cash and the next test}
+
+For paired positions we compare holding to settlement with selling early. The default early-exit target is a 3\% return after costs, subject to executable bids. If an open position lacks a fresh exit price, the revised dashboard labels the total as unavailable. A winning payout estimate is a separate figure.
+
+Both strategies share funds. Bonding has a configurable cap on Polymarket cash. The default 70/30 imbalance rule pauses entries and can close profitable pairs before moving simulated cash back toward an even split. Transfer costs count against results.
+
+The next test should compare the strategies on new data, including missed fills, hedge losses, fees and unpriced exits. Keep the earlier portfolio history separate. A high rate of correct predictions cannot establish executable profit.
 
 \end{document}
