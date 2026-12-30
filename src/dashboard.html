@@ -119,7 +119,7 @@ function renderPaper(p){
 }
 function filterResearchRows(rows,filter){return filter==='all'?rows:rows.filter(row=>row.venue===filter)}
 function renderResearchRows(rows){
-  const filter=$('pair-filter').value,matched=filterResearchRows(rows,filter),recent=matched.slice(-75).reverse();
+  const filter=$('pair-filter').value,matched=filterResearchRows(rows,filter),recent=matched.slice(-10).reverse();
   $('table-count').textContent='Showing '+recent.length+' of '+matched.length+' matching estimates (latest '+rows.length+' loaded)';
   const tb=$('rows'),rf=JSON.stringify([filter,recent]);
   if(!held(tb)&&tb.dataset.fingerprint!==rf){
