@@ -705,7 +705,8 @@ impl State {
     fn venue_totals(&self) -> (u64, u64) {
         let (kl, pl) = self.leads_locked_by_venue();
         let k_locked: u64 = self.open.iter().map(|t| t.basis(0)).sum::<u64>() + kl;
-        let p_locked: u64 = self.open.iter().map(|t| t.basis(1)).sum::<u64>() + self.bonds_locked() + pl;
+        let p_locked: u64 =
+            self.open.iter().map(|t| t.basis(1)).sum::<u64>() + self.bonds_locked() + pl;
         (
             self.kalshi_cash.saturating_add(k_locked),
             self.poly_cash.saturating_add(p_locked),
@@ -1142,11 +1143,17 @@ impl State {
                 let total = trade.total();
                 match trade.venue {
                     Venue::Kalshi => {
-                        ensure!(total <= self.kalshi_cash, "insufficient Kalshi cash for lead");
+                        ensure!(
+                            total <= self.kalshi_cash,
+                            "insufficient Kalshi cash for lead"
+                        );
                         self.kalshi_cash -= total;
                     }
                     Venue::Poly => {
-                        ensure!(total <= self.poly_cash, "insufficient Polymarket cash for lead");
+                        ensure!(
+                            total <= self.poly_cash,
+                            "insufficient Polymarket cash for lead"
+                        );
                         self.poly_cash -= total;
                     }
                 }
@@ -1663,11 +1670,18 @@ impl Ledger {
             json!({"strategy":"bond","asset":b.asset,"route":bond_route(b),"opened":b.opened,"matures":b.matures,"closed":Value::Null,"qty":b.qty,"cost":usd(b.cost),"fees":usd(b.fee),"reserve":0.0,"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(b.est_net()),"current_net":Value::Null,"current_return_pct":Value::Null,"settlement_source":Value::Null,"awaiting_settlement":now>=b.window_start+b.window_secs(),"won":Value::Null})
         }));
         let lead_route = |l: &LeadTrade| -> String {
-            let v = if l.venue == Venue::Kalshi { "Kalshi" } else { "Polymarket" };
+            let v = if l.venue == Venue::Kalshi {
+                "Kalshi"
+            } else {
+                "Polymarket"
+            };
             let side = if l.side_yes { "YES" } else { "NO" };
             let avg_cents = l.cost as f64 / (l.qty as f64 * ONE as f64) * 100.0;
             let gap_cents = l.lead_gap_micro as f64 / 10_000.0;
-            format!("Lead ({}) -> {v} {side} @ {avg_cents:.1}c (+{gap_cents:.1}c lag)", l.lead_source)
+            format!(
+                "Lead ({}) -> {v} {side} @ {avg_cents:.1}c (+{gap_cents:.1}c lag)",
+                l.lead_source
+            )
         };
         open.extend(s.leads_open.iter().map(|l| {
             let mark = self

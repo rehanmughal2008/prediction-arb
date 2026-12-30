@@ -1754,14 +1754,12 @@ impl Scanner {
                             pair.kalshi.asset.name(),
                             pair.kalshi.window_start,
                         )
-                        && !g.ledger.bond_conflict(
-                            pair.kalshi.asset.name(),
-                            pair.kalshi.window_start,
-                        )
-                        && !g.ledger.has_lead_for_window(
-                            pair.kalshi.asset.name(),
-                            pair.kalshi.window_start,
-                        )
+                        && !g
+                            .ledger
+                            .bond_conflict(pair.kalshi.asset.name(), pair.kalshi.window_start)
+                        && !g
+                            .ledger
+                            .has_lead_for_window(pair.kalshi.asset.name(), pair.kalshi.window_start)
                 })
                 .cloned()
                 .collect();
@@ -1882,11 +1880,17 @@ impl Scanner {
                 continue;
             };
             let Ok(raw_book) = book_res else {
-                audit.push("leads", json!({"key": sig.key, "status": "FILL_BOOK_ERROR"}));
+                audit.push(
+                    "leads",
+                    json!({"key": sig.key, "status": "FILL_BOOK_ERROR"}),
+                );
                 continue;
             };
             if !fresh_book(&raw_book, sig.lag_market.venue) {
-                audit.push("leads", json!({"key": sig.key, "status": "STALE_FILL_BOOK"}));
+                audit.push(
+                    "leads",
+                    json!({"key": sig.key, "status": "STALE_FILL_BOOK"}),
+                );
                 continue;
             }
             let stressed = execution::stressed(&raw_book);
@@ -1897,10 +1901,9 @@ impl Scanner {
             if guard.ledger.needs_rebalance()
                 || !guard.ledger.arb_enabled()
                 || guard.ledger.seen_lead(&sig.key)
-                || guard.ledger.has_lead_for_window(
-                    sig.lag_market.asset.name(),
-                    sig.lag_market.window_start,
-                )
+                || guard
+                    .ledger
+                    .has_lead_for_window(sig.lag_market.asset.name(), sig.lag_market.window_start)
             {
                 continue;
             }
@@ -1946,7 +1949,9 @@ impl Scanner {
                 opened,
                 secs_left,
                 window_start: sig.lag_market.window_start,
-                matures: sig.lag_market.window_start + leading::WINDOW_SECS_15M + leading::SETTLEMENT_DELAY,
+                matures: sig.lag_market.window_start
+                    + leading::WINDOW_SECS_15M
+                    + leading::SETTLEMENT_DELAY,
                 qty: fill.qty,
                 cost: fill.cost,
                 fee: fill.fee,
@@ -1956,7 +1961,11 @@ impl Scanner {
             };
             match guard.ledger.open_lead(trade.clone()) {
                 Ok(()) => {
-                    let vname = if trade.venue == Venue::Kalshi { "Kalshi" } else { "Polymarket" };
+                    let vname = if trade.venue == Venue::Kalshi {
+                        "Kalshi"
+                    } else {
+                        "Polymarket"
+                    };
                     let side = if trade.side_yes { "YES" } else { "NO" };
                     let avg = trade.cost as f64 / (trade.qty as f64 * ONE as f64) * 100.0;
                     let gap_c = trade.lead_gap_micro as f64 / 10_000.0;
@@ -2207,7 +2216,11 @@ async fn settle_batch(api: &Api, controls: &controls::Shared, cursor: &mut usize
                 };
                 if let Some(s) = settled {
                     let tag = if s.won() { "WIN" } else { "LOSS" };
-                    let vname = if s.trade.venue == Venue::Kalshi { "Kalshi" } else { "Polymarket" };
+                    let vname = if s.trade.venue == Venue::Kalshi {
+                        "Kalshi"
+                    } else {
+                        "Polymarket"
+                    };
                     println!(
                         "[LEAD SETTLED] {vname} {} {} | {tag} | net {} USD",
                         s.trade.asset,

@@ -38,15 +38,15 @@ impl Default for LeadPolicy {
     fn default() -> Self {
         Self {
             enabled: true,
-            min_gap_micro: 40_000,        // 4.0c lead-lag gap with spot confirmation
+            min_gap_micro: 40_000, // 4.0c lead-lag gap with spot confirmation
             pure_cross_gap_micro: 60_000, // 6.0c pure cross-venue lag without spot impulse
-            min_spot_impulse_bps: 12,     // 0.12% short-horizon spot impulse
-            min_price: 200_000,           // 20c floor
-            max_price: 850_000,           // 85c ceiling
-            min_secs_left: 120,           // stay clear of 120s near-expiry bonding window
-            max_secs_left: 840,           // skip first 60s of window discovery
-            max_trade_usd: 5 * ONE,       // $5.00 max commitment per lead event
-            max_venue_pct: 10,            // max 10% of lagging venue cash per trade
+            min_spot_impulse_bps: 12, // 0.12% short-horizon spot impulse
+            min_price: 200_000,    // 20c floor
+            max_price: 850_000,    // 85c ceiling
+            min_secs_left: 120,    // stay clear of 120s near-expiry bonding window
+            max_secs_left: 840,    // skip first 60s of window discovery
+            max_trade_usd: 5 * ONE, // $5.00 max commitment per lead event
+            max_venue_pct: 10,     // max 10% of lagging venue cash per trade
         }
     }
 }
@@ -90,7 +90,11 @@ impl LeadTrade {
         i128::from(self.est_payout()) - i128::from(self.total())
     }
     pub fn validate(&self) -> Result<()> {
-        let vtag = if self.venue == Venue::Kalshi { "K" } else { "P" };
+        let vtag = if self.venue == Venue::Kalshi {
+            "K"
+        } else {
+            "P"
+        };
         ensure!(
             markets::Asset::from_name(&self.asset).is_some()
                 && self.key == format!("LEAD:{vtag}:{}:{}", self.asset, self.window_start),
@@ -302,12 +306,7 @@ pub fn evaluate_pair(
 
         let (lag_market, lag_side_yes, lag_book, venue_cash) = match lag_venue {
             Venue::Kalshi => (kalshi, dir_up, k_book, cash.0),
-            Venue::Poly => (
-                poly,
-                if aligned { dir_up } else { !dir_up },
-                p_book,
-                cash.1,
-            ),
+            Venue::Poly => (poly, if aligned { dir_up } else { !dir_up }, p_book, cash.1),
         };
         let budget = policy.trade_budget(venue_cash);
         if budget < lag_ask {
