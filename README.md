@@ -1,4 +1,51 @@
-# Prediction Arb 2.4 — BTC and ETH 15-minute research
+<p align="center"><img src="docs/visuals/banner.svg" alt="Prediction Arb — cross-venue paper trading research" width="100%"></p>
+
+<p align="center"><strong>Market microstructure · Execution research · Portfolio simulation</strong></p>
+<p align="center"><code>Rust</code> &nbsp; <code>v0.2.8</code> &nbsp; <code>BTC + ETH</code> &nbsp; <code>Paper trading only</code></p>
+
+## Overview
+
+Prediction Arb is a local quantitative research platform comparing 15-minute directional contracts on Kalshi and Polymarket US. It combines fee-aware opportunity discovery, staged quote verification, a virtual portfolio and persistent research telemetry.
+
+| Market research | Paper portfolio | Infrastructure |
+| :--- | :--- | :--- |
+| Complementary contract pricing | Independent venue balances | Adaptive 5–10s polling |
+| Depth-aware fee estimates | Configurable 3% take-profit | Cached dashboard state |
+| Exact settlement-rule matching | Verified binary settlement | Rotating telemetry archives |
+| One-hour price charts | Paginated trade history | API usage and latency metrics |
+
+## How it works
+
+```mermaid
+flowchart TD
+    K[Kalshi] --> S[Market discovery]
+    P[Polymarket US] --> S
+    S --> M[Match rules, window and target]
+    M --> Q[Fresh books and net profit]
+    Q --> V{Eligible opportunity?}
+    V -->|No| S
+    V -->|Yes| C["+1s: confirm"]
+    C --> E["+2s: final quote"]
+    E --> L[Simulated fill if all checks pass]
+    L --> J[Durable paper journal]
+    J --> D[Local dashboard]
+    L --> X[Take-profit or verified settlement]
+    X --> J
+```
+
+## Quick start
+
+```powershell
+cargo build --release --locked
+cargo run --release -- --dashboard
+```
+
+Open **http://127.0.0.1:8788**. Use `cargo run --release -- --diagnose` to check live market connectivity without creating trades.
+
+> [!IMPORTANT]
+> Research and paper trading only. Simulated fills are not actual executions, and results do not establish real-world profitability.
+
+## Technical documentation
 
 A local Rust application for **paper trading only** using publicly available Kalshi and Polymarket US market data. No credentials, wallets, deposits, trading endpoints, or real orders. Nothing here establishes that a strategy is profitable.
 
