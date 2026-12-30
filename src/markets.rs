@@ -434,9 +434,25 @@ pub fn scope_counts(markets: &[Market]) -> String {
         .join(", ")
 }
 fn select_current(mut out: Vec<Market>) -> Vec<Market> {
+    // Search can expose multiple distinct contracts for the same asset/window.
+    // Do not choose an arbitrary lexicographically first slug and discard the others.
+    let mut selected = Vec::<Market>::new();
     out.sort_by_key(|m| (m.asset, m.window_end, m.target.is_none(), m.id.clone()));
-    out.dedup_by(|a, b| a.asset == b.asset);
-    out
+    for m in out {
+        if selected.iter().any(|x| x.venue == m.venue && x.id == m.id) {
+            continue;
+        }
+        let cap = if m.venue == Venue::Poly { 3 } else { 1 };
+        if selected
+            .iter()
+            .filter(|x| x.venue == m.venue && x.asset == m.asset)
+            .count()
+            < cap
+        {
+            selected.push(m);
+        }
+    }
+    selected
 }
 impl Api {
     pub fn new() -> Result<Self> {
@@ -444,7 +460,7 @@ impl Api {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .redirect(reqwest::redirect::Policy::none())
-                .user_agent("PredictionArbResearch/2.0")
+                .user_agent("PredictionArbResearch/2.1")
                 .build()?,
         })
     }
@@ -452,6 +468,8 @@ impl Api {
         let res = self
             .client
             .get(url)
+            .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store")
+            .header(reqwest::header::PRAGMA, "no-cache")
             .send()
             .await
             .map_err(|e| e.without_url())
@@ -460,6 +478,14 @@ impl Api {
             res.status().is_success(),
             "market API HTTP {}",
             res.status()
+        );
+        ensure!(
+            res.headers().get(reqwest::header::AGE).map_or(true, |h| h
+                .to_str()
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                == Some(0)),
+            "cached HTTP response rejected (Age header)"
         );
         Ok(res
             .json()
@@ -554,9 +580,7 @@ impl Api {
                 }
                 Err(e) => notes.push(format!("close-window catalog error: {e:#}")),
             }
-            if ![Asset::Btc, Asset::Eth]
-                .iter()
-                .all(|a| out.iter().any(|m| m.asset == *a))
+            // Always sample targeted search as a fallback, even when nearby catalog has a slug.
             {
                 let (b, e) = tokio::join!(
                     self.poly_search("BTC Up or Down 15 min"),
@@ -622,20 +646,25 @@ impl Api {
         })
     }
     pub async fn settled_yes(&self, venue: Venue, id: &str) -> Option<bool> {
-        if !valid_id(id) {
-            return None;
-        }
+        self.settlement_diagnostic(venue, id).await.ok().flatten()
+    }
+    pub async fn settlement_diagnostic(&self, venue: Venue, id: &str) -> Result<Option<bool>> {
+        ensure!(valid_id(id), "invalid settlement id");
         match venue {
             Venue::Kalshi => {
-                let v = self.get(&format!("{K}/markets/{id}")).await.ok()?;
-                parse_kalshi_settlement(&v, id)
+                let v = self.get(&format!("{K}/markets/{id}")).await?;
+                Ok(parse_kalshi_settlement(&v, id))
             }
             Venue::Poly => {
                 // The documented market metadata endpoint is singular /market/slug.
                 let metadata_url = format!("{P}/market/slug/{id}");
                 let price_url = format!("{P}/markets/{id}/settlement");
                 let (metadata, price) = tokio::join!(self.get(&metadata_url), self.get(&price_url));
-                parse_poly_settlement(&metadata.ok()?, &price.ok()?, id)
+                Ok(parse_poly_settlement(
+                    &metadata.context("market metadata lookup")?,
+                    &price.context("market settlement lookup")?,
+                    id,
+                ))
             }
         }
     }
@@ -1006,6 +1035,19 @@ mod tests {
             parse_poly_settlement(&p, &json!({"slug":"p","settlement":1}), "p"),
             None
         );
+    }
+    #[test]
+    fn catalog_keeps_distinct_alternate_polymarket_slugs() {
+        let start = START / 900 * 900;
+        let mut a = poly_market(&p("btc", start, start + 900, 100_000.25), start + 1).unwrap();
+        a.id = "cpc-btc".into();
+        let mut b = a.clone();
+        b.id = "cpcbtc-btc".into();
+        let mut eth = poly_market(&p("eth", start, start + 900, 100_000.25), start + 1).unwrap();
+        eth.id = "eth".into();
+        let selected = select_current(vec![a.clone(), a, b, eth]);
+        assert_eq!(selected.len(), 3);
+        assert_eq!(selected.iter().filter(|m| m.asset == Asset::Btc).count(), 2);
     }
     #[test]
     fn asymmetric_funding_and_exit_fees() {

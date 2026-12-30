@@ -377,6 +377,7 @@ impl Ledger {
     pub fn equity(&self) -> u64 {
         self.state.equity()
     }
+    #[cfg(test)]
     pub fn cash(&self) -> u64 {
         self.state.cash()
     }

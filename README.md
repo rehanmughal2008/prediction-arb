@@ -1,4 +1,4 @@
-# Prediction Arb 2.0 — BTC and ETH 15-minute research
+# Prediction Arb 2.1 — BTC and ETH 15-minute research
 
 A local Rust application for **paper trading only** using publicly available Kalshi and Polymarket US market data. No credentials, wallets, deposits, trading endpoints, or real orders. Nothing here establishes that a strategy is profitable.
 
@@ -14,6 +14,7 @@ Alternatively double-click Start Dashboard.cmd after building. The dashboard lis
 - --dashboard: scanner and dashboard (also the default with no arguments).
 - --dashboard-only: display saved simulation without fetching books or settling positions.
 - --diagnose: read-only live API/catalog/book checks, without creating research or paper logs.
+- --diagnose-settlement KALSHI_TICKER POLYMARKET_SLUG: read-only test of both providers’ official binary settlement parsers on a finalized pair; prints unavailable or pending outcomes without modifying the ledger.
 - --once: a single research scan; no paper fill without a prior confirming scan.
 - --watch: scanner without dashboard.
 - --demo: synthetic math demonstration only.
@@ -21,11 +22,11 @@ Alternatively double-click Start Dashboard.cmd after building. The dashboard lis
 
 ## Scope and market review
 
-- BTC and ETH current UTC-aligned 15-minute directional markets only, up to four books. Kalshi uses KXBTC15M and KXETH15M; Polymarket US uses a bounded catalog and targeted fallback searches.
+- BTC and ETH current UTC-aligned 15-minute directional markets only, up to eight books (one Kalshi and up to three distinct Polymarket slugs per asset). Kalshi uses KXBTC15M and KXETH15M; Polymarket US uses a bounded catalog and targeted searches, retaining up to three genuine distinct slugs per asset so one 404 does not suppress other books. No guessed slugs or mismatched books.
 - Exact asset, window and known equal USD price target are required before comparing routes. Matching targets alone do NOT prove equivalent settlement. Missing/mismatched data fails closed.
-- Catalog refreshes on expiration and every 30 seconds (10 when assets/targets are missing). Books are requested concurrently with a 5-second target interval, skipped ticks instead of overlapping requests, 2-second local age limit, 750-ms inter-venue skew and Polymarket server-time check.
+- Catalog refreshes on expiration and every 30 seconds (10 when assets/targets are missing). Books are requested concurrently with a 5-second target interval, skipped ticks instead of overlapping requests, 2-second local age limit, 750-ms inter-venue skew and Polymarket server-time check. Requests ask for uncached responses and explicitly cached responses are rejected. Kalshi public REST does not document an exchange quote timestamp; local receipt checks do not establish quote age. Set PRED_REQUIRE_EXCHANGE_TIMESTAMP=1 to block paper entries when either exchange timestamp is missing.
 - Unreviewed matches are **research diagnostics only**, never paper positions. To authorize a pair, inspect the full rules, price index, averaging period, ties, cancellation, payout and applicable fee terms; then populate the exact approval example shown in the dashboard. approved-pairs.json compares the full IDs, rules and closing times.
-- Reusable template approvals must explicitly have schema_version: 2 and exact kalshi_template/poly_template text, from the dashboard or --diagnose. Only the machine-generated window/target metadata is normalized; every numeric settlement term in the underlying rules remains unchanged. Older hash-based templates are preserved in approved-templates.json but ignored until reviewed and replaced with v2 entries. No prior approval is assumed valid.
+- Reusable template approvals must explicitly have schema_version: 3 and exact kalshi_template/poly_template text, from the dashboard or --diagnose. Only the machine-generated window/target metadata and exact timezone-validated Eastern boundary phrases are normalized; numeric settlement terms remain unchanged. Schema-1 hashes and schema-2 templates are ignored. Schema-3 BTC/ETH approvals are scoped to the exact supplied diagnostic rules and paper-only modeled fees; substantive rule changes require new review.
 - Paper entries require a reviewed match, two successive fresh observations of the same route and quantity (within 15 seconds), remaining window time of at least 60 seconds, adequate depth, and minimum $0.02 total net after modeled fees/reserve. The second quote must independently satisfy all entry checks, including venue cash. A paper fill is an assumption, not a real or guaranteed fill.
 - The fee calculation uses fixed-point USD microdollars, whole-contract depth, modeled taker fees, and $0.01 per pair safety reserve charged as a conservative simulated cost. Verify fee schedules and approved venue multipliers before trusting estimates. No rebates or actual fees are claimed.
 - Research direction comparisons use a hypothetical half-budget-per-venue allocation; actual paper entries use each venue's independently tracked available cash.

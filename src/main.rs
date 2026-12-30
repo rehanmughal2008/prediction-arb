@@ -95,9 +95,62 @@ fn approved(k: &Market, p: &Market, config: &Value) -> Option<Match> {
     }
     None
 }
+// US Eastern daylight saving since 2007. Unknown older dates produce no
+// reusable template; the exact per-market approval remains available.
+fn eastern_window_phrases(utc: u64) -> Option<Vec<String>> {
+    let utc_string = markets::utc_format(utc);
+    let year: u32 = utc_string.get(..4)?.parse().ok()?;
+    if !(2007..=2100).contains(&year) {
+        return None;
+    }
+    let first_sunday = |month: u32| -> Option<u32> {
+        let t = utc_seconds(&format!("{year:04}-{month:02}-01T00:00:00Z"))?;
+        Some(1 + ((7 - (t / 86400 + 4) % 7) % 7) as u32)
+    };
+    let mar = first_sunday(3)? + 7;
+    let nov = first_sunday(11)?;
+    let dst = utc >= utc_seconds(&format!("{year:04}-03-{mar:02}T07:00:00Z"))?
+        && utc < utc_seconds(&format!("{year:04}-11-{nov:02}T06:00:00Z"))?;
+    let local = markets::utc_format(utc.checked_sub(if dst { 4 * 3600 } else { 5 * 3600 })?);
+    let yr = local.get(..4)?;
+    let mo: usize = local.get(5..7)?.parse().ok()?;
+    let day: u32 = local.get(8..10)?.parse().ok()?;
+    let hour: u32 = local.get(11..13)?.parse().ok()?;
+    let minute = local.get(14..16)?;
+    let names = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let month = *names.get(mo.checked_sub(1)?)?;
+    let clock = format!("{}:{minute}", if hour % 12 == 0 { 12 } else { hour % 12 });
+    let meridiem = if hour < 12 { "AM" } else { "PM" };
+    let mut values = vec![];
+    for zone in ["ET", if dst { "EDT" } else { "EST" }] {
+        for name in [month, &month[..3]] {
+            for space in ["", " "] {
+                values.push(format!(
+                    "{clock}{space}{meridiem} {zone} on {name} {day}, {yr}"
+                ));
+            }
+        }
+    }
+    values.sort_by_key(|x| std::cmp::Reverse(x.len()));
+    values.dedup();
+    Some(values)
+}
 fn normalize_rule_template(m: &Market) -> Option<String> {
-    // Only normalize the exact machine-generated window/target in the appended metadata.
-    // All digits/punctuation in actual exchange rules (including averaging periods) survive.
+    // Normalize exact boundary phrases and machine-generated window/target metadata.
+    // Other digits and punctuation in exchange rules (including averaging periods) survive.
     let (body, meta) = m.rules.rsplit_once('\n')?;
     let prefix = if m.venue == Venue::Kalshi {
         "Series: "
@@ -116,9 +169,19 @@ fn normalize_rule_template(m: &Market) -> Option<String> {
     if !meta.contains(&dynamic) {
         return None;
     }
+    let mut normalized = body.to_owned();
+    // Replace only exact, validated Eastern boundary phrases. Wrong dates, DST, start/end
+    // swaps, averaging durations, thresholds and numerical clauses are never wildcarded.
+    for (at, marker) in [(m.window_end, "<END_ET>"), (m.window_start, "<START_ET>")] {
+        if let Some(phrases) = eastern_window_phrases(at) {
+            for phrase in phrases {
+                normalized = normalized.replace(&phrase, marker);
+            }
+        }
+    }
     Some(format!(
         "{}\n{}",
-        body,
+        normalized,
         meta.replacen(
             &dynamic,
             "UTC window: <WINDOW>; target (USD micro): <TARGET>",
@@ -133,7 +196,7 @@ fn approved_by_template(k: &Market, p: &Market, templates: &Value) -> Option<Mat
     let kr = normalize_rule_template(k)?;
     let pr = normalize_rule_template(p)?;
     for row in templates.as_array()? {
-        if row["schema_version"].as_u64() != Some(2)
+        if row["schema_version"].as_u64() != Some(3)
             || row["asset"].as_str() != Some(k.asset.name())
         {
             continue;
@@ -243,6 +306,9 @@ fn utc_seconds(s: &str) -> Option<u64> {
         - 1;
     u64::try_from(days * 86400 + h * 3600 + mi * 60 + sec).ok()
 }
+fn strict_exchange_timestamps() -> bool {
+    env::var("PRED_REQUIRE_EXCHANGE_TIMESTAMP").is_ok_and(|v| v == "1")
+}
 fn timing(k: &Book, p: &Book) -> bool {
     let skew = if k.received >= p.received {
         k.received.duration_since(p.received)
@@ -252,6 +318,11 @@ fn timing(k: &Book, p: &Book) -> bool {
     skew <= Duration::from_millis(750)
         && k.received.elapsed() <= Duration::from_secs(2)
         && p.received.elapsed() <= Duration::from_secs(2)
+        && k.server_time
+            .as_deref()
+            .map_or(!strict_exchange_timestamps(), |t| {
+                utc_seconds(t).is_some_and(|x| now().abs_diff(x) <= 10)
+            })
         && p.server_time
             .as_deref()
             .and_then(utc_seconds)
@@ -476,7 +547,9 @@ impl Scanner {
             .iter()
             .chain(&self.poly)
             .any(|m| !m.active_at(t));
-        let missing = self.kalshi.len() < 2 || self.poly.len() < 2;
+        let missing = [markets::Asset::Btc, markets::Asset::Eth].iter().any(|a| {
+            !self.kalshi.iter().any(|m| m.asset == *a) || !self.poly.iter().any(|m| m.asset == *a)
+        });
         let unknown = self
             .kalshi
             .iter()
@@ -512,18 +585,27 @@ impl Scanner {
             match result {
                 Ok((m, Ok(b))) => {
                     health.push(format!(
-                        "{} {}: {}ms, {} YES / {} NO levels",
+                        "{} {} ({}): {}ms, {} YES / {} NO levels; timestamp: {}",
                         m.venue.name(),
                         m.asset.name(),
+                        m.id,
                         b.elapsed,
                         b.yes.len(),
-                        b.no.len()
+                        b.no.len(),
+                        b.server_time
+                            .as_deref()
+                            .unwrap_or("not provided; local receipt only")
                     ));
                     books.push((m, b));
                 }
                 Ok((m, Err(e))) => {
                     failed += 1;
-                    health.push(format!("{} {}: {e:#}", m.venue.name(), m.asset.name()));
+                    health.push(format!(
+                        "{} {} ({}): {e:#}",
+                        m.venue.name(),
+                        m.asset.name(),
+                        m.id
+                    ));
                 }
                 Err(e) => {
                     failed += 1;
@@ -829,10 +911,32 @@ impl Scanner {
 async fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args == ["--help"] {
-        println!("prediction-arb [--dashboard | --dashboard-only | --once | --watch | --demo | --diagnose]");
+        println!("prediction-arb [--dashboard | --dashboard-only | --once | --watch | --demo | --diagnose | --diagnose-settlement TICKER SLUG]");
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("--diagnose-settlement") {
+        ensure!(
+            args.len() == 3,
+            "usage: --diagnose-settlement KALSHI_TICKER POLYMARKET_SLUG"
+        );
+        let api = Api::new()?;
+        let (k, p) = tokio::join!(
+            api.settlement_diagnostic(Venue::Kalshi, &args[1]),
+            api.settlement_diagnostic(Venue::Poly, &args[2])
+        );
+        println!(
+            "Read-only settlement diagnostic | Kalshi {}: {:?} | Polymarket {}: {:?}",
+            args[1], k, args[2], p
+        );
+        if !matches!(k, Ok(Some(_))) || !matches!(p, Ok(Some(_))) {
+            println!("Pending/unsupported/unavailable result. No payout assumed; retry after both venues finalize.");
+        } else {
+            println!("Both venues returned binary outcomes. No journal changed.");
+        }
         return Ok(());
     }
     if args == ["--diagnose"] {
+        println!("Kalshi REST book does not document an exchange timestamp; local receipt checks are not exchange quote age. Strict timestamp mode: {}",strict_exchange_timestamps());
         let api = Api::new()?;
         let mut scanner = Scanner::new();
         scanner.refresh(&api).await?;
@@ -858,9 +962,6 @@ async fn main() -> Result<()> {
                     }
                     Err(e) => println!("{} {} | {}: {e:#}", venue.name(), m.id, m.title),
                 }
-                if usable >= 3 {
-                    break;
-                }
             }
             println!(
                 "{} usable books in diagnostic sample: {}",
@@ -879,9 +980,9 @@ async fn main() -> Result<()> {
                 d["kalshi_title"], d["poly_title"], d["status"]
             );
         }
-        for pair in scanner.pairs.iter().take(3) {
+        for pair in scanner.pairs.iter().take(8) {
             println!(
-                "Safe schema-2 templates ({}): Kalshi={:?} Polymarket={:?}",
+                "Safe schema-3 templates ({}): Kalshi={:?} Polymarket={:?}",
                 pair.kalshi.asset.name(),
                 normalize_rule_template(&pair.kalshi),
                 normalize_rule_template(&pair.poly)
@@ -889,7 +990,7 @@ async fn main() -> Result<()> {
             let (k, p) = tokio::join!(api.book(&pair.kalshi), api.book(&pair.poly));
             match (k, p) {
                 (Ok(k), Ok(p)) => println!(
-                    "Pair books: {} / {} | local freshness pass={} | manual review={}",
+                    "Pair books: {} / {} | local/request freshness pass={} | manual review={} (Kalshi exchange quote age may be unknown)",
                     pair.kalshi.id,
                     pair.poly.id,
                     timing(&k, &p),
@@ -1092,7 +1193,119 @@ mod tests {
         assert!(best_cross(d).unwrap().0.net < 0);
     }
     #[test]
-    fn template_v2_keeps_numeric_settlement_rules_and_rejects_legacy() {
+    fn eastern_rollover_normalizes_only_exact_endpoints() {
+        let make = |start: &str, body: &str| {
+            let start = utc_seconds(start).unwrap();
+            Market {
+                venue: Venue::Kalshi,
+                asset: markets::Asset::Btc,
+                id: "K".into(),
+                title: "test".into(),
+                window_start: start,
+                window_end: start + 900,
+                target: Some(100),
+                close: markets::utc_format(start + 900),
+                rules: format!(
+                    "{body}\nSeries: KXBTC15M; UTC window: {} to {}; target (USD micro): Some(100)",
+                    markets::utc_format(start),
+                    markets::utc_format(start + 900)
+                ),
+            }
+        };
+        let first = make(
+            "2026-12-30T01:30:00Z",
+            "60 seconds before 8:45 PM EST on Dec 29, 2026 versus 8:30 PM EST on December 29, 2026",
+        );
+        let next = make(
+            "2026-12-30T01:45:00Z",
+            "60 seconds before 9:00 PM EST on Dec 29, 2026 versus 8:45 PM EST on December 29, 2026",
+        );
+        assert_eq!(
+            normalize_rule_template(&first),
+            normalize_rule_template(&next)
+        );
+        let wrong = make(
+            "2026-12-30T01:45:00Z",
+            "60 seconds before 9:15 PM EST on Dec 29, 2026 versus 8:45 PM EST on December 29, 2026",
+        );
+        assert_ne!(
+            normalize_rule_template(&wrong),
+            normalize_rule_template(&next)
+        );
+        let summer = make(
+            "2026-07-01T03:45:00Z",
+            "60 seconds before 12:00 AM EDT on July 1, 2026 versus 11:45 PM EDT on June 30, 2026",
+        );
+        assert_eq!(
+            normalize_rule_template(&summer),
+            normalize_rule_template(&next)
+        );
+        let changed = make(
+            "2026-12-30T01:45:00Z",
+            "30 seconds before 9:00 PM EST on Dec 29, 2026 versus 8:45 PM EST on December 29, 2026",
+        );
+        assert_ne!(
+            normalize_rule_template(&changed),
+            normalize_rule_template(&next)
+        );
+    }
+    #[test]
+    fn shipped_rule_templates_match_rollovers_and_reject_drift() {
+        let templates: Value =
+            serde_json::from_str(include_str!("../approved-templates.json")).unwrap();
+        for row in templates
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["schema_version"] == 3)
+        {
+            let asset = if row["asset"] == "BTC" {
+                markets::Asset::Btc
+            } else {
+                markets::Asset::Eth
+            };
+            for start in ["2026-12-30T01:30:00Z", "2026-12-30T01:45:00Z"] {
+                let start = utc_seconds(start).unwrap();
+                let make = |venue: Venue, key: &str| {
+                    let rules = row[key]
+                        .as_str()
+                        .unwrap()
+                        .replace("<START_ET>", &eastern_window_phrases(start).unwrap()[0])
+                        .replace("<END_ET>", &eastern_window_phrases(start + 900).unwrap()[0])
+                        .replace(
+                            "<WINDOW>",
+                            &format!(
+                                "{} to {}",
+                                markets::utc_format(start),
+                                markets::utc_format(start + 900)
+                            ),
+                        )
+                        .replace("<TARGET>", "Some(100)");
+                    Market {
+                        venue,
+                        asset,
+                        id: "test".into(),
+                        title: "test".into(),
+                        window_start: start,
+                        window_end: start + 900,
+                        target: Some(100),
+                        close: markets::utc_format(start + 900),
+                        rules,
+                    }
+                };
+                let k = make(Venue::Kalshi, "kalshi_template");
+                let mut p = make(Venue::Poly, "poly_template");
+                assert!(approved_by_template(&k, &p, &templates).is_some());
+                p.rules = p.rules.replace("last minute", "last two minutes");
+                assert!(approved_by_template(&k, &p, &templates).is_none());
+                let mut p = make(Venue::Poly, "poly_template");
+                p.target = Some(101);
+                assert!(approved_by_template(&k, &p, &templates).is_none());
+            }
+        }
+    }
+    #[test]
+    fn template_v3_keeps_numeric_settlement_rules_and_rejects_legacy() {
         let create = |venue, start, period| {
             let prefix = if venue == Venue::Kalshi {
                 "Series: KXBTC15M"
@@ -1105,7 +1318,7 @@ mod tests {
         let p = create(Venue::Poly, 0, 60);
         let legacy = json!([{"asset":"BTC","kalshi_template_hash":"old","poly_template_hash":"old","reviewed_binary_payout":true,"review_note":"Legacy template","poly_long_matches_kalshi_yes":true,"kalshi_fee_multiplier_milli":1000}]);
         assert!(approved_by_template(&k, &p, &legacy).is_none());
-        let tpl = json!([{"schema_version":2,"asset":"BTC","kalshi_template":normalize_rule_template(&k),"poly_template":normalize_rule_template(&p),"reviewed_binary_payout":true,"review_note":"Manually reviewed template","poly_long_matches_kalshi_yes":true,"kalshi_fee_multiplier_milli":1000}]);
+        let tpl = json!([{"schema_version":3,"asset":"BTC","kalshi_template":normalize_rule_template(&k),"poly_template":normalize_rule_template(&p),"reviewed_binary_payout":true,"review_note":"Manually reviewed template","poly_long_matches_kalshi_yes":true,"kalshi_fee_multiplier_milli":1000}]);
         assert!(approved_by_template(
             &create(Venue::Kalshi, 900, 60),
             &create(Venue::Poly, 900, 60),
