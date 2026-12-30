@@ -18,11 +18,11 @@ Prediction Arb is a local quantitative research platform for short-horizon crypt
 
 ## Recent Updates & Research Findings
 
-- **5-Minute Late-Window TWAP Bonding (`60s` window, `10+ bps` floor)**: Added Polymarket US 5m late-window bonding calibrated against **8,064 settled contracts** (`scripts/backtest-bonds.cjs`). Because CF Benchmarks RTI settles on the final 60-second simple average, entering at `T-60s` with a `10+ bps` spot lead achieved **99.85% directional survival** (`3,424W / 5L`, `98.5c` fee-adjusted Max Ask) and **100.00%** at `15+ bps` (`2,134W / 0L`). Full methodology and derivations are in [`docs/prediction-arb-research-paper.tex`](docs/prediction-arb-research-paper.tex).
+- **Two-Tier 5-Minute TWAP Bonding (2-Tier E)**: Upgraded `src/bonding.rs` to a toggleable two-tier waterfall calibrated across **14 days / 14,592 settled 5m contracts**: **Tier 1 (`120s–61s`)** captures earlier `85c–93c` liquidity with per-asset floors (`BTC 15 / ETH 12 / SOL 12 / HYPE 29 bps`), falling through to **Tier 2 (`60s–5s`)** at `90c–97c` with an `8 bps` floor (`98.69%` 14-day survival, **3.1x** higher tight-book EV than 1-tier, `-$5.64` 1x MaxDD). Full derivations and 14-day tables are in [`docs/prediction-arb-research-paper.tex`](docs/prediction-arb-research-paper.tex).
 - **Direct Polymarket US Slug Fallback & Partial-Catalog Retry**: Fixed rollover `MISSING_CATALOG` dropouts (up to 4m 35s on HYPE) by falling back to deterministic `GET /v1/market/slug/{slug}` lookups in `src/markets.rs` for both 15m and 5m markets, plus a 10-second retry in `src/main.rs` whenever fewer than 4 active 5m contracts are cached.
-- **Unified Paper Trades Table with Strategy Filter**: Merged 5m bonding trades into the main Paper Trades table and paginated history with a **Strategy** filter (`Arbitrage` / `5m Bonding`), backed by 22 dashboard unit tests (`tests/dashboard-filters.test.cjs`).
+- **Dashboard Portfolio & Bonding Enhancements**: Added the **Early tier (120s–61s)** toggle, profit-colored available cash, per-venue `%` profit under Kalshi and Polymarket cash, green/red Win/Loss styling, and a unified Paper Trades **Strategy** filter (`Arbitrage` / `5m Bonding`), backed by 22 unit tests (`tests/dashboard-filters.test.cjs`).
 - **15-Minute Arbitrage Execution Refinements**: Relaxed overly rigid recheck attrition by allowing quantity downsizing (`1..=max_qty`), 2-observation confirmation (`t=0` + `1s`), and a `$0.005/pair` safety reserve (`PAIR_RESERVE = 5_000`).
-- **Fast Standalone Historical Backtester**: Added `scripts/backtest-bonds.cjs` (Node, zero dependencies) with zero-look-ahead 1m candle open lookups, parallel HTTP fetching, and local disk caching (`0.6s` for cached 7-day sweeps).
+- **Fast Standalone Backtester & Optimizer**: Extended `scripts/backtest-bonds.cjs` (Node, zero dependencies, up to 30d/`720h`) with `--cache-only` (`0.06s` offline), `--optimize` (window × move × asset × session matrix), and `--compare-tiers` (1-tier vs. 2-tier head-to-head with fill-rate sensitivity).
 
 <p align="center"><img src="docs/visuals/bonding-calibration-7d.svg" alt="7-day zero-look-ahead 5m bonding calibration — 60s TWAP vs 120s" width="100%"></p>
 
@@ -37,8 +37,11 @@ cargo run --release -- --dashboard
 Open **http://127.0.0.1:8788**. Use `cargo run --release -- --diagnose` for read-only live connectivity checks, or run the standalone 5-minute bonding backtester:
 
 ```powershell
-# 7-day zero-look-ahead calibration (cached after first run)
-node scripts/backtest-bonds.cjs --hours=168 --window=60 --min-move-bps=10
+# 14-day 1-tier vs 2-tier head-to-head comparison (cached incrementally)
+node scripts/backtest-bonds.cjs --hours=336 --compare-tiers
+
+# Offline frequency & profitability optimizer on cached contracts
+node scripts/backtest-bonds.cjs --cache-only --optimize
 ```
 
 > [!IMPORTANT]

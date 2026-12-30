@@ -1275,7 +1275,8 @@ impl Scanner {
         }
         let at_now = now();
         let secs_left_5m = 300 - (at_now % 300);
-        if !(5..=bond_policy.window_secs).contains(&secs_left_5m) {
+        let effective_window_secs = bond_policy.effective_window_secs();
+        if !(5..=effective_window_secs).contains(&secs_left_5m) {
             return;
         }
         let current_5m_end = at_now + secs_left_5m;
@@ -1315,7 +1316,7 @@ impl Scanner {
             for m in &self.poly_5m {
                 if g.ledger.seen_bond(&bonding::bond_key(m)) {
                     seen += 1;
-                } else if (5..=bond_policy.window_secs)
+                } else if (5..=effective_window_secs)
                     .contains(&m.window_end.saturating_sub(at_bond))
                 {
                     eligible.push(m.clone());
@@ -1343,7 +1344,7 @@ impl Scanner {
                 (m, b)
             });
         }
-        let spots = if bond_policy.min_move_bps > 0 {
+        let spots = if bond_policy.min_move_bps > 0 || bond_policy.early_tier_enabled {
             api.spot_prices().await
         } else {
             std::collections::HashMap::new()
@@ -1387,10 +1388,13 @@ impl Scanner {
                 let yes_ask = book.yes.first().map(|l| l.price);
                 let no_ask = book.no.first().map(|l| l.price);
                 let secs_left = market.window_end.saturating_sub(at);
+                let tier_spec = bond_policy.tier_for_secs_left(secs_left, market.asset);
                 let mut entry = json!({
                     "asset": market.asset.name(),
                     "poly": market.id,
                     "seconds_remaining": secs_left,
+                    "tier": tier_spec.map(|t| t.tier),
+                    "early_tier_enabled": bond_policy.early_tier_enabled,
                     "yes_ask_micro": yes_ask,
                     "no_ask_micro": no_ask,
                     "yes_levels": book.yes.len(),
@@ -1403,9 +1407,9 @@ impl Scanner {
                     "poly_cash_micro": poly_cash,
                     "bonds_locked_micro": bonds_locked,
                     "available_budget_micro": available_budget,
-                    "policy_min_price_micro": bond_policy.min_price,
-                    "policy_max_price_micro": bond_policy.max_price,
-                    "policy_min_move_bps": bond_policy.min_move_bps,
+                    "policy_min_price_micro": tier_spec.map(|t| t.min_price).unwrap_or(bond_policy.min_price),
+                    "policy_max_price_micro": tier_spec.map(|t| t.max_price).unwrap_or(bond_policy.max_price),
+                    "policy_min_move_bps": tier_spec.map(|t| t.min_move_bps).unwrap_or(bond_policy.min_move_bps),
                 });
                 match bonding::evaluate_candidate(
                     market,
@@ -1422,6 +1426,7 @@ impl Scanner {
                             bond.cost as f64 / (bond.qty as f64 * markets::ONE as f64) * 100.0;
                         let est = money(bond.est_net());
                         let secs = bond.secs_left;
+                        let tier = bond.tier;
                         let move_str = bond
                             .spot_move_bps
                             .map(|m| format!("{:+.2}%", m as f64 / 100.0))
@@ -1429,6 +1434,7 @@ impl Scanner {
                         let asset_name = bond.asset.clone();
                         let qty = bond.qty;
                         entry["side"] = json!(side);
+                        entry["tier"] = json!(tier);
                         entry["qty"] = json!(qty);
                         entry["cost_micro"] = json!(bond.cost);
                         entry["fee_micro"] = json!(bond.fee);
@@ -1441,7 +1447,7 @@ impl Scanner {
                         } else {
                             entry["status"] = json!("OPENED");
                             println!(
-                                "[BOND OPEN] Polymarket US 5m {asset_name} {side} x{qty} @ {avg:.1}c ({secs}s left, move {move_str}) | est net {est} USD"
+                                "[BOND OPEN] T{tier} Polymarket US 5m {asset_name} {side} x{qty} @ {avg:.1}c ({secs}s left, move {move_str}) | est net {est} USD"
                             );
                         }
                     }

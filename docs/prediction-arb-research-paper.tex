@@ -1,6 +1,6 @@
 \documentclass[11pt,letterpaper]{article}
 
-\usepackage[letterpaper,margin=22mm]{geometry}
+\usepackage[letterpaper,margin=20mm]{geometry}
 \usepackage{mathptmx}
 \usepackage{amsmath,amssymb,mathtools}
 \usepackage{booktabs}
@@ -19,7 +19,7 @@
   linkcolor=primary,
   citecolor=primary,
   urlcolor=primary,
-  pdftitle={Microstructure, Discovery Latency, and Late-Window TWAP Bonding in Short-Horizon Crypto Prediction Markets},
+  pdftitle={Microstructure, Catalog Latency, and Two-Tier Late-Window TWAP Bonding in Short-Horizon Crypto Prediction Markets},
   pdfauthor={Prediction-Arb Research Notes}
 }
 
@@ -41,7 +41,7 @@
   }\vspace{6pt}%
 }
 
-\title{\vspace{-12pt}\textbf{\color{primary}Microstructure, Catalog Latency, and Late-Window TWAP Bonding in Short-Horizon Crypto Prediction Markets}}
+\title{\vspace{-12pt}\textbf{\color{primary}Microstructure, Catalog Latency, and Two-Tier Late-Window TWAP Bonding in Short-Horizon Crypto Prediction Markets}}
 \author{Prediction-Arb Research \& Engineering Report}
 \date{December 30, 2026}
 
@@ -49,14 +49,14 @@
 \maketitle
 
 \begin{abstract}
-\noindent We present an empirical and systems-level study of short-horizon cryptocurrency binary contracts across Kalshi (15-minute markets) and Polymarket US (5-minute and 15-minute markets) for BTC, ETH, SOL, and HYPE. Using live telemetry (\texttt{research-telemetry.jsonl}) alongside a zero-look-ahead 7-day historical calibration over $8{,}064$ settled 5-minute Polymarket US contracts (December 23--30, 2026), we examine three operational questions: (i) why cross-venue 15-minute arbitrage opportunities are sparse, (ii) why secondary assets such as HYPE suffer catalog dropouts at window rollovers, and (iii) how settlement via a 60-second CF Benchmarks Real-Time Index (RTI) simple average governs late-window 5-minute bonding risk. Over the 7-day sample, entering at $T-60\text{s}$ before expiration with a $\ge 15\text{ bps}$ spot lead achieved $2{,}134\text{W} / 0\text{L}$ ($100.00\%$), while $\ge 10\text{ bps}$ achieved $3{,}424\text{W} / 5\text{L}$ ($99.85\%$, fee-adjusted break-even ask $98.5\text{\textcent}$). By contrast, entering at $T-120\text{s}$ with $\ge 15\text{ bps}$ degraded to $1{,}730\text{W} / 23\text{L}$ ($98.69\%$), with HYPE alone accounting for $15/23$ ($65.2\%$) of all losses. We document the exact fee mechanics, methodological pitfalls eliminated during backtesting, and production fixes implemented in the live Rust scanner.
+\noindent We present an empirical and systems-level study of short-horizon cryptocurrency binary contracts across Kalshi (15-minute markets) and Polymarket US (5-minute and 15-minute markets) for BTC, ETH, SOL, and HYPE. Combining live order-book telemetry (\texttt{research-telemetry.jsonl}) with a zero-look-ahead 14-day historical calibration spanning $16{,}038$ settled 5-minute Polymarket US contracts ($14{,}592$ with full 1-minute spot coverage, December 16--30, 2026), we examine four operational questions: (i) why cross-venue 15-minute arbitrage opportunities are sparse, (ii) why secondary assets such as HYPE suffer rollover catalog dropouts, (iii) how settlement via a 60-second CF Benchmarks Real-Time Index (RTI) simple average governs late-window bonding survival, and (iv) whether a two-tier entry waterfall improves live trade frequency and expected value over single-tier rules. Over the 7-day baseline ($8{,}064$ contracts), entering at $T-60\text{s}$ with $\ge 15\text{ bps}$ achieved $2{,}134\text{W} / 0\text{L}$ ($100.00\%$), while $\ge 10\text{ bps}$ achieved $3{,}424\text{W} / 5\text{L}$ ($99.85\%$, fee-adjusted break-even ask $98.5\text{\textcent}$). Live telemetry, however, revealed that resting $90\text{\textcent}$--$97\text{\textcent}$ asks frequently vanish inside $T-60\text{s}$ while remaining available around $T-120\text{s}$ to $T-75\text{s}$. Across the 14-day stress test, a per-asset two-tier waterfall (\textbf{2-Tier E}: $120\text{s}$--$61\text{s}$ at $85\text{\textcent}$--$93\text{\textcent}$ with BTC $15$, ETH $12$, SOL $12$, HYPE $29\text{ bps}$, falling through to $60\text{s}$--$5\text{s}$ at $90\text{\textcent}$--$97\text{\textcent}$ with $8\text{ bps}$) achieved $98.69\%$ survival, $3.1\times$ higher expected daily EV under tight late-window liquidity ($+\$5.73/\text{day}$ vs.\ $+\$1.83/\text{day}$), and the lowest two-tier drawdown ($-\$5.64$ at 1x). We document the exact fee mechanics, methodological corrections, production Rust implementation, and live telemetry verification.
 \end{abstract}
 
 \section{Market Architecture and Settlement Parity}
 
-The \texttt{prediction-arb} paper-trading system monitors four crypto assets---BTC, ETH, SOL, and HYPE---across two regulated binary contract venues: Kalshi 15-minute up/down series (\texttt{KXBTC15M}, \texttt{KXETH15M}, \texttt{KXSOL15M}, \texttt{KXHYPE15M}) and Polymarket US 15-minute and 5-minute up/down contracts (\texttt{cpc-btc-updown-\{5m,15m\}-*}, \texttt{cpceth-eth-updown-*}, \texttt{cpcsol-sol-updown-*}, \texttt{cpchype-hype-updown-*}).
+The \texttt{prediction-arb} paper-trading platform monitors four crypto assets---BTC, ETH, SOL, and HYPE---across two regulated binary contract venues: Kalshi 15-minute up/down series (\texttt{KXBTC15M}, \texttt{KXETH15M}, \texttt{KXSOL15M}, \texttt{KXHYPE15M}) and Polymarket US 15-minute and 5-minute up/down contracts (\texttt{cpc-btc-updown-\{5m,15m\}-*}, \texttt{cpceth-eth-updown-*}, \texttt{cpcsol-sol-updown-*}, \texttt{cpchype-hype-updown-*}).
 
-Schema-3 template verification (\texttt{approved-templates.json}) confirms that both venues settle identical 15-minute windows against CF Benchmarks Real-Time Indices (\texttt{BRTI}, \texttt{ETHUSD\_RTI}, \texttt{SOLUSD\_RTI}, \texttt{HYPEUSD\_RTI}). Crucially, both start and settlement reference values are defined as the simple arithmetic average of 60 one-second RTI observations collected during the final minute prior to the boundary timestamp (rounded to 2 decimal places for BTC and ETH, and 4 decimal places for SOL and HYPE, with exact ties resolving to Yes/Up).
+Schema-3 template verification (\texttt{approved-templates.json}) confirms that both venues settle identical 15-minute windows against CF Benchmarks Real-Time Indices (\texttt{BRTI}, \texttt{ETHUSD\_RTI}, \texttt{SOLUSD\_RTI}, \texttt{HYPEUSD\_RTI}). Both start and settlement reference values are defined as the simple arithmetic average of 60 one-second RTI observations collected during the final minute prior to the boundary timestamp (rounded to 2 decimal places for BTC and ETH, and 4 decimal places for SOL and HYPE, with exact ties resolving to Yes/Up).
 
 \subsection{Exact Polymarket US Taker Fee and Break-Even Pricing}
 
@@ -72,19 +72,18 @@ We define the fee-adjusted maximum profitable ask (\emph{Max Ask}, $p^*$) as the
 
 \section{Cross-Venue 15-Minute Arbitrage Sparsity}
 
-Early live runs produced frequent cross-venue opportunities, whereas recent telemetry showed near-zero executions. Diagnostic inspection of $2{,}089$ cross-venue evaluations revealed that the primary driver is market efficiency rather than a software fault, amplified by strict execution gates:
-
+Early live runs produced frequent cross-venue opportunities, whereas subsequent telemetry showed near-zero executions. Diagnostic inspection of $2{,}089$ cross-venue evaluations revealed that market efficiency---amplified by strict execution gates---drives this sparsity:
 \begin{itemize}
   \setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
   \item \textbf{Tight cross-venue spreads}: Across $2{,}089$ paired evaluations, the median fee-adjusted net edge was $-\$0.05$, the 99th percentile was $-\$0.02$, and only $6$ evaluations reached $\ge \$0.02$.
-  \item \textbf{High attrition on confirmation}: Out of $11$ priority discoveries, only $1$ trade opened due to strict confirmation latency, rigid quantity matching on recheck, and conservative reserve buffers.
+  \item \textbf{High confirmation attrition}: Out of $11$ priority discoveries, only $1$ trade opened due to strict confirmation latency, rigid quantity matching on recheck, and conservative reserve buffers.
 \end{itemize}
 
 To capture transient dislocated quotes without relaxing settlement safety, three criteria updates were deployed in \texttt{src/main.rs} and \texttt{src/priority.rs}: (1) allowing quantity downsizing on recheck ($1 \dots \text{max\_qty}$) when partial depth remains, (2) tightening confirmation to two observations ($t=0$ plus $1\text{s}$), and (3) reducing \texttt{PAIR\_RESERVE} to $5{,}000$ micro-USD ($\$0.005/\text{pair}$).
 
 \section{Catalog Indexing Latency and Asset Availability}
 
-Live telemetry inspection across $393$ consecutive scans (\texttt{2026-12-30T07:02:40Z} to \texttt{08:06:56Z}) uncovered why HYPE intermittently disappeared from both 15-minute scanning and 5-minute bonding windows.
+Live telemetry across $393$ consecutive scans (\texttt{2026-12-30T07:02:40Z} to \texttt{08:06:56Z}) uncovered why HYPE intermittently disappeared from both 15-minute scanning and 5-minute bonding windows.
 
 \begin{table}[!htbp]
 \centering
@@ -101,31 +100,26 @@ Live telemetry inspection across $393$ consecutive scans (\texttt{2026-12-30T07:
 \end{tabularx}
 \end{table}
 
-Two architectural bottlenecks drove the \texttt{MISSING\_CATALOG} and partial 5-minute dropouts:
-\begin{enumerate}
-  \setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
-  \item \textbf{Search indexing lag on newly opened slugs}: Polymarket US's close-window \texttt{/v1/markets} query returned $0$ active matches, forcing discovery onto \texttt{/v1/search} (\texttt{limit=20}). At the \texttt{08:00Z} rollover, HYPE's targeted search returned 3 future windows that \texttt{active\_at(now)} filtered out, leaving HYPE in \texttt{MISSING\_CATALOG} for $4\text{m }35\text{s}$ ($50$ scans) until \texttt{08:04:41Z}.
-  \item \textbf{No partial-catalog retry in 5-minute bonding}: \texttt{Scanner::scan\_bonds()} cached \texttt{self.poly\_5m} for $60\text{s}$ whenever non-empty. During the \texttt{08:00Z} 5-minute window, initial discovery found only BTC ($23$ evaluations) and never retried for ETH, SOL, or HYPE ($0$ evaluations each).
-\end{enumerate}
+Two architectural bottlenecks drove these dropouts: (1) search indexing lag on newly opened slugs when \texttt{/v1/markets} returned $0$ active matches and \texttt{/v1/search} returned future windows filtered out by \texttt{active\_at(now)} (leaving HYPE missing for $4\text{m }35\text{s}$ at \texttt{08:00Z}), and (2) a $60\text{s}$ non-empty cache in \texttt{Scanner::scan\_bonds()} that prevented retrying partial 5-minute catalogs.
 
-\takeaway{Production Discovery Fix}{We added deterministic direct slug fallback (\texttt{GET /v1/market/slug/\{slug\}}) in \texttt{src/markets.rs} for any asset omitted by \texttt{/v1/search} in both 15-minute and 5-minute catalogs, paired with a $10\text{s}$ retry interval in \texttt{src/main.rs} whenever fewer than 4 active 5-minute contracts are cached.}
+\takeaway{Production Discovery Fix}{We added deterministic direct slug fallback (\texttt{GET /v1/market/slug/\{slug\}}) in \texttt{src/markets.rs} for any asset omitted by \texttt{/v1/search} in both 15-minute and 5-minute catalogs, paired with a $10\text{s}$ retry interval in \texttt{src/main.rs} whenever fewer than 4 active 5-minute contracts are cached. Post-fix telemetry confirmed 100\% 4-asset coverage across every 5-minute window with 0 errors.}
 
 \section{7-Day Zero-Look-Ahead 5-Minute Bonding Calibration}
 
-To calibrate late-window bonding parameters without altering live production code, we built a standalone read-only historical backtester (\texttt{scripts/backtest-bonds.cjs}) querying settled Polymarket US 5-minute contracts and 1-minute Coinbase/Hyperliquid spot candles.
+To calibrate late-window bonding parameters without altering live production code, we built a standalone read-only historical backtester (\texttt{scripts/backtest-bonds.cjs}) querying settled Polymarket US 5-minute contracts and 1-minute Coinbase/Hyperliquid spot candles, backed by an incremental local disk cache (\texttt{scripts/.backtest-bonds-cache.json}, $<0.25\text{s}$ offline re-runs).
 
-\subsection{Methodological Pitfalls Identified and Eliminated}
+\subsection{Methodological Pitfalls Eliminated}
 
-Initial 6-hour and 24-hour runs exposed two severe backtesting artifacts that were corrected prior to the 7-day study:
+Initial runs exposed two severe backtesting artifacts that were corrected prior to multi-week calibration:
 \begin{itemize}
   \setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
-  \item \textbf{1-minute candle look-ahead bias}: Exchange 1-minute candles are timestamped at candle \emph{open}. Reading candle \texttt{close} for $t = T - 60\text{s}$ inadvertently read the expiration price at $T - 0\text{s}$, producing artificial $100\%$ win rates. The corrected evaluator (\texttt{lookupSpotAtNoLookahead}) reads \texttt{candle(floor(t/60)*60).open} (or prior completed candle closes), guaranteeing zero look-ahead. Note that on 1-minute bars, intermediate offsets such as $T - 90\text{s}$ conservatively floor to $T - 120\text{s}$.
-  \item \textbf{Compounding illusion without historical order books}: Polymarket US \texttt{/v1/price-history} returned $0$ intraday points across all $8{,}064$ settled 5-minute contracts. Compounding assumed $95\text{\textcent}$ fills previously inflated 24-hour virtual returns to $+\$2{,}594$ ($+5{,}188\%$). The corrected backtester suppresses compounding in spot-only mode and reports true directional survival, fee-adjusted \emph{Max Ask}, and flat 1-contract hypothetical P\&L at $95\text{\textcent}$.
+  \item \textbf{1-minute candle look-ahead bias}: Exchange 1-minute candles are timestamped at candle \emph{open}. Reading candle \texttt{close} for $t = T - 60\text{s}$ inadvertently read the expiration price at $T - 0\text{s}$, producing artificial $100\%$ win rates. The corrected evaluator (\texttt{lookupSpotAtNoLookahead}) reads \texttt{candle(floor(t/60)*60).open} (or prior completed candle closes), guaranteeing zero look-ahead. On 1-minute bars, intermediate offsets such as $T - 90\text{s}$ conservatively floor to $T - 120\text{s}$.
+  \item \textbf{Compounding illusion without historical order books}: Polymarket US \texttt{/v1/price-history} returned $0$ intraday points across all settled 5-minute contracts. Compounding assumed $95\text{\textcent}$ fills previously inflated 24-hour virtual returns to $+\$2{,}594$ ($+5{,}188\%$). The corrected backtester suppresses compounding in spot-only mode and reports true directional survival, fee-adjusted \emph{Max Ask}, and flat 1-contract hypothetical P\&L.
 \end{itemize}
 
 \subsection{Empirical Results: 60-Second vs.\ 120-Second Entry Windows}
 
-Across $168$ hours (\texttt{2026-12-23T08:00Z} to \texttt{2026-12-30T08:15Z}), all $8{,}064 / 8{,}064$ settled 5-minute contracts across BTC, ETH, SOL, and HYPE were retrieved with verified strikes. Table~2 compares the min-move sweep at $T - 60\text{s}$ versus $T - 120\text{s}$, and Table~3 details per-asset survival.
+Across $168$ hours (\texttt{2026-12-23T08:00Z} to \texttt{2026-12-30T08:15Z}), all $8{,}064 / 8{,}064$ settled 5-minute contracts across BTC, ETH, SOL, and HYPE were retrieved with verified strikes.
 
 \begin{table}[!htbp]
 \centering
@@ -148,44 +142,68 @@ Across $168$ hours (\texttt{2026-12-23T08:00Z} to \texttt{2026-12-30T08:15Z}), a
 }
 \end{table}
 
+\subsection{TWAP Variance Reduction at $T-60\text{s}$}
+
+The sharp survival jump between $T-120\text{s}$ and $T-60\text{s}$ reflects Asian/TWAP settlement mathematics. Modeling short-horizon log-price increments as arithmetic Brownian motion $X_t = \sigma W_t$ over the 60-second averaging window $[0, \Delta]$ ($\Delta = 60\text{s}$), terminal spot variance is $\operatorname{Var}(X_\Delta) = \sigma^2 \Delta$, whereas the continuous-time average $\bar{X}_\Delta = \frac{1}{\Delta}\int_0^\Delta X_t\,dt$ has variance
+\begin{equation}
+  \operatorname{Var}(\bar{X}_\Delta) = \frac{\sigma^2}{\Delta^2} \int_0^\Delta \int_0^\Delta \min(s, t)\,ds\,dt = \frac{1}{3}\,\sigma^2 \Delta.
+\end{equation}
+At $T - 60\text{s}$, the 60-second CF Benchmarks RTI averaging window begins immediately; reversing a $\ge 8$--$10\text{ bps}$ lead requires spot to cross the strike early and stay beyond it long enough to pull the entire 60-second mean across. At $T - 120\text{s}$, an entire minute of unaveraged spot variance precedes the settlement window, exposing higher-volatility assets like HYPE to early whipsaws ($15/23$ of all $T-120\text{s}$ losses at $15\text{ bps}$).
+
+\section{Frequency Optimization and Two-Tier Waterfall Analysis}
+
+Live telemetry across $12$ minutes ($132$ evaluations) exposed the binding execution bottleneck: inside $T-60\text{s}$, $10/12$ asset-windows cleared $10\text{ bps}$, yet $0/7$ qualifying books had a resting ask in $90\text{\textcent}$--$97\text{\textcent}$ (asks were either empty or pinned at $98\text{\textcent}$--$99\text{\textcent}$), whereas resting $93\text{\textcent}$--$97\text{\textcent}$ asks \emph{did} appear earlier at $76\text{s}$--$84\text{s}$ remaining.
+
+\subsection{Multi-Window, Per-Asset, and Session Optimization (7-Day, $8{,}088$ Contracts)}
+
+Extending \texttt{scripts/backtest-bonds.cjs} with \texttt{--optimize} revealed three concrete levers to increase profitable trade frequency:
+\begin{enumerate}
+  \setlength{\itemsep}{2pt}\setlength{\parskip}{0pt}
+  \item \textbf{Tightening the $60\text{s}$ floor to $8\text{ bps}$}: Lowering $T-60\text{s}$ \texttt{min\_move\_bps} from $10$ to $8\text{ bps}$ increases signals by $+21\%$ ($493 \to 596/\text{day}$), maintains $99.64\%$ survival (\emph{Max Ask} $98.5\text{\textcent}$), and maximizes flat 1x daily EV at $97\text{\textcent}$ ($+\$9.79/\text{day}$ vs.\ $+\$9.14/\text{day}$ at $10\text{ bps}$ and $+\$6.17/\text{day}$ at $5\text{ bps}$).
+  \item \textbf{Per-asset early-window thresholds at $120\text{s}$}: For \emph{Max Ask} $\ge 97.5\text{\textcent}$, safe $120\text{s}$ floors diverge sharply across assets: \textbf{BTC $15\text{ bps}$} ($55.0/\text{day}$, $98.70\%$), \textbf{ETH $12\text{ bps}$} ($80.9/\text{day}$, $98.59\%$), \textbf{SOL $12\text{ bps}$} ($86.3/\text{day}$, $98.84\%$), and \textbf{HYPE $29\text{ bps}$} ($18.7/\text{day}$, $99.24\%$). Under a lower $85\text{\textcent}$--$92\text{\textcent}$ cap (\emph{Max Ask} $\ge 93.0\text{\textcent}$), all four converge tightly (ETH/SOL $6$, BTC $7$, HYPE $8\text{ bps}$; $638/\text{day}$ combined). Entering earlier at $180\text{s}$ or $240\text{s}$ degrades survival too rapidly to remain profitable above $93\text{\textcent}$--$95\text{\textcent}$.
+  \item \textbf{UTC trading session asymmetry}: US Peak (\texttt{14--21Z}) and Late US (\texttt{21--00Z}) generate $22.2$--$24.0\text{ sig/hr}$ at $60\text{s}@10\text{ bps}$ versus $18.9$--$19.1\text{ sig/hr}$ in Asia/Europe. During US Peak, $60\text{s}@10\text{ bps}$ remains $99.91\%$, whereas $120\text{s}@15\text{ bps}$ dips to $97.33\%$ (vs.\ $99.09\%$--$99.71\%$ off-peak), confirming that $120\text{s}$ entries must be capped strictly at $\le 93\text{\textcent}$.
+\end{enumerate}
+
+\subsection{14-Day Stress Test: 1-Tier vs.\ 2-Tier Waterfall (\texttt{--compare-tiers})}
+
+To test whether a two-tier waterfall (at most one trade per 5-minute contract: Tier 1 at $120\text{s}$--$61\text{s}$ capped at $85\text{\textcent}$--$93\text{\textcent}$, falling through to Tier 2 at $60\text{s}$--$5\text{s}$ capped at $90\text{\textcent}$--$97\text{\textcent}$) outperforms single-tier policies without double-counting, we expanded the dataset to 14 days (\texttt{2026-12-16T08:55Z} to \texttt{2026-12-30T08:55Z}, $16{,}038$ settled contracts, $14{,}592$ with full 1-minute spot bars).
+
+Signal overlap anatomy (`T1=120s@10bps` vs.\ `T2=60s@8bps`) explains the structural advantage: $393/\text{day}$ contracts signal at both windows ($98.73\%$ T1 / $99.64\%$ T2), $59/\text{day}$ signal at `T1-only` ($77.93\%$ win rate---early moves that fade by $60\text{s}$), and $195/\text{day}$ signal at `T2-only` ($99.20\%$ win rate---minute-4 breakouts missed by any $120\text{s}$-only rule). Table~3 compares 1-tier and 2-tier policies across ideal fills and three realistic $(p_{120}, p_{60})$ fill-probability regimes.
+
 \begin{table}[!htbp]
 \centering
-\caption{Per-asset 7-day survival breakdown for $T-60\text{s}$ ($\ge 10\text{ bps}$) and $T-120\text{s}$ ($\ge 15\text{ bps}$).}
+\caption{14-day head-to-head comparison ($14{,}592$ contracts, Dec 16--30, 2026): ideal 100\% fill metrics, flat 1x max drawdown, and expected daily EV across realistic $(p_{120}/p_{60})$ fill-rate regimes.}
 \resizebox{\linewidth}{!}{%
-\begin{tabular}{l rrrr rrrr}
+\begin{tabular}{l r r r r r r r}
 \toprule
-& \multicolumn{4}{c}{\textbf{$T - 60\text{s}$, Min Move $\ge 10\text{ bps}$}} & \multicolumn{4}{c}{\textbf{$T - 120\text{s}$, Min Move $\ge 15\text{ bps}$}} \\
-\cmidrule(lr){2-5} \cmidrule(lr){6-9}
-\textbf{Asset} & \textbf{Signals} & \textbf{W / L} & \textbf{Win \%} & \textbf{Max Ask} & \textbf{Signals} & \textbf{W / L} & \textbf{Win \%} & \textbf{Max Ask} \\
+\textbf{Policy (Flat 1x, $\le 1$ trade/contract)} & \textbf{Trd/d} & \textbf{Win \%} & \textbf{Ideal/d} & \textbf{MaxDD} & \textbf{Tight (40/10)} & \textbf{Mod (50/25)} & \textbf{Liq (60/50)} \\
 \midrule
-BTC  & 765 & 765 / 0 & 100.00\% & 98.5\textcent & 385 & 380 / 5  & 98.70\%  & 97.5\textcent \\
-ETH  & 805 & 802 / 3 & 99.63\%  & 98.5\textcent & 405 & 402 / 3  & 99.26\%  & 98.0\textcent \\
-SOL  & 860 & 860 / 0 & 100.00\% & 98.5\textcent & 424 & 424 / 0  & 100.00\% & 98.5\textcent \\
-HYPE & 999 & 997 / 2 & 99.80\%  & 98.5\textcent & 539 & 524 / 15 & 97.22\%  & \textbf{96.0\textcent} \\
+1-Tier $60\text{s}@10\text{ bps}$ ($95\text{\textcent}$) [prev.] & 496 & 99.70\% & $+\$18.33$ & $-\$1.92$ & $+\$1.83$ & $+\$4.58$ & $+\$9.17$ \\
+1-Tier $60\text{s}@8\text{ bps}$ ($95\text{\textcent}$)         & 589 & 99.49\% & $+\$20.54$ & $-\$2.84$ & $+\$2.05$ & $+\$5.13$ & $+\$10.27$ \\
+1-Tier $120\text{s}@10\text{ bps}$ ($90\text{\textcent}$)       & 452 & 96.03\% & $+\$22.73$ & $-\$8.79$ & $+\$9.09$ & $+\$11.36$ & $+\$13.64$ \\
+\midrule
+2-Tier A: $120\text{s}@15(93\text{\textcent}) + 60\text{s}@8(95\text{\textcent})$ & 603 & 98.57\% & $+\$20.95$ & $-\$6.60$ & $+\$5.71$ & $+\$8.97$ & $+\$13.42$ \\
+\textbf{2-Tier E: PerAsset($93\text{\textcent}$) + $60\text{s}@8(95\text{\textcent})$} & \textbf{607} & \textbf{98.69\%} & \textbf{+\$21.56} & \textbf{-\$5.64} & \textbf{+\$5.73} & \textbf{+\$9.05} & \textbf{+\$13.60} \\
+\textbf{2-Tier B: $120\text{s}@10(90\text{\textcent}) + 60\text{s}@8(95\text{\textcent})$} & \textbf{647} & \textbf{96.99\%} & \textbf{+\$28.97} & $-\$9.79$ & \textbf{+\$10.57} & \textbf{+\$14.71} & \textbf{+\$19.62} \\
+2-Tier D: $120\text{s}@8(90\text{\textcent}) + 60\text{s}@5(95\text{\textcent})$  & 799 & 95.50\% & $+\$23.48$ & $-\$17.87$ & $+\$9.43$ & $+\$12.94$ & $+\$16.90$ \\
 \bottomrule
 \end{tabular}%
 }
 \end{table}
 
-\subsection{Why $T-60\text{s}$ Outperforms $T-120\text{s}$: The TWAP Variance Reduction}
+The choppier first week (Dec 16--23) exposed key risk trade-offs: `2-Tier D` suffered $-\$17.87$ MaxDD for lower EV than `2-Tier B`, while \textbf{2-Tier E} strictly dominated `2-Tier A` on every metric (higher win rate $98.69\%$, higher EV $+\$21.56/\text{day}$, and $-\$1.00$ smaller MaxDD at $-\$5.64$) by filtering out HYPE's 2-minute reversals. Under tight late-window liquidity ($40\%/10\%$), 2-Tier E delivers $3.1\times$ higher expected daily EV than the prior single-tier baseline ($+\$5.73$ vs.\ $+\$1.83$), while `2-Tier B` reaches $5.8\times$ ($+\$10.57/\text{day}$) once bankroll size supports a $-\$9.79$ drawdown.
 
-The sharp regime shift between $T-120\text{s}$ and $T-60\text{s}$ reflects the mathematics of Asian/TWAP settlement. Modeling short-horizon log-price increments as arithmetic Brownian motion $X_t = \sigma W_t$ over a 60-second averaging window $[0, \Delta]$ ($\Delta = 60\text{s}$), the terminal spot move has variance $\operatorname{Var}(X_\Delta) = \sigma^2 \Delta$, whereas the continuous-time average $\bar{X}_\Delta = \frac{1}{\Delta}\int_0^\Delta X_t\,dt$ has variance
-\begin{equation}
-  \operatorname{Var}(\bar{X}_\Delta) = \frac{\sigma^2}{\Delta^2} \int_0^\Delta \int_0^\Delta \min(s, t)\,ds\,dt = \frac{1}{3}\,\sigma^2 \Delta.
-\end{equation}
-At $T - 60\text{s}$, the 60-second CF Benchmarks RTI averaging window begins immediately; reversing a $\ge 10\text{ bps}$ lead requires spot not merely to touch the strike, but to cross it early and remain beyond it long enough to drag the full 60-second mean across. At $T - 120\text{s}$, an entire minute of unaveraged spot variance precedes the settlement window, exposing higher-volatility assets like HYPE to $15$ reversals at $15\text{ bps}$ ($97.22\%$, Max Ask $96.0\text{\textcent}$---negative expected value at a $97\text{\textcent}$ ask).
+\takeaway{Production 2-Tier E Deployment}{We implemented \textbf{2-Tier E} in \texttt{src/bonding.rs}, \texttt{src/main.rs}, \texttt{src/paper.rs}, \texttt{src/dashboard.rs}, and \texttt{src/dashboard.html} with a live dashboard toggle (\texttt{early\_tier\_enabled}), dynamic balance-scaled contract sizing ($\text{available\_budget} = (\text{poly\_cash} + \text{bonds\_locked}) \times \text{alloc\_pct}/100 - \text{bonds\_locked}$, sweeping $q \in [1, 100]$), and per-tier telemetry logging.}
 
-\takeaway{Calibration Decision}{Lowering \texttt{min\_move\_bps} from $25\text{ bps}$ to $10\text{ bps}$ (accepting $10, 11, 12, 13, 14, 15+\text{ bps}$) inside a $60\text{s}$ final window increases weekly signal count $4.4\times$ ($774 \to 3{,}429$) while preserving $99.85\%$ empirical survival ($98.5\text{\textcent}$ Max Ask across all four assets).}
+\section{Live Verification and Remaining Limitations}
 
-\section{Live Execution Constraints and Limitations}
+Post-deployment live telemetry (\texttt{2026-12-30T09:13:02Z} to \texttt{09:14:49Z}, 12 scans / 48 asset evaluations) verified that 2-Tier E is executing cleanly across all 4 assets with 0 errors: $24$ Tier 1 evaluations enforced exact per-asset thresholds (`BTC 15 / ETH 12 / SOL 12 / HYPE 29 bps` at `85c--93c`), including rejecting a live $90\text{\textcent}$ BTC NO ask at $107\text{s}$ remaining (`MOVE\_BELOW\_THRESHOLD`), followed by $24$ Tier 2 evaluations inside $60\text{s}$ (`90c--97c`, updated to `8 bps` via the dashboard).
 
-While the 7-day spot calibration confirms directional survival, live telemetry reveals a critical execution constraint: liquidity providers also price the 60-second TWAP lock-in, frequently pinning top-of-book asks to $98\text{\textcent}$--$99\text{\textcent}$ (\texttt{PRICE\_OUT\_OF\_BAND}) once spot clears $25\text{ bps}$. Reducing the live move floor to $10\text{ bps}$ (\texttt{src/bonding.rs}, \texttt{src/dashboard.html}) specifically targets the $10$--$20\text{ bps}$ zone where TWAP survival remains high ($99.85\%$--$100\%$) and resting $90\text{\textcent}$--$97\text{\textcent}$ liquidity is more likely to appear.
-
-Two caveats remain for ongoing paper validation: (1) a 7-day sample may understate extreme tail events (macro releases or liquidation cascades), where a single loss at $95\text{\textcent}$--$97\text{\textcent}$ offsets $20$--$30$ wins; and (2) exact fill rates in the $90\text{\textcent}$--$97\text{\textcent}$ band must be measured directly from live L2 order books logged in \texttt{research-telemetry.jsonl}.
+Two caveats remain for ongoing paper validation: (1) even a 14-day window may understate extreme macro-release tail events where a single loss at $93\text{\textcent}$--$97\text{\textcent}$ offsets $15$--$30$ wins; and (2) exact live fill rates in the $85\text{\textcent}$--$93\text{\textcent}$ Tier 1 band versus the $90\text{\textcent}$--$97\text{\textcent}$ Tier 2 band must be measured over 24--48 hours of continuous L2 order-book logging in \texttt{research-telemetry.jsonl} before deciding whether to relax Tier 1 toward \textbf{2-Tier B}.
 
 \begin{thebibliography}{9}
 \bibitem{predictionarb}
-Prediction-Arb Repository, \emph{Kalshi $\times$ Polymarket US 15-Minute Arbitrage \& 5-Minute Late-Window Bonding Paper Trader}, local codebase (\texttt{src/bonding.rs}, \texttt{src/markets.rs}, \texttt{src/main.rs}, \texttt{scripts/backtest-bonds.cjs}), Dec.\ 2026.
+Prediction-Arb Repository, \emph{Kalshi $\times$ Polymarket US 15-Minute Arbitrage \& 5-Minute Two-Tier TWAP Bonding Paper Trader}, local codebase (\texttt{src/bonding.rs}, \texttt{src/markets.rs}, \texttt{src/main.rs}, \texttt{src/paper.rs}, \texttt{scripts/backtest-bonds.cjs}), Dec.\ 2026.
 
 \bibitem{templates}
 Prediction-Arb Schema-3 Settlement Templates (\texttt{approved-templates.json}), CF Benchmarks Real-Time Index specifications (\texttt{BRTI}, \texttt{ETHUSD\_RTI}, \texttt{SOLUSD\_RTI}, \texttt{HYPEUSD\_RTI}), Dec.\ 2026.

@@ -114,7 +114,11 @@ fn apply_action(
         let min_move_pct = value
             .get("min_move_pct")
             .and_then(Value::as_f64)
-            .unwrap_or(0.25);
+            .unwrap_or(crate::bonding::DEFAULT_MIN_MOVE_BPS as f64 / 100.0);
+        let early_tier_enabled = value
+            .get("early_tier_enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(crate::bonding::DEFAULT_EARLY_TIER_ENABLED);
         ensure!(
             min_cents.is_finite()
                 && max_cents.is_finite()
@@ -131,6 +135,7 @@ fn apply_action(
             max_price: (max_cents * 10_000.0).round() as u64,
             max_poly_alloc_pct,
             min_move_bps: (min_move_pct * 100.0).round() as u64,
+            early_tier_enabled,
         };
         c.set_bonding_policy(policy)?;
         json!({"ok":true,"message":"Polymarket 5m bonding settings updated"})

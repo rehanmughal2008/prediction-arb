@@ -1,5 +1,5 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Prediction Arb</title><style>
-*{box-sizing:border-box}body{margin:0;background:#10151d;color:#e8edf4;font:14px system-ui,sans-serif}main{max-width:1400px;margin:auto;padding:28px}header{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}h1{font-size:26px;margin:0}h2{font-size:16px;margin:0 0 15px}p{color:#9daebf;line-height:1.5}.tag{color:#83d4b1;background:#17372f;padding:8px 12px;border-radius:6px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:20px 0}.panel{background:#18212c;border:1px solid #2a3849;border-radius:12px;padding:18px;margin-bottom:15px}.grid .panel{margin:0}.label{color:#9daebf;font-size:12px}strong{display:block;font-size:26px;margin:8px 0;font-variant-numeric:tabular-nums}.controls{display:flex;align-items:end;gap:12px;flex-wrap:wrap}input,button,select{font:inherit;background:#202c3b;color:#e8edf4;border:1px solid #40546a;border-radius:7px;padding:10px 12px}button{cursor:pointer;background:#256c61;border-color:#357e72}button:hover{filter:brightness(1.15)}button.danger{background:#493238;border-color:#74474d}input{width:125px}canvas{display:block;width:100%;height:250px}table{width:100%;border-collapse:collapse;font-size:12px}td,th{text-align:left;padding:10px;border-bottom:1px solid #2a3849}th{color:#9daebf}td{overflow-wrap:anywhere}tr:last-child td{border:0}.scroll{overflow:auto}.positive{color:#81e1ad}.negative{color:#f2a3a4}details{border-top:1px solid #2c3b4b;padding:12px 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#b7c5d4}.small{font-size:12px;color:#a3b3c6}textarea{width:100%;height:145px;background:#10151d;color:#b7c5d4;border:1px solid #40546a;padding:10px;border-radius:6px}#message{min-height:20px}
+*{box-sizing:border-box}body{margin:0;background:#10151d;color:#e8edf4;font:14px system-ui,sans-serif}main{max-width:1400px;margin:auto;padding:28px}header{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}h1{font-size:26px;margin:0}h2{font-size:16px;margin:0 0 15px}p{color:#9daebf;line-height:1.5}.tag{color:#83d4b1;background:#17372f;padding:8px 12px;border-radius:6px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:20px 0}.panel{background:#18212c;border:1px solid #2a3849;border-radius:12px;padding:18px;margin-bottom:15px}.grid .panel{margin:0}.label{color:#9daebf;font-size:12px}strong{display:block;font-size:26px;margin:8px 0;font-variant-numeric:tabular-nums}.controls{display:flex;align-items:end;gap:12px;flex-wrap:wrap}input,button,select{font:inherit;background:#202c3b;color:#e8edf4;border:1px solid #40546a;border-radius:7px;padding:10px 12px}button{cursor:pointer;background:#256c61;border-color:#357e72}button:hover{filter:brightness(1.15)}button.danger{background:#493238;border-color:#74474d}input{width:125px}canvas{display:block;width:100%;height:250px}table{width:100%;border-collapse:collapse;font-size:12px}td,th{text-align:left;padding:10px;border-bottom:1px solid #2a3849}th{color:#9daebf}td{overflow-wrap:anywhere}tr:last-child td{border:0}.scroll{overflow:auto}.positive{color:#81e1ad}.negative{color:#f2a3a4}details{border-top:1px solid #2c3b4b;padding:12px 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#b7c5d4}.small{font-size:12px;color:#a3b3c6}.small.positive{color:#81e1ad}.small.negative{color:#f2a3a4}textarea{width:100%;height:145px;background:#10151d;color:#b7c5d4;border:1px solid #40546a;padding:10px;border-radius:6px}#message{min-height:20px}
 .title-clip{display:block;max-width:min(100%,42ch);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;cursor:help;outline-offset:3px}.title-clip:focus-visible{outline:1px solid #79d7bd;border-radius:3px}.event-cell{width:24%;max-width:350px}.event-cell .title-clip{max-width:100%}.venue-label{display:block;font-size:11px;color:#a3b3c6;margin-bottom:3px}.candidate-heading{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:12px;padding-left:8px}.candidate-heading .title-clip{max-width:100%}.candidate-label{display:block;font-size:11px;color:#a3b3c6}.candidate-heading .small{white-space:normal}.cross-card{border:1px solid #344458;border-radius:8px;padding:12px;margin-bottom:10px}table{table-layout:fixed;min-width:1240px}th:nth-child(2){width:24%}th:nth-child(11){width:15%}th:nth-child(3){width:5%}th:nth-child(10){width:6%}.route-breakdown{font-size:12px;color:#a3b3c6;margin-top:3px;line-height:1.6}#full-title-tooltip{position:fixed;z-index:9999;max-width:min(620px,calc(100vw - 24px));padding:12px 15px;border:1px solid #52657b;border-radius:8px;background:#0b1119;color:#e8edf4;box-shadow:0 8px 25px #0009;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;pointer-events:none;font-size:13px}#full-title-tooltip[hidden]{display:none}@media(max-width:700px){.candidate-heading{grid-template-columns:minmax(0,1fr)}.candidate-heading .title-clip{max-width:100%}main{padding:15px}}
 .paper-grid{grid-template-columns:repeat(auto-fit,minmax(145px,1fr));margin:0 0 16px}.paper-grid strong{font-size:24px}.paper-graphs{display:grid;grid-template-columns:1fr 1fr;gap:18px}.paper-graphs canvas{height:220px}.paper-table{table-layout:auto;min-width:1080px}.paper-table th{width:auto!important}.paper-table td{white-space:nowrap}.paper-table td:nth-child(2){white-space:normal;min-width:210px}.paper-table td:last-child{white-space:normal}.paper-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.paper-heading h2{margin:0}.paper-note{margin-top:10px}.legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:#a3b3c6}.legend span{display:inline-flex;align-items:center;gap:6px}.dot{width:10px;height:10px;border-radius:50%;display:inline-block}@media(max-width:850px){.paper-graphs{grid-template-columns:1fr}}
 .price-graphs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin-top:15px}.price-graphs>div{min-width:0;background:#151e29;border:1px solid #2a3849;border-radius:8px;padding:12px}.price-graphs h3{font-size:14px;margin:0 0 5px;font-weight:600}.price-graphs canvas{height:235px}.price-graphs .legend{margin-top:3px}.price-meta{margin:4px 0 0;min-height:18px}.table-filter{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.table-filter select{padding:7px 10px}.table-count{margin:7px 0 10px}@media(max-width:850px){.price-graphs{grid-template-columns:1fr}}
@@ -77,7 +77,7 @@
 <div class="grid paper-grid">
 <div class="panel"><div class="label">Simulation time elapsed</div><strong id="simulation-elapsed" style="font-variant-numeric:tabular-nums">-</strong><span class="small" id="simulation-started">Since simulation started</span></div>
 <div class="panel"><div class="label">Current balance (book value)</div><strong id="paper-balance">-</strong></div>
-<div class="panel"><div class="label">Available cash (total)</div><strong id="paper-cash">-</strong></div><div class="panel"><div class="label">Kalshi virtual cash</div><strong id="kalshi-cash">-</strong></div><div class="panel"><div class="label">Polymarket virtual cash</div><strong id="poly-cash">-</strong></div>
+<div class="panel"><div class="label">Available cash (total)</div><strong id="paper-cash">-</strong></div><div class="panel"><div class="label">Kalshi virtual cash</div><strong id="kalshi-cash">-</strong><span class="small" id="kalshi-pct">-</span></div><div class="panel"><div class="label">Polymarket virtual cash</div><strong id="poly-cash">-</strong><span class="small" id="poly-pct">-</span></div>
 <div class="panel"><div class="label">Locked capital</div><strong id="paper-locked">-</strong></div>
 <div class="panel"><div class="label">Realized paper profit / loss</div><strong id="paper-profit">-</strong></div>
 <div class="panel"><div class="label">Profit (%)</div><strong id="paper-return">-</strong></div>
@@ -118,7 +118,7 @@
 </div>
 </section>
 <section class="panel"><div class="paper-heading"><h2>Polymarket 5m late-window bonding (Main balance)</h2><span class="tag" id="bond-status">Paper only · Main PM cash</span></div>
-<div class="controls"><label class="small"><input id="bond-enabled" type="checkbox" style="width:auto"> Enable bonding</label><label class="small">Final window (s)<br><input id="bond-window" type="number" min="10" max="120" step="5" value="60" style="width:82px"></label><label class="small">Min price (¢)<br><input id="bond-min" type="number" min="80" max="99" step="0.5" value="93" style="width:78px"></label><label class="small">Max price (¢)<br><input id="bond-max" type="number" min="80" max="99" step="0.5" value="98" style="width:78px"></label><label class="small">Min move (%)<br><input id="bond-move" type="number" min="0" max="5" step="0.01" value="0.10" style="width:78px"></label><label class="small">PM cash cap (%)<br><input id="bond-stake" type="number" min="1" max="80" step="1" value="25" style="width:78px"></label><button id="bond-save">Save bonding</button><span id="bond-message" class="small" role="status"></span></div>
+<div class="controls"><label class="small"><input id="bond-enabled" type="checkbox" style="width:auto"> Enable bonding</label><label class="small" title="Tier 1 (120s-61s): 85-93¢, BTC 0.15% / ETH &amp; SOL 0.12% / HYPE 0.29%"><input id="bond-early-tier" type="checkbox" style="width:auto" checked> Early tier (120s–61s)</label><label class="small">Final window (s)<br><input id="bond-window" type="number" min="10" max="120" step="5" value="60" style="width:82px"></label><label class="small">Min price (¢)<br><input id="bond-min" type="number" min="80" max="99" step="0.5" value="90" style="width:78px"></label><label class="small">Max price (¢)<br><input id="bond-max" type="number" min="80" max="99" step="0.5" value="97" style="width:78px"></label><label class="small">Min move (%)<br><input id="bond-move" type="number" min="0" max="5" step="0.01" value="0.08" style="width:78px"></label><label class="small">PM cash cap (%)<br><input id="bond-stake" type="number" min="1" max="80" step="1" value="25" style="width:78px"></label><button id="bond-save">Save bonding</button><span id="bond-message" class="small" role="status"></span></div>
 <p class="small">Runs on the main paper ledger (<code>paper-trades-v2.jsonl</code>) using only Polymarket US 5-minute crypto markets in the final seconds (stopping 5s before expiry) when live spot clears the breakeven strike. Capped at the configured % of Polymarket virtual cash so the rest remains reserved for cross-venue arbitrage.</p>
 <div class="grid paper-grid">
 <div class="panel"><div class="label">Main PM cash (free)</div><strong id="bond-pm-cash">-</strong><span class="small" id="bond-arb-reserve">Arb reserve: -</span></div>
@@ -214,18 +214,29 @@ function renderElapsed(p){
   $('simulation-elapsed').textContent=formatElapsed(start,Date.now()/1000);
   $('simulation-started').textContent=Number.isFinite(start)?'Started '+new Date(start*1000).toLocaleString():'Since simulation started';
 }
+function renderWL(id,w,l){
+  const node=$(id),ws=el('span',w+'W'),ls=el('span',l+'L');
+  ws.className='positive';ls.className='negative';
+  node.replaceChildren(ws,' / ',ls);
+}
 function renderPaper(p){
   renderElapsed(p);
   if(!p)return;
   if(!tpEditing){$('tp-enabled').checked=p.take_profit_enabled===true;$('tp-percent').value=p.take_profit_pct??3}
   $('paper-balance').textContent=usdPrecise(p.balance);$('paper-cash').textContent=usdPrecise(p.cash);$('paper-locked').textContent=usdPrecise(p.locked);
-  $('kalshi-cash').textContent=usdPrecise(p.kalshi_cash);$('poly-cash').textContent=usdPrecise(p.poly_cash);$('paper-pending').textContent=p.pending_count||0;$('legacy-note').textContent=p.legacy_present?'Legacy journal preserved separately. Previous assumed gains are not included in this simulation.':'';$('paper-profit').textContent=usdPrecise(p.profit);$('paper-return').textContent=pct(p.return_pct);
-  ['paper-profit','paper-return'].forEach(id=>$(id).className=p.profit>0?'positive':p.profit<0?'negative':'');
+  $('kalshi-cash').textContent=usdPrecise(p.kalshi_cash);$('poly-cash').textContent=usdPrecise(p.poly_cash);
+  const halfStart=p.starting>0?p.starting/2:0;
+  const kPct=halfStart>0?((p.kalshi_cash-halfStart)/halfStart)*100:NaN;
+  const pPct=halfStart>0?((p.poly_cash-halfStart)/halfStart)*100:NaN;
+  $('kalshi-pct').textContent=pct(kPct);$('kalshi-pct').className='small'+(kPct>0?' positive':kPct<0?' negative':'');
+  $('poly-pct').textContent=pct(pPct);$('poly-pct').className='small'+(pPct>0?' positive':pPct<0?' negative':'');
+  $('paper-pending').textContent=p.pending_count||0;$('legacy-note').textContent=p.legacy_present?'Legacy journal preserved separately. Previous assumed gains are not included in this simulation.':'';$('paper-profit').textContent=usdPrecise(p.profit);$('paper-return').textContent=pct(p.return_pct);
+  ['paper-cash','paper-profit','paper-return'].forEach(id=>$(id).className=p.profit>0?'positive':p.profit<0?'negative':'');
   $('paper-count').textContent=p.open_count+' / '+(p.closed_count??p.settled_count);$('paper-status').textContent=p.faulted?'Ledger unavailable':'Automatic paper simulation';
   const wins=p.wins||0,losses=p.losses||0,decided=wins+losses+(p.breakeven||0),opened=p.total_opened||(p.open_count+(p.closed_count??p.settled_count));
   $('paper-exit-count').textContent=(p.take_profit_count||0)+' / '+(p.settled_count||0);
   $('paper-exit-profit').textContent='Net: '+usdPrecise(p.take_profit_profit)+' / '+usdPrecise(p.settlement_profit);
-  $('paper-wl').textContent=wins+'W / '+losses+'L';
+  renderWL('paper-wl',wins,losses);
   $('paper-wl-sub').textContent=opened+' opened'+(decided?' · '+Math.round(wins/decided*100)+'% win rate':'');
   paperGraph('paper-balance-chart',p.history||[],'balance',usd,'#79d7bd');paperGraph('paper-return-chart',p.history||[],'return_pct',pct,'#79b6ff');
   renderPaperTrades(p);
@@ -408,13 +419,15 @@ $('amount').addEventListener('input',()=>editing=true);$('apply').onclick=()=>{i
 function renderBonding(b,rev){
   if(!b)return;
   const p=b.policy||{};
-  $('bond-status').textContent=p.enabled?'Active · Polymarket 5m (Main PM cash)':'Paused · Polymarket 5m';
+  const earlyOn=p.early_tier_enabled!==false;
+  $('bond-status').textContent=p.enabled?(earlyOn?'Active · 2-Tier E (120s+60s)':'Active · 1-Tier ('+(p.window_secs??60)+'s)'):'Paused · Polymarket 5m';
   if(!bondEditing&&lastRevision!==rev){
     $('bond-enabled').checked=!!p.enabled;
+    $('bond-early-tier').checked=earlyOn;
     $('bond-window').value=p.window_secs??60;
-    $('bond-min').value=p.min_cents??93;
-    $('bond-max').value=p.max_cents??98;
-    $('bond-move').value=p.min_move_pct??0.10;
+    $('bond-min').value=p.min_cents??90;
+    $('bond-max').value=p.max_cents??97;
+    $('bond-move').value=p.min_move_pct??0.08;
     $('bond-stake').value=p.max_poly_alloc_pct??25;
   }
   $('bond-pm-cash').textContent=usd(b.poly_cash);
@@ -425,14 +438,14 @@ function renderBonding(b,rev){
   $('bond-open').textContent=(b.open_count||0)+' open / '+(b.pending_count||0)+' awaiting';
   $('bond-profit').textContent=usdPrecise(b.profit);
   $('bond-profit').className=b.profit>0?'positive':b.profit<0?'negative':'';
-  $('bond-wl').textContent=(b.wins||0)+'W / '+(b.losses||0)+'L';
+  renderWL('bond-wl',b.wins||0,b.losses||0);
   $('bond-wr').textContent='Win rate: '+(b.win_rate==null?'—':b.win_rate.toFixed(1)+'%');
 }
-['bond-enabled','bond-window','bond-min','bond-max','bond-move','bond-stake'].forEach(id=>$(id).addEventListener('input',()=>bondEditing=true));
-$('bond-enabled').addEventListener('change',()=>bondEditing=true);
+['bond-enabled','bond-early-tier','bond-window','bond-min','bond-max','bond-move','bond-stake'].forEach(id=>$(id).addEventListener('input',()=>bondEditing=true));
+['bond-enabled','bond-early-tier'].forEach(id=>$(id).addEventListener('change',()=>bondEditing=true));
 $('bond-save').onclick=async()=>{
   const b=$('bond-save');b.disabled=true;
-  try{const r=await fetch('/api/bonding',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('bond-enabled').checked,window_secs:Number($('bond-window').value),min_cents:Number($('bond-min').value),max_cents:Number($('bond-max').value),min_move_pct:Number($('bond-move').value),max_poly_alloc_pct:Number($('bond-stake').value)})});const x=await r.json();$('bond-message').textContent=x.message;if(x.ok){bondEditing=false;lastRevision=null;await update()}}
+  try{const r=await fetch('/api/bonding',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('bond-enabled').checked,early_tier_enabled:$('bond-early-tier').checked,window_secs:Number($('bond-window').value),min_cents:Number($('bond-min').value),max_cents:Number($('bond-max').value),min_move_pct:Number($('bond-move').value),max_poly_alloc_pct:Number($('bond-stake').value)})});const x=await r.json();$('bond-message').textContent=x.message;if(x.ok){bondEditing=false;lastRevision=null;await update()}}
   catch(e){$('bond-message').textContent='Could not save bonding settings: '+e.message}finally{b.disabled=false}
 };
 $('tp-save').onclick=async()=>{

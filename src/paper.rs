@@ -211,13 +211,14 @@ impl Event {
                 "min_price":policy.min_price,
                 "max_price":policy.max_price,
                 "max_poly_alloc_pct":policy.max_poly_alloc_pct,
-                "min_move_bps":policy.min_move_bps
+                "min_move_bps":policy.min_move_bps,
+                "early_tier_enabled":policy.early_tier_enabled
             }),
             Self::BondOpen { bond: b } => json!({"kind":"bond_open","bond":{
                 "key":b.key,"asset":b.asset,"market_id":b.market_id,"side_yes":b.side_yes,
                 "opened":b.opened,"secs_left":b.secs_left,"window_start":b.window_start,
                 "matures":b.matures,"qty":b.qty,"cost":b.cost,"fee":b.fee,
-                "spot_move_bps":b.spot_move_bps
+                "spot_move_bps":b.spot_move_bps,"tier":b.tier
             }}),
             Self::BondSettle {
                 key,
@@ -310,6 +311,10 @@ impl Event {
                         .get("min_move_bps")
                         .and_then(Value::as_u64)
                         .unwrap_or(bonding::DEFAULT_MIN_MOVE_BPS),
+                    early_tier_enabled: v
+                        .get("early_tier_enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(bonding::DEFAULT_EARLY_TIER_ENABLED),
                 },
             }),
             Some("bond_open") => {
@@ -329,6 +334,11 @@ impl Event {
                         cost: n(bd, "cost")?,
                         fee: n(bd, "fee")?,
                         spot_move_bps: bd.get("spot_move_bps").and_then(Value::as_i64),
+                        tier: bd
+                            .get("tier")
+                            .and_then(Value::as_u64)
+                            .map(|t| t as u8)
+                            .unwrap_or(2),
                     },
                 })
             }
@@ -1014,6 +1024,7 @@ impl Ledger {
                 "qty": b.qty,
                 "entry_price": avg_price,
                 "move_pct": b.spot_move_bps.map(|m| m as f64 / 100.0),
+                "tier": b.tier,
                 "cost": usd(b.cost),
                 "fee": usd(b.fee),
                 "est_net": usdi(b.est_net()),
@@ -1038,6 +1049,7 @@ impl Ledger {
                 "qty": b.qty,
                 "entry_price": avg_price,
                 "move_pct": b.spot_move_bps.map(|m| m as f64 / 100.0),
+                "tier": b.tier,
                 "cost": usd(b.cost),
                 "fee": usd(b.fee),
                 "est_net": usdi(b.est_net()),
@@ -1068,6 +1080,7 @@ impl Ledger {
                 "max_cents": p.max_price as f64 / 10_000.0,
                 "max_poly_alloc_pct": p.max_poly_alloc_pct,
                 "min_move_pct": p.min_move_bps as f64 / 100.0,
+                "early_tier_enabled": p.early_tier_enabled,
             },
             "bonds": rows,
         })
@@ -1358,6 +1371,7 @@ mod tests {
             cost: 9_500_000,
             fee: 10_000,
             spot_move_bps: Some(35),
+            tier: 2,
         };
         p.open_bond(b1.clone()).unwrap();
         // Kalshi cash untouched ($50), Polymarket cash reduced by $9.51, equity unchanged ($100)

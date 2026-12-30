@@ -63,6 +63,9 @@ function parseArgs(argv) {
     concurrency: 24,
     withHistory: false,
     useCache: true,
+    cacheOnly: false,
+    optimize: false,
+    compareTiers: false,
     help: false,
   };
   for (const arg of argv) {
@@ -76,6 +79,18 @@ function parseArgs(argv) {
     }
     if (arg === '--no-cache') {
       opts.useCache = false;
+      continue;
+    }
+    if (arg === '--cache-only') {
+      opts.cacheOnly = true;
+      continue;
+    }
+    if (arg === '--optimize') {
+      opts.optimize = true;
+      continue;
+    }
+    if (arg === '--compare-tiers') {
+      opts.compareTiers = true;
       continue;
     }
     const m = arg.match(/^--([^=]+)=(.*)$/);
@@ -121,8 +136,8 @@ function parseArgs(argv) {
         throw new Error(`Unknown option: --${key} (use --help)`);
     }
   }
-  if (!Number.isFinite(opts.hours) || opts.hours <= 0 || opts.hours > 168) {
-    throw new Error('--hours must be between 0.25 and 168');
+  if (!Number.isFinite(opts.hours) || opts.hours <= 0 || opts.hours > 720) {
+    throw new Error('--hours must be between 0.25 and 720');
   }
   for (const a of opts.assets) {
     if (!SLUG_PREFIX[a]) {
@@ -148,7 +163,7 @@ Usage:
   node scripts/backtest-bonds.cjs [options]
 
 Options:
-  --hours=6              Lookback hours of settled 5m windows (default: 6, max: 168)
+  --hours=6              Lookback hours of settled 5m windows (default: 6, max: 720)
   --assets=BTC,ETH,SOL,HYPE
   --window=60            Seconds before close to evaluate (60..240, default: 60)
   --min-cents=90         Minimum entry price in cents (default: 90)
@@ -160,6 +175,9 @@ Options:
   --concurrency=24       Concurrent contract workers (default: 24, max: 48)
   --with-history         Also query /v1/price-history (off by default; saves 33% HTTP calls)
   --no-cache             Bypass local disk cache (scripts/.backtest-bonds-cache.json)
+  --cache-only           Run 100% offline using existing cached contracts & candles
+  --optimize             Run multi-window, per-asset, price-band, and session frequency optimizer
+  --compare-tiers        Head-to-head 1-tier vs 2-tier waterfall test with fill-rate sensitivity
   --help                 Show this help
 `);
 }
@@ -685,6 +703,322 @@ function fmtUsd(n) {
   return `${n >= 0 ? '+' : '-'}$${Math.abs(n).toFixed(2)}`;
 }
 
+function flatEvDaily(wins, losses, cents, spanDays) {
+  const priceMicro = Math.round(cents * 10_000);
+  const unitCost = priceMicro + polyFeeMicro(priceMicro, 1);
+  const totalNet = wins * (ONE - unitCost) - losses * unitCost;
+  return totalNet / ONE / spanDays;
+}
+
+function runOptimizer(contracts, spotByAsset, opts) {
+  const valid = contracts.filter((c) => c.targetUsd != null);
+  if (valid.length === 0) {
+    console.log('No contracts with strikes available for optimization.');
+    return;
+  }
+  const minStart = Math.min(...valid.map((c) => c.windowStart));
+  const maxEnd = Math.max(...valid.map((c) => c.windowEnd));
+  const spanDays = Math.max(0.01, (maxEnd - minStart) / 86400);
+
+  console.log(
+    `\n=== Frequency & Profitability Optimizer (${valid.length} contracts, ${spanDays.toFixed(2)} days) ===`
+  );
+
+  // 1. Window x Min-Move matrix across realistic fill prices (85c, 90c, 93c, 95c, 97c)
+  const windows = [60, 120, 180, 240];
+  const moves = [3, 5, 8, 10, 12, 15, 20, 25, 30];
+  console.log('\n1) Window x Min-Move Matrix (Signals/day, Win %, Max Ask, Flat 1x Daily EV by Fill Price):');
+  console.log('  Win(s) | Move | Sig/day |  Win %  | MaxAsk |  @85c/d |  @90c/d |  @93c/d |  @95c/d |  @97c/d');
+  for (const w of windows) {
+    const wOpts = { ...opts, windowSecs: w };
+    for (const bps of moves) {
+      const r = simulate(valid, spotByAsset, wOpts, bps);
+      const sigDay = (r.trades / spanDays).toFixed(0).padStart(7);
+      const wr = r.winRate == null ? '    n/a' : `${r.winRate.toFixed(2)}%`.padStart(7);
+      const ma = r.maxEntryCents == null ? '  none' : `${r.maxEntryCents.toFixed(1)}c`.padStart(6);
+      const e85 = fmtUsd(flatEvDaily(r.wins, r.losses, 85, spanDays)).padStart(7);
+      const e90 = fmtUsd(flatEvDaily(r.wins, r.losses, 90, spanDays)).padStart(7);
+      const e93 = fmtUsd(flatEvDaily(r.wins, r.losses, 93, spanDays)).padStart(7);
+      const e95 = fmtUsd(flatEvDaily(r.wins, r.losses, 95, spanDays)).padStart(7);
+      const e97 = fmtUsd(flatEvDaily(r.wins, r.losses, 97, spanDays)).padStart(7);
+      console.log(
+        `  ${String(w).padStart(6)} | ${String(bps).padStart(4)} | ${sigDay} | ${wr} | ${ma} | ${e85} | ${e90} | ${e93} | ${e95} | ${e97}`
+      );
+    }
+    console.log('  -------+------+---------+---------+--------+---------+---------+---------+---------+--------');
+  }
+
+  // 2. Per-Asset optimal minimum move threshold for two target bands:
+  //    - Tight late band: Max Ask >= 97.5c (safe for 90c-97c fills)
+  //    - Earlier liquid band: Max Ask >= 93.0c (safe for 85c-92c fills)
+  console.log('\n2) Per-Asset Minimum Safe Move Threshold (lowest bps achieving target Max Ask):');
+  for (const target of [
+    { label: 'Safe for 90c-97c fills (Max Ask >= 97.5c)', minAsk: 97.5, evalCents: 95 },
+    { label: 'Safe for 85c-92c fills (Max Ask >= 93.0c)', minAsk: 93.0, evalCents: 90 },
+  ]) {
+    console.log(`\n  Target: ${target.label}`);
+    console.log(`  Win(s) | Asset | Best bps | Sig/day |  W / L      |  Win %  | MaxAsk | Flat 1x @${target.evalCents}c/d`);
+    for (const w of [60, 120, 180]) {
+      let totSig = 0;
+      let totW = 0;
+      let totL = 0;
+      for (const asset of opts.assets) {
+        const aContracts = valid.filter((c) => c.asset === asset);
+        const wOpts = { ...opts, assets: [asset], windowSecs: w };
+        let best = null;
+        for (let bps = 1; bps <= 40; bps++) {
+          const r = simulate(aContracts, spotByAsset, wOpts, bps);
+          if (r.trades >= 20 && r.maxEntryCents != null && r.maxEntryCents >= target.minAsk) {
+            best = { bps, r };
+            break;
+          }
+        }
+        if (best) {
+          const { bps, r } = best;
+          totSig += r.trades;
+          totW += r.wins;
+          totL += r.losses;
+          const ev = fmtUsd(flatEvDaily(r.wins, r.losses, target.evalCents, spanDays)).padStart(9);
+          console.log(
+            `  ${String(w).padStart(6)} | ${asset.padEnd(5)} | ${String(bps).padStart(8)} | ${(r.trades / spanDays).toFixed(1).padStart(7)} | ${`${r.wins}/${r.losses}`.padStart(11)} | ${`${r.winRate.toFixed(2)}%`.padStart(7)} | ${`${r.maxEntryCents.toFixed(1)}c`.padStart(6)} | ${ev}`
+          );
+        } else {
+          console.log(`  ${String(w).padStart(6)} | ${asset.padEnd(5)} |     none |     0.0 |         0/0 |     n/a |   none |    +$0.00`);
+        }
+      }
+      const totWr = totSig > 0 ? `${((totW / totSig) * 100).toFixed(2)}%` : 'n/a';
+      const totEv = fmtUsd(flatEvDaily(totW, totL, target.evalCents, spanDays)).padStart(9);
+      console.log(
+        `  ${String(w).padStart(6)} | TOTAL |  per-ast | ${(totSig / spanDays).toFixed(1).padStart(7)} | ${`${totW}/${totL}`.padStart(11)} | ${totWr.padStart(7)} |    >=  | ${totEv}`
+      );
+    }
+  }
+
+  // 3. Session (UTC hour bucket) breakdown for 60s @ 10 bps and 120s @ 15 bps
+  const sessions = [
+    { name: 'Asia (00-08Z / 7p-3a ET)', hrs: [0, 1, 2, 3, 4, 5, 6, 7] },
+    { name: 'Europe (08-14Z / 3a-9a ET)', hrs: [8, 9, 10, 11, 12, 13] },
+    { name: 'US Peak (14-21Z / 9a-4p ET)', hrs: [14, 15, 16, 17, 18, 19, 20] },
+    { name: 'Late US (21-00Z / 4p-7p ET)', hrs: [21, 22, 23] },
+  ];
+  console.log('\n3) Trading Session Breakdown (60s @ 10bps vs 120s @ 15bps):');
+  console.log('  Session                     | 60s@10bps Sig/hr | 60s Win% | 120s@15bps Sig/hr | 120s Win%');
+  for (const s of sessions) {
+    const sContracts = valid.filter((c) => s.hrs.includes(new Date(c.windowStart * 1000).getUTCHours()));
+    const sHours = s.hrs.length * spanDays;
+    const r60 = simulate(sContracts, spotByAsset, { ...opts, windowSecs: 60 }, 10);
+    const r120 = simulate(sContracts, spotByAsset, { ...opts, windowSecs: 120 }, 15);
+    const s60 = (r60.trades / sHours).toFixed(1).padStart(16);
+    const w60 = (r60.winRate == null ? 'n/a' : `${r60.winRate.toFixed(2)}%`).padStart(8);
+    const s120 = (r120.trades / sHours).toFixed(1).padStart(17);
+    const w120 = (r120.winRate == null ? 'n/a' : `${r120.winRate.toFixed(2)}%`).padStart(9);
+    console.log(`  ${s.name.padEnd(27)} | ${s60} | ${w60} | ${s120} | ${w120}`);
+  }
+}
+
+function evalTierSignal(moveBps, threshold) {
+  if (moveBps == null) return null;
+  if (moveBps >= threshold) return true;
+  if (moveBps <= -threshold) return false;
+  return null;
+}
+
+function unitNetMicro(won, cents) {
+  const priceMicro = Math.round(cents * 10_000);
+  const unitCost = priceMicro + polyFeeMicro(priceMicro, 1);
+  return (won ? ONE : 0) - unitCost;
+}
+
+function runTierComparison(contracts, spotByAsset) {
+  const valid = contracts
+    .filter((c) => c.targetUsd != null)
+    .sort((a, b) => a.windowStart - b.windowStart || a.asset.localeCompare(b.asset));
+  if (valid.length === 0) {
+    console.log('No contracts with strikes available for tier comparison.');
+    return;
+  }
+  const minStart = Math.min(...valid.map((c) => c.windowStart));
+  const maxEnd = Math.max(...valid.map((c) => c.windowEnd));
+  const spanDays = Math.max(0.01, (maxEnd - minStart) / 86400);
+
+  // Precompute zero-look-ahead 120s and 60s moves per contract.
+  const rows = [];
+  for (const c of valid) {
+    const candles = spotByAsset.get(c.asset);
+    if (!candles) continue;
+    const s120 = lookupSpotAtNoLookahead(candles, c.windowEnd - 120);
+    const s60 = lookupSpotAtNoLookahead(candles, c.windowEnd - 60);
+    if (s120 == null || s60 == null) continue;
+    const m120 = Math.round(((s120 - c.targetUsd) / c.targetUsd) * 10_000);
+    const m60 = Math.round(((s60 - c.targetUsd) / c.targetUsd) * 10_000);
+    rows.push({ asset: c.asset, outcomeYes: c.outcomeYes, m120, m60 });
+  }
+
+  console.log(`
+=== 1-Tier vs 2-Tier Head-to-Head (${rows.length} contracts, ${spanDays.toFixed(2)} days) ===`);
+
+  // 1) Signal overlap anatomy for T1=120s@10bps vs T2=60s@8bps
+  const overlapPairs = [
+    { label: 'T1=120s@10bps vs T2=60s@8bps', t1: 10, t2: 8 },
+    { label: 'T1=120s@15bps vs T2=60s@8bps', t1: 15, t2: 8 },
+  ];
+  console.log('\n1) Contract Signal Overlap Anatomy (at most 1 trade per 5m contract):');
+  for (const pair of overlapPairs) {
+    let both = 0, bothW1 = 0, bothW2 = 0;
+    let t1Only = 0, t1OnlyW = 0;
+    let t2Only = 0, t2OnlyW = 0;
+    let flip = 0;
+    for (const r of rows) {
+      const s1 = evalTierSignal(r.m120, pair.t1);
+      const s2 = evalTierSignal(r.m60, pair.t2);
+      if (s1 !== null && s2 !== null) {
+        both++;
+        if (s1 === r.outcomeYes) bothW1++;
+        if (s2 === r.outcomeYes) bothW2++;
+        if (s1 !== s2) flip++;
+      } else if (s1 !== null) {
+        t1Only++;
+        if (s1 === r.outcomeYes) t1OnlyW++;
+      } else if (s2 !== null) {
+        t2Only++;
+        if (s2 === r.outcomeYes) t2OnlyW++;
+      }
+    }
+    console.log(`  [${pair.label}]`);
+    console.log(
+      `    Both T1 & T2 : ${String(both).padStart(5)} (${(both / spanDays).toFixed(0)}/d) | T1 win: ${((bothW1 / both) * 100).toFixed(2)}% | T2 win: ${((bothW2 / both) * 100).toFixed(2)}% | Dir flips: ${flip}`
+    );
+    console.log(
+      `    T1-only (120s): ${String(t1Only).padStart(5)} (${(t1Only / spanDays).toFixed(0)}/d) | T1 win: ${t1Only ? ((t1OnlyW / t1Only) * 100).toFixed(2) : 'n/a'}% (moved early, cooled off by 60s)`
+    );
+    console.log(
+      `    T2-only (60s) : ${String(t2Only).padStart(5)} (${(t2Only / spanDays).toFixed(0)}/d) | T2 win: ${t2Only ? ((t2OnlyW / t2Only) * 100).toFixed(2) : 'n/a'}% (broke out in minute 4)`
+    );
+  }
+
+  // 2) Policy suite: 1-Tier baselines vs 2-Tier waterfalls
+  const policies = [
+    { name: '1-Tier 60s@10bps (95c) [current]', type: '1t60', t2Bps: () => 10, t2Cents: 95 },
+    { name: '1-Tier 60s@8bps  (95c)',           type: '1t60', t2Bps: () => 8,  t2Cents: 95 },
+    { name: '1-Tier 60s@8bps  (97c)',           type: '1t60', t2Bps: () => 8,  t2Cents: 97 },
+    { name: '1-Tier 120s@10bps (90c)',          type: '1t120', t1Bps: () => 10, t1Cents: 90 },
+    { name: '1-Tier 120s@10bps (93c)',          type: '1t120', t1Bps: () => 10, t1Cents: 93 },
+    { name: '2-Tier A: 120s@15(93c) + 60s@8(95c)', type: '2t', t1Bps: () => 15, t1Cents: 93, t2Bps: () => 8, t2Cents: 95 },
+    { name: '2-Tier B: 120s@10(90c) + 60s@8(95c)', type: '2t', t1Bps: () => 10, t1Cents: 90, t2Bps: () => 8, t2Cents: 95 },
+    { name: '2-Tier C: 120s@10(93c) + 60s@8(97c)', type: '2t', t1Bps: () => 10, t1Cents: 93, t2Bps: () => 8, t2Cents: 97 },
+    { name: '2-Tier D: 120s@8(90c)  + 60s@5(95c)', type: '2t', t1Bps: () => 8,  t1Cents: 90, t2Bps: () => 5, t2Cents: 95 },
+    {
+      name: '2-Tier E: PerAsset(93c) + 60s@8(95c)',
+      type: '2t',
+      t1Bps: (a) => ({ BTC: 15, ETH: 12, SOL: 12, HYPE: 29 }[a] || 15),
+      t1Cents: 93,
+      t2Bps: () => 8,
+      t2Cents: 95,
+    },
+  ];
+
+  function evalPolicy(pol, p120, p60) {
+    let expTrades = 0;
+    let expT1 = 0;
+    let expT2 = 0;
+    let expWins = 0;
+    let expNetMicro = 0;
+    let cumNet = 0;
+    let peakNet = 0;
+    let maxDd = 0;
+
+    for (const r of rows) {
+      let t = 0, t1 = 0, t2 = 0, w = 0, net = 0;
+      if (pol.type === '1t60') {
+        const s2 = evalTierSignal(r.m60, pol.t2Bps(r.asset));
+        if (s2 !== null) {
+          const won = s2 === r.outcomeYes;
+          t = p60;
+          t2 = p60;
+          w = won ? p60 : 0;
+          net = p60 * unitNetMicro(won, pol.t2Cents);
+        }
+      } else if (pol.type === '1t120') {
+        const s1 = evalTierSignal(r.m120, pol.t1Bps(r.asset));
+        if (s1 !== null) {
+          const won = s1 === r.outcomeYes;
+          t = p120;
+          t1 = p120;
+          w = won ? p120 : 0;
+          net = p120 * unitNetMicro(won, pol.t1Cents);
+        }
+      } else {
+        const s1 = evalTierSignal(r.m120, pol.t1Bps(r.asset));
+        const s2 = evalTierSignal(r.m60, pol.t2Bps(r.asset));
+        if (s1 !== null && s2 !== null) {
+          const w1 = s1 === r.outcomeYes;
+          const w2 = s2 === r.outcomeYes;
+          const p2Eff = (1 - p120) * p60;
+          t1 = p120;
+          t2 = p2Eff;
+          t = t1 + t2;
+          w = (w1 ? t1 : 0) + (w2 ? t2 : 0);
+          net = t1 * unitNetMicro(w1, pol.t1Cents) + t2 * unitNetMicro(w2, pol.t2Cents);
+        } else if (s1 !== null) {
+          const w1 = s1 === r.outcomeYes;
+          t1 = p120;
+          t = t1;
+          w = w1 ? t1 : 0;
+          net = t1 * unitNetMicro(w1, pol.t1Cents);
+        } else if (s2 !== null) {
+          const w2 = s2 === r.outcomeYes;
+          t2 = p60;
+          t = t2;
+          w = w2 ? t2 : 0;
+          net = t2 * unitNetMicro(w2, pol.t2Cents);
+        }
+      }
+      expTrades += t;
+      expT1 += t1;
+      expT2 += t2;
+      expWins += w;
+      expNetMicro += net;
+      cumNet += net;
+      if (cumNet > peakNet) peakNet = cumNet;
+      const dd = peakNet - cumNet;
+      if (dd > maxDd) maxDd = dd;
+    }
+    return {
+      tradesPerDay: expTrades / spanDays,
+      t1PerDay: expT1 / spanDays,
+      t2PerDay: expT2 / spanDays,
+      winPct: expTrades > 0 ? (expWins / expTrades) * 100 : 0,
+      evPerDay: expNetMicro / ONE / spanDays,
+      maxDdUsd: maxDd / ONE,
+    };
+  }
+
+  // 2a) Ideal 100% fill comparison (exact realized sequence + max drawdown)
+  console.log('\n2) Ideal 100% Fill Comparison (at most 1 trade/contract, flat 1x):');
+  console.log('  Policy                                | Trd/d | T1/d | T2/d |  Win %  |  EV/day | MaxDD(1x)');
+  for (const pol of policies) {
+    const m = evalPolicy(pol, 1.0, 1.0);
+    console.log(
+      `  ${pol.name.padEnd(37)} | ${m.tradesPerDay.toFixed(0).padStart(5)} | ${m.t1PerDay.toFixed(0).padStart(4)} | ${m.t2PerDay.toFixed(0).padStart(4)} | ${`${m.winPct.toFixed(2)}%`.padStart(7)} | ${fmtUsd(m.evPerDay).padStart(7)} | -$${m.maxDdUsd.toFixed(2).padStart(6)}`
+    );
+  }
+
+  // 2b) Realistic fill-probability sensitivity matrix
+  const regimes = [
+    { label: 'Tight 60s (10% @60s, 40% @120s)', p120: 0.4, p60: 0.1 },
+    { label: 'Mod 60s   (25% @60s, 50% @120s)', p120: 0.5, p60: 0.25 },
+    { label: 'Liquid    (50% @60s, 60% @120s)', p120: 0.6, p60: 0.5 },
+  ];
+  console.log('\n3) Realistic Fill-Rate Sensitivity (Expected Daily EV, flat 1x):');
+  console.log('  Policy                                | Tight(40/10) | Mod(50/25) | Liquid(60/50)');
+  for (const pol of policies) {
+    const vals = regimes.map((reg) => fmtUsd(evalPolicy(pol, reg.p120, reg.p60).evPerDay));
+    console.log(
+      `  ${pol.name.padEnd(37)} | ${vals[0].padStart(12)} | ${vals[1].padStart(10)} | ${vals[2].padStart(13)}`
+    );
+  }
+}
+
 async function main() {
   const t0 = Date.now();
   const opts = parseArgs(process.argv.slice(2));
@@ -693,66 +1027,101 @@ async function main() {
     return;
   }
 
-  const cache = loadCache(opts.useCache);
-  const nowSec = Math.floor(Date.now() / 1000);
-  const latestClosedStart = Math.floor(nowSec / WINDOW_SECS) * WINDOW_SECS - WINDOW_SECS * 2;
-  const numWindows = Math.max(1, Math.floor((opts.hours * 3600) / WINDOW_SECS));
-  const earliestStart = latestClosedStart - (numWindows - 1) * WINDOW_SECS;
-
-  console.log(
-    `Fetching up to ${numWindows} settled 5m windows (${opts.hours}h) for ${opts.assets.join(', ')} (concurrency=${opts.concurrency}, cache=${opts.useCache ? 'on' : 'off'})...`
-  );
-  console.log(`UTC range: ${toIso(earliestStart)} -> ${toIso(latestClosedStart + WINDOW_SECS)}`);
-
-  // Fetch all assets' 1m spot candles in parallel.
+  const cache = loadCache(opts.useCache || opts.cacheOnly);
   const spotByAsset = new Map();
-  const spotResults = await Promise.all(
-    opts.assets.map(async (asset) => {
-      const res = await fetchSpotCandles(asset, earliestStart - 180, latestClosedStart + WINDOW_SECS + 120, cache);
-      return { asset, ...res };
-    })
-  );
-  for (const { asset, candles, cachedCount } of spotResults) {
-    spotByAsset.set(asset, candles);
-    console.log(`  Spot 1m candles [${asset}]: ${candles.size} (${cachedCount} cached)`);
-  }
+  let contracts = [];
+  let jobsTotal = 0;
+  let cachedContracts = 0;
 
-  const jobs = [];
-  for (let w = earliestStart; w <= latestClosedStart; w += WINDOW_SECS) {
+  if (opts.cacheOnly) {
     for (const asset of opts.assets) {
-      jobs.push({ asset, windowStart: w });
+      const m = new Map();
+      const ac = cache.candles[asset] || {};
+      for (const [k, v] of Object.entries(ac)) {
+        if (Array.isArray(v) && v.length === 2) m.set(Number(k), { open: v[0], close: v[1] });
+      }
+      spotByAsset.set(asset, m);
     }
-  }
+    contracts = Object.values(cache.contracts)
+      .filter((c) => c && opts.assets.includes(c.asset) && c.targetUsd != null)
+      .map((c) => ({ ...c, points: c.points || [] }));
+    jobsTotal = contracts.length;
+    cachedContracts = contracts.length;
+    const elapsedSec = ((Date.now() - t0) / 1000).toFixed(2);
+    console.log(
+      `Loaded ${contracts.length} cached 5m contracts (${opts.assets.join(', ')}) offline in ${elapsedSec}s.`
+    );
+  } else {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const latestClosedStart = Math.floor(nowSec / WINDOW_SECS) * WINDOW_SECS - WINDOW_SECS * 2;
+    const numWindows = Math.max(1, Math.floor((opts.hours * 3600) / WINDOW_SECS));
+    const earliestStart = latestClosedStart - (numWindows - 1) * WINDOW_SECS;
 
-  let lastProgressAt = 0;
-  const results = await mapLimit(
-    jobs,
-    opts.concurrency,
-    (j) => fetchSettledContract(j.asset, j.windowStart, opts.withHistory, cache),
-    (done, total) => {
-      const nowMs = Date.now();
-      if (done === total || nowMs - lastProgressAt >= 400) {
-        lastProgressAt = nowMs;
-        const pct = ((done / total) * 100).toFixed(0).padStart(3);
-        process.stderr.write(`\r  Contracts: ${done}/${total} (${pct}%)`);
+    console.log(
+      `Fetching up to ${numWindows} settled 5m windows (${opts.hours}h) for ${opts.assets.join(', ')} (concurrency=${opts.concurrency}, cache=${opts.useCache ? 'on' : 'off'})...`
+    );
+    console.log(`UTC range: ${toIso(earliestStart)} -> ${toIso(latestClosedStart + WINDOW_SECS)}`);
+
+    // Fetch all assets' 1m spot candles in parallel.
+    const spotResults = await Promise.all(
+      opts.assets.map(async (asset) => {
+        const res = await fetchSpotCandles(asset, earliestStart - 180, latestClosedStart + WINDOW_SECS + 120, cache);
+        return { asset, ...res };
+      })
+    );
+    for (const { asset, candles, cachedCount } of spotResults) {
+      spotByAsset.set(asset, candles);
+      console.log(`  Spot 1m candles [${asset}]: ${candles.size} (${cachedCount} cached)`);
+    }
+
+    const jobs = [];
+    for (let w = earliestStart; w <= latestClosedStart; w += WINDOW_SECS) {
+      for (const asset of opts.assets) {
+        jobs.push({ asset, windowStart: w });
       }
     }
-  );
-  if (jobs.length > 0) process.stderr.write('\r' + ' '.repeat(48) + '\r');
+    jobsTotal = jobs.length;
 
-  saveCache(cache, opts.useCache);
+    let lastProgressAt = 0;
+    const results = await mapLimit(
+      jobs,
+      opts.concurrency,
+      (j) => fetchSettledContract(j.asset, j.windowStart, opts.withHistory, cache),
+      (done, total) => {
+        const nowMs = Date.now();
+        if (done === total || nowMs - lastProgressAt >= 400) {
+          lastProgressAt = nowMs;
+          const pct = ((done / total) * 100).toFixed(0).padStart(3);
+          process.stderr.write(`\r  Contracts: ${done}/${total} (${pct}%)`);
+        }
+      }
+    );
+    if (jobs.length > 0) process.stderr.write('\r' + ' '.repeat(48) + '\r');
 
-  const contracts = results.map((r) => r.contract).filter(Boolean);
-  const cachedContracts = results.filter((r) => r.fromCache).length;
-  const withTarget = contracts.filter((c) => c.targetUsd != null).length;
-  const withHistory = contracts.filter((c) => c.points.length > 0).length;
-  const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
+    saveCache(cache, opts.useCache);
 
-  console.log(
-    `\nSettled 5m contracts: ${contracts.length}/${jobs.length} (${cachedContracts} cached) | with strike: ${withTarget} | with price-history: ${withHistory} | elapsed: ${elapsedSec}s`
-  );
+    contracts = results.map((r) => r.contract).filter(Boolean);
+    cachedContracts = results.filter((r) => r.fromCache).length;
+    const withTarget = contracts.filter((c) => c.targetUsd != null).length;
+    const withHistory = contracts.filter((c) => c.points.length > 0).length;
+    const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
+
+    console.log(
+      `\nSettled 5m contracts: ${contracts.length}/${jobsTotal} (${cachedContracts} cached) | with strike: ${withTarget} | with price-history: ${withHistory} | elapsed: ${elapsedSec}s`
+    );
+  }
+
   if (contracts.length === 0) {
     console.log('No settled Polymarket US 5m contracts were returned.');
+    return;
+  }
+
+  if (opts.optimize) {
+    runOptimizer(contracts, spotByAsset, opts);
+    return;
+  }
+  if (opts.compareTiers) {
+    runTierComparison(contracts, spotByAsset);
     return;
   }
 

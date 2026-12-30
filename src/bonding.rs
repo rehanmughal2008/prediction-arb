@@ -5,10 +5,32 @@ use std::time::Duration;
 pub const WINDOW_SECS: u64 = 300;
 pub const DEFAULT_WINDOW_SECS: u64 = 60;
 pub const DEFAULT_MAX_POLY_ALLOC_PCT: u64 = 25;
-pub const DEFAULT_MIN_MOVE_BPS: u64 = 10;
+pub const DEFAULT_MIN_MOVE_BPS: u64 = 8;
+pub const DEFAULT_EARLY_TIER_ENABLED: bool = true;
+pub const EARLY_TIER_WINDOW_SECS: u64 = 120;
+pub const EARLY_TIER_MIN_PRICE: u64 = 850_000;
+pub const EARLY_TIER_MAX_PRICE: u64 = 930_000;
 pub const SETTLEMENT_DELAY: u64 = 60;
 const MIN_NET: i128 = 10_000;
 const MIN_SECS_FLOOR: u64 = 5;
+
+/// 2-Tier E per-asset Tier 1 (120s-61s) minimum spot move thresholds in bps.
+pub fn early_tier_min_move_bps(asset: markets::Asset) -> u64 {
+    match asset {
+        markets::Asset::Btc => 15,
+        markets::Asset::Eth => 12,
+        markets::Asset::Sol => 12,
+        markets::Asset::Hype => 29,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TierSpec {
+    pub tier: u8,
+    pub min_price: u64,
+    pub max_price: u64,
+    pub min_move_bps: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BondPolicy {
@@ -21,6 +43,9 @@ pub struct BondPolicy {
     /// `100 - max_poly_alloc_pct` percent stays reserved for cross-venue arbitrage.
     pub max_poly_alloc_pct: u64,
     pub min_move_bps: u64,
+    /// Enable 2-Tier E early window (120s..window_secs+1) capped at 85c-93c with
+    /// per-asset minimum move thresholds (BTC 15 / ETH 12 / SOL 12 / HYPE 29 bps).
+    pub early_tier_enabled: bool,
 }
 
 impl Default for BondPolicy {
@@ -28,10 +53,11 @@ impl Default for BondPolicy {
         Self {
             enabled: true,
             window_secs: DEFAULT_WINDOW_SECS,
-            min_price: 930_000,
-            max_price: 980_000,
+            min_price: 900_000,
+            max_price: 970_000,
             max_poly_alloc_pct: DEFAULT_MAX_POLY_ALLOC_PCT,
             min_move_bps: DEFAULT_MIN_MOVE_BPS,
+            early_tier_enabled: DEFAULT_EARLY_TIER_ENABLED,
         }
     }
 }
@@ -68,6 +94,39 @@ impl BondPolicy {
             .saturating_sub(bonds_locked)
             .min(poly_cash)
     }
+
+    pub fn effective_window_secs(&self) -> u64 {
+        if self.early_tier_enabled {
+            self.window_secs.max(EARLY_TIER_WINDOW_SECS)
+        } else {
+            self.window_secs
+        }
+    }
+
+    pub fn tier_for_secs_left(&self, secs_left: u64, asset: markets::Asset) -> Option<TierSpec> {
+        if secs_left < MIN_SECS_FLOOR {
+            return None;
+        }
+        if secs_left <= self.window_secs {
+            return Some(TierSpec {
+                tier: 2,
+                min_price: self.min_price,
+                max_price: self.max_price,
+                min_move_bps: self.min_move_bps,
+            });
+        }
+        if self.early_tier_enabled && secs_left <= EARLY_TIER_WINDOW_SECS {
+            let max_price = EARLY_TIER_MAX_PRICE.min(self.max_price);
+            let min_price = EARLY_TIER_MIN_PRICE.min(max_price);
+            return Some(TierSpec {
+                tier: 1,
+                min_price,
+                max_price,
+                min_move_bps: early_tier_min_move_bps(asset),
+            });
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +144,7 @@ pub struct Bond {
     pub cost: u64,
     pub fee: u64,
     pub spot_move_bps: Option<i64>,
+    pub tier: u8,
 }
 
 impl Bond {
@@ -126,6 +186,7 @@ impl Bond {
             "invalid bond amounts"
         );
         ensure!(self.est_net() >= MIN_NET, "nonprofitable bond estimate");
+        ensure!(matches!(self.tier, 1 | 2), "invalid bond tier");
         Ok(())
     }
 }
@@ -199,15 +260,15 @@ pub fn evaluate_candidate(
         return Err("STALE_BOOK");
     }
     let secs_left = market.window_end.saturating_sub(now);
-    if secs_left < MIN_SECS_FLOOR || secs_left > policy.window_secs {
-        return Err("OUTSIDE_WINDOW");
-    }
+    let spec = policy
+        .tier_for_secs_left(secs_left, market.asset)
+        .ok_or("OUTSIDE_WINDOW")?;
     let max_spend = policy.available_budget(poly_cash, bonds_locked);
     if max_spend < ONE {
         return Err("INSUFFICIENT_BUDGET");
     }
     let move_bps = spot_move_bps(market, spot_usd);
-    if policy.min_move_bps > 0 && move_bps.is_none() {
+    if spec.min_move_bps > 0 && move_bps.is_none() {
         return Err("SPOT_OR_TARGET_MISSING");
     }
 
@@ -218,15 +279,15 @@ pub fn evaluate_candidate(
         let Some(top) = levels.first() else {
             continue;
         };
-        if top.price < policy.min_price || top.price > policy.max_price {
+        if top.price < spec.min_price || top.price > spec.max_price {
             if reject_rank < 1 {
                 reject_rank = 1;
                 reject_reason = "PRICE_OUT_OF_BAND";
             }
             continue;
         }
-        if policy.min_move_bps > 0 {
-            let req = policy.min_move_bps as i64;
+        if spec.min_move_bps > 0 {
+            let req = spec.min_move_bps as i64;
             let m = move_bps.ok_or("SPOT_OR_TARGET_MISSING")?;
             let clear = if side_yes { m >= req } else { m <= -req };
             if !clear {
@@ -240,7 +301,7 @@ pub fn evaluate_candidate(
         let mut best_fill: Option<(u64, u64, u64)> = None;
         for q in 1..=100u64 {
             let Some((cost, fee)) =
-                markets::single_leg_capped(levels, q, Venue::Poly, 1000, policy.max_price)
+                markets::single_leg_capped(levels, q, Venue::Poly, 1000, spec.max_price)
             else {
                 break;
             };
@@ -270,6 +331,7 @@ pub fn evaluate_candidate(
                 cost,
                 fee,
                 spot_move_bps: move_bps,
+                tier: spec.tier,
             };
             if best
                 .as_ref()
@@ -325,21 +387,27 @@ mod tests {
     fn finds_poly_5m_bond_in_final_window_and_rejects_kalshi_or_15m() {
         let start = 1_798_581_600;
         let m = sample_poly_5m(start);
-        let policy = BondPolicy::default(); // 60s window, 25% PM cash cap, 0.10% (10 bps) min move
+        let policy = BondPolicy::default(); // 2-Tier E: 120s-61s (85-93c) + 60s-5s (90-97c, 8 bps)
         let b = sample_book(950_000, 60_000);
 
-        // Too early (100s left)
+        // Too early for Tier 1 (>120s left -> 150s left)
         assert!(
-            find_candidate(&m, &b, 50 * ONE, 0, policy, start + 200, Some(100_350.0)).is_none()
+            find_candidate(&m, &b, 50 * ONE, 0, policy, start + 150, Some(100_350.0)).is_none()
+        );
+        // At 100s left (Tier 1), 95c ask is rejected because Tier 1 caps at 93c
+        assert_eq!(
+            evaluate_candidate(&m, &b, 50 * ONE, 0, policy, start + 200, Some(100_350.0)).unwrap_err(),
+            "PRICE_OUT_OF_BAND"
         );
         // Too late (3s left)
         assert!(
             find_candidate(&m, &b, 50 * ONE, 0, policy, start + 297, Some(100_350.0)).is_none()
         );
-        // Inside final 60s (30s left) with $50 PM cash -> 25% cap = $12.50 -> buys 13 @ 95c (13*0.95=12.35 + fee)
+        // Inside final 60s (30s left -> Tier 2) with $50 PM cash -> 25% cap = $12.50 -> buys 13 @ 95c
         let cand =
             find_candidate(&m, &b, 50 * ONE, 0, policy, start + 270, Some(100_350.0)).unwrap();
         assert!(cand.side_yes);
+        assert_eq!(cand.tier, 2);
         assert!(cand.total() <= 12_500_000);
         assert_eq!(cand.spot_move_bps, Some(35));
         assert!(cand.est_net() >= MIN_NET);
@@ -408,7 +476,7 @@ mod tests {
         let yes_book = sample_book(950_000, 60_000);
         let no_book = sample_book(60_000, 950_000);
 
-        // Below 10 bps (+5 bps) is rejected
+        // Below 8 bps (+5 bps) is rejected in Tier 2
         assert!(find_candidate(
             &m,
             &yes_book,
@@ -419,12 +487,13 @@ mod tests {
             Some(100_050.0)
         )
         .is_none());
-        // 10, 11, 12, 13, 14, 15+ bps are all valid under the default 10 bps floor
-        for bps in 10..=15 {
+        // 8..=15 bps are all valid under the default 8 bps Tier 2 floor
+        for bps in 8..=15 {
             let spot = 100_000.0 * (1.0 + bps as f64 / 10_000.0);
             let c = find_candidate(&m, &yes_book, 50 * ONE, 0, policy, start + 270, Some(spot))
                 .unwrap();
             assert_eq!(c.spot_move_bps, Some(bps));
+            assert_eq!(c.tier, 2);
         }
         assert!(find_candidate(
             &m,
@@ -454,5 +523,62 @@ mod tests {
             ..policy
         };
         assert!(find_candidate(&m, &yes_book, 50 * ONE, 0, no_filter, start + 270, None).is_some());
+    }
+
+    #[test]
+    fn two_tier_e_applies_per_asset_early_thresholds_and_93c_cap() {
+        let start = 1_798_581_600;
+        let policy = BondPolicy::default();
+        let early_book = sample_book(920_000, 80_000); // 92c ask (inside 85c-93c Tier 1 band)
+
+        // BTC at 100s left: 14 bps rejected, 15 bps accepted as Tier 1
+        let btc = sample_poly_5m(start);
+        assert_eq!(
+            evaluate_candidate(&btc, &early_book, 50 * ONE, 0, policy, start + 200, Some(100_140.0))
+                .unwrap_err(),
+            "MOVE_BELOW_THRESHOLD"
+        );
+        let btc_t1 =
+            find_candidate(&btc, &early_book, 50 * ONE, 0, policy, start + 200, Some(100_150.0))
+                .unwrap();
+        assert_eq!(btc_t1.tier, 1);
+
+        // ETH at 100s left: 12 bps accepted as Tier 1
+        let mut eth = sample_poly_5m(start);
+        eth.asset = Asset::Eth;
+        eth.id = "cpceth-eth-updown-5m-test".into();
+        let eth_t1 =
+            find_candidate(&eth, &early_book, 50 * ONE, 0, policy, start + 200, Some(100_120.0))
+                .unwrap();
+        assert_eq!(eth_t1.tier, 1);
+
+        // HYPE at 100s left: 20 bps rejected, 29 bps accepted as Tier 1; 8 bps accepted in Tier 2 (30s left)
+        let mut hype = sample_poly_5m(start);
+        hype.asset = Asset::Hype;
+        hype.id = "cpchype-hype-updown-5m-test".into();
+        assert_eq!(
+            evaluate_candidate(&hype, &early_book, 50 * ONE, 0, policy, start + 200, Some(100_200.0))
+                .unwrap_err(),
+            "MOVE_BELOW_THRESHOLD"
+        );
+        let hype_t1 =
+            find_candidate(&hype, &early_book, 50 * ONE, 0, policy, start + 200, Some(100_290.0))
+                .unwrap();
+        assert_eq!(hype_t1.tier, 1);
+        let hype_t2 =
+            find_candidate(&hype, &early_book, 50 * ONE, 0, policy, start + 270, Some(100_080.0))
+                .unwrap();
+        assert_eq!(hype_t2.tier, 2);
+
+        // Disabling early_tier_enabled rejects 100s left as OUTSIDE_WINDOW
+        let one_tier = BondPolicy {
+            early_tier_enabled: false,
+            ..policy
+        };
+        assert_eq!(
+            evaluate_candidate(&btc, &early_book, 50 * ONE, 0, one_tier, start + 200, Some(100_350.0))
+                .unwrap_err(),
+            "OUTSIDE_WINDOW"
+        );
     }
 }
