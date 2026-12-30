@@ -461,6 +461,7 @@ struct Scanner {
     catalog_status: (String, String),
     pending: Vec<Pending>,
     entry_candidates: Vec<Pending>,
+    exit_candidates: std::collections::HashMap<String, (u64, u64)>,
 }
 impl Scanner {
     fn new() -> Self {
@@ -473,6 +474,7 @@ impl Scanner {
             catalog_status: ("Waiting".into(), "Waiting".into()),
             pending: vec![],
             entry_candidates: vec![],
+            exit_candidates: std::collections::HashMap::new(),
         }
     }
     async fn refresh(&mut self, api: &Api) -> Result<(String, String)> {
@@ -549,6 +551,7 @@ impl Scanner {
         force: bool,
     ) -> Result<()> {
         let start = Instant::now();
+        let previous_exits = std::mem::take(&mut self.exit_candidates);
         let t = now();
         let expired = self
             .kalshi
@@ -573,13 +576,45 @@ impl Scanner {
             self.refresh(api).await?;
         }
         let mut tasks = tokio::task::JoinSet::new();
-        for m in self
+        let mut requested: Vec<Market> = self
             .kalshi
             .iter()
             .chain(&self.poly)
             .filter(|m| m.active_at(now()))
             .cloned()
-        {
+            .collect();
+        // Monitor exact held market IDs even when discovery temporarily omits them.
+        let held = controls::lock_revision(control, revision)?
+            .ledger
+            .open_trades();
+        for t in held {
+            let asset = if t.asset == "BTC" {
+                markets::Asset::Btc
+            } else {
+                markets::Asset::Eth
+            };
+            let end = t.window_start + 900;
+            if now() >= end {
+                continue;
+            }
+            for (venue, id) in [(Venue::Kalshi, t.kalshi_id), (Venue::Poly, t.poly_id)] {
+                if requested.iter().any(|m| m.venue == venue && m.id == id) {
+                    continue;
+                }
+                requested.push(Market {
+                    venue,
+                    asset,
+                    id,
+                    title: format!("{} held position", t.asset),
+                    rules: String::new(),
+                    close: markets::utc_format(end),
+                    window_start: t.window_start,
+                    window_end: end,
+                    target: None,
+                });
+            }
+        }
+        for m in requested {
             let api = api.clone();
             tasks.spawn(async move {
                 let b = api.book(&m).await;
@@ -703,6 +738,9 @@ impl Scanner {
                     ),
                 )?;
             }
+            if m.rules.is_empty() {
+                continue;
+            }
             if let Some(e) =
                 markets::optimize(&b.yes, &b.no, m.venue, m.venue, 1000, budget, 10_000)
             {
@@ -736,11 +774,40 @@ impl Scanner {
                 let k_opp = if t.kalshi_side_yes { &k.no } else { &k.yes };
                 let p_opp = if t.poly_side_yes { &p.no } else { &p.yes };
                 if let (Some(k_exit), Some(p_exit)) = (
-                    markets::exit_proceeds(k_opp, t.qty, Venue::Kalshi, t.kmult),
-                    markets::exit_proceeds(p_opp, t.qty, Venue::Poly, t.kmult),
+                    markets::exit_quote(k_opp, t.qty, Venue::Kalshi, t.kmult),
+                    markets::exit_quote(p_opp, t.qty, Venue::Poly, t.kmult),
                 ) {
-                    let current_net = k_exit + p_exit - i128::from(t.total());
-                    guard.ledger.update_mark(t.key, current_net);
+                    let current_net = k_exit.net() + p_exit.net() - i128::from(t.total());
+                    guard.ledger.update_mark(t.key.clone(), current_net);
+                    let policy = guard.ledger.take_profit_policy();
+                    let at = now();
+                    if k_exit.net() >= 0
+                        && p_exit.net() >= 0
+                        && policy.meets(t.total(), current_net)
+                        && at.saturating_add(2) < t.window_start + 900
+                        && timing(k, p)
+                    {
+                        if let Some(first) =
+                            previous_exits.get(&t.key).copied().filter(|(first, net)| {
+                                *first < at
+                                    && at - *first <= 15
+                                    && policy.meets(t.total(), i128::from(*net))
+                            })
+                        {
+                            guard
+                                .ledger
+                                .take_profit_close(&t.key, at, first.0, first.1, k_exit, p_exit)?;
+                            latest.push(format!(
+                                "{}: TAKE_PROFIT position closed, modeled net {} USD ({:.2}%)",
+                                t.asset,
+                                money(current_net),
+                                current_net as f64 / t.total() as f64 * 100.0
+                            ));
+                        } else {
+                            self.exit_candidates
+                                .insert(t.key.clone(), (at, current_net as u64));
+                        }
+                    }
                 }
             }
         }

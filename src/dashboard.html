@@ -12,24 +12,25 @@
 <div><h3>Polymarket US</h3><p id="poly-price-meta" class="small price-meta">Waiting for price history</p><canvas id="poly-price-chart" width="650" height="240" aria-label="Polymarket US historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79b6ff"></i>YES ask</span><span><i class="dot" style="background:#f5cb82"></i>NO ask</span></div></div>
 </div><p class="small">Both charts share the same time and price scales. Top-of-book asks only; lines break at market rollover and gaps in observations. Data logged to <code>btc-eth-15m-prices.csv</code>.</p></section>
 <section class="panel"><div class="paper-heading"><h2>Paper portfolio</h2><span class="tag" id="paper-status">Simulation only</span></div>
+<div class="controls"><label class="small"><input id="tp-enabled" type="checkbox" style="width:auto"> Automatic take-profit</label><label class="small">Net return target (%)<br><input id="tp-percent" type="number" min="0.01" max="100" step="0.01" value="3"></label><button id="tp-save">Save exit settings</button><span id="tp-message" class="small" role="status"></span></div><p class="small">Take-profit requires two fresh qualifying scans, adequate liquidity on both legs, and net return after modeled exit and entry costs plus reserve. No partial exits.</p>
 <p class="small">Reviewed pairs only. Paper fills require at least $0.02 estimated net after modeled fees and reserve. One entry per asset and 15-minute window.</p>
 <div class="grid paper-grid">
 <div class="panel"><div class="label">Current balance (book value)</div><strong id="paper-balance">-</strong></div>
 <div class="panel"><div class="label">Available cash (total)</div><strong id="paper-cash">-</strong></div><div class="panel"><div class="label">Kalshi virtual cash</div><strong id="kalshi-cash">-</strong></div><div class="panel"><div class="label">Polymarket virtual cash</div><strong id="poly-cash">-</strong></div>
 <div class="panel"><div class="label">Locked capital</div><strong id="paper-locked">-</strong></div>
-<div class="panel"><div class="label">Settled profit / loss</div><strong id="paper-profit">-</strong></div>
+<div class="panel"><div class="label">Realized paper profit / loss</div><strong id="paper-profit">-</strong></div>
 <div class="panel"><div class="label">Profit (%)</div><strong id="paper-return">-</strong></div>
-<div class="panel"><div class="label">Awaiting exchange results</div><strong id="paper-pending">0</strong></div><div class="panel"><div class="label">Positions: open / settled</div><strong id="paper-count">0 / 0</strong></div>
-<div class="panel"><div class="label">Win / Loss (all opened)</div><strong id="paper-wl">0W / 0L</strong><span class="small" id="paper-wl-sub">0 opened</span></div>
+<div class="panel"><div class="label">Awaiting exchange results</div><strong id="paper-pending">0</strong></div><div class="panel"><div class="label">Positions: open / closed</div><strong id="paper-count">0 / 0</strong></div>
+<div class="panel"><div class="label">Early exits / settlements</div><strong id="paper-exit-count">0 / 0</strong><span class="small" id="paper-exit-profit">-</span></div><div class="panel"><div class="label">Win / Loss (all opened)</div><strong id="paper-wl">0W / 0L</strong><span class="small" id="paper-wl-sub">0 opened</span></div>
 </div>
 <div class="paper-graphs"><div><h2>Balance over time (USD)</h2><canvas id="paper-balance-chart" width="650" height="240" aria-label="Simulated balance history"></canvas></div><div><h2>Profit over time (%)</h2><canvas id="paper-return-chart" width="650" height="240" aria-label="Simulated percentage return history"></canvas></div></div>
-<p class="small paper-note">Open-position exit estimates include modeled fees and expire when quotes are stale. Paper settlement requires reported binary outcomes from both venues; if either is unavailable, funds remain locked. Each venue has its own virtual cash balance. Fills are simulated, not real.</p>
-<p id="legacy-note" class="small"></p><h2>Paper trades</h2><div class="scroll"><table class="paper-table"><thead><tr><th>Opened</th><th>Asset / route</th><th>Pairs</th><th>Cost</th><th>Fees</th><th>Reserve</th><th>Current profit</th><th>Payout</th><th>Entry estimate / Settled net</th><th>Status</th></tr></thead><tbody id="paper-trades"></tbody></table></div></section>
+<p class="small paper-note">Open-position exit estimates include modeled fees and expire when quotes are stale. Early take-profit exits are simulated using full-depth quotes from both venues; otherwise, paper settlement requires reported binary outcomes from both venues. If results are unavailable, funds remain locked. Each venue has its own virtual cash balance. Fills are simulated, not real.</p>
+<p id="legacy-note" class="small"></p><h2>Paper trades</h2><div class="scroll"><table class="paper-table"><thead><tr><th>Opened</th><th>Asset / route</th><th>Pairs</th><th>Cost</th><th>Fees</th><th>Reserve</th><th>Current profit</th><th>Net proceeds</th><th>Entry estimate / Realized net</th><th>Status</th></tr></thead><tbody id="paper-trades"></tbody></table></div></section>
 <section class="panel"><h2>Two-direction comparison</h2><div id="directions">Waiting for fresh cross-exchange books.</div><p class="small">Both opposite-outcome combinations use the same two book snapshots. Unreviewed matches are diagnostics only.</p></section><section class="panel"><h2>Estimated net per scan (USD) — All estimates</h2><canvas id="chart" width="1000" height="250" aria-label="Estimated net history"></canvas><p class="small">Includes all estimates (diagnostics and cross-venue), net of estimated fees and reserve.</p></section>
 <section class="panel"><h2>Potential contract matches — manual review required</h2><p>Matching asset, 15-minute UTC window and target alone do not establish identical settlement. Review outcome direction, full rules, deadlines, fee schedule, and payout before adding approval to approved-templates.json or approved-pairs.json.</p><div id="candidates">No candidates yet.</div></section>
 <section class="panel"><div class="paper-heading"><h2>Recent research estimates</h2><label class="small table-filter" for="pair-filter">Pair type <select id="pair-filter"><option value="all">All pairs</option><option value="Cross-venue">Kalshi / Polymarket</option><option value="Kalshi">Kalshi / Kalshi</option><option value="Polymarket US">Polymarket / Polymarket</option></select></label></div><p id="table-count" class="small table-count" aria-live="polite"></p><p class="small">YES and NO prices are weighted averages per individual contract (aligned outcomes). Combined cost, fees, reserve and estimated net are totals for all matched pairs. The modeled payout is $1 per pair only if outcomes are complementary. Hover over a title to see the full route.</p><div class="scroll"><table><thead><tr><th>Time</th><th>Venue / event</th><th>Pairs</th><th title="Weighted average per contract for the aligned YES outcome">YES price</th><th title="Weighted average per contract for the aligned NO outcome">NO price</th><th>Combined cost</th><th>Fees</th><th>Reserve</th><th>Est. net</th><th>Quote ms</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div></section></main><div id="full-title-tooltip" role="tooltip" hidden></div>
 <script>
-const $=id=>document.getElementById(id);let current=null,editing=false,lastRevision=null;
+const $=id=>document.getElementById(id);let current=null,editing=false,lastRevision=null,tpEditing=false;
 const usdPrecise=n=>Number.isFinite(n)?new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',minimumFractionDigits:2,maximumFractionDigits:6}).format(n):'-';
 const usd=n=>Number.isFinite(n)?(n<0?'-$':'$')+Math.abs(n).toFixed(2):'—';
 function el(tag,text){const n=document.createElement(tag);n.textContent=text;return n}
@@ -92,11 +93,14 @@ function paperGraph(id,history,key,format,color){
 const pct=n=>Number.isFinite(n)?(n>0?'+':'')+n.toFixed(2)+'%':'-';
 function renderPaper(p){
   if(!p)return;
+  if(!tpEditing){$('tp-enabled').checked=p.take_profit_enabled===true;$('tp-percent').value=p.take_profit_pct??3}
   $('paper-balance').textContent=usdPrecise(p.balance);$('paper-cash').textContent=usdPrecise(p.cash);$('paper-locked').textContent=usdPrecise(p.locked);
   $('kalshi-cash').textContent=usdPrecise(p.kalshi_cash);$('poly-cash').textContent=usdPrecise(p.poly_cash);$('paper-pending').textContent=p.pending_count||0;$('legacy-note').textContent=p.legacy_present?'Legacy journal preserved separately. Previous assumed gains are not included in this simulation.':'';$('paper-profit').textContent=usdPrecise(p.profit);$('paper-return').textContent=pct(p.return_pct);
   ['paper-profit','paper-return'].forEach(id=>$(id).className=p.profit>0?'positive':p.profit<0?'negative':'');
-  $('paper-count').textContent=p.open_count+' / '+p.settled_count;$('paper-status').textContent=p.faulted?'Ledger unavailable':'Automatic paper simulation';
-  const wins=p.wins||0,losses=p.losses||0,decided=wins+losses+(p.breakeven||0),opened=p.total_opened||(p.open_count+p.settled_count);
+  $('paper-count').textContent=p.open_count+' / '+(p.closed_count??p.settled_count);$('paper-status').textContent=p.faulted?'Ledger unavailable':'Automatic paper simulation';
+  const wins=p.wins||0,losses=p.losses||0,decided=wins+losses+(p.breakeven||0),opened=p.total_opened||(p.open_count+(p.closed_count??p.settled_count));
+  $('paper-exit-count').textContent=(p.take_profit_count||0)+' / '+(p.settled_count||0);
+  $('paper-exit-profit').textContent='Net: '+usdPrecise(p.take_profit_profit)+' / '+usdPrecise(p.settlement_profit);
   $('paper-wl').textContent=wins+'W / '+losses+'L';
   $('paper-wl-sub').textContent=opened+' opened'+(decided?' · '+Math.round(wins/decided*100)+'% win rate':'');
   paperGraph('paper-balance-chart',p.history||[],'balance',usd,'#79d7bd');paperGraph('paper-return-chart',p.history||[],'return_pct',pct,'#79b6ff');
@@ -105,8 +109,8 @@ function renderPaper(p){
     if(!p.trades?.length){const tr=el('tr',''),td=el('td','No qualifying paper trades yet. Waiting for profitable matched pairs.');td.colSpan=10;tr.append(td);tb.append(tr)}
     (p.trades||[]).forEach(t=>{
       const tr=el('tr','');
-      const cur=t.closed==null?(Number.isFinite(t.current_net)?usdPrecise(t.current_net):'Waiting'):'—';
-      const status=t.closed==null?(t.awaiting_settlement?'AWAITING EXCHANGE RESULTS':'OPEN - matures '+new Date(t.matures*1000).toLocaleTimeString()):('VENUE RESULTS - '+new Date(t.closed*1000).toLocaleString());
+      const cur=t.closed==null?(Number.isFinite(t.current_net)?usdPrecise(t.current_net)+' ('+pct(t.current_return_pct)+')':'Waiting'):'—';
+      const status=t.closed==null?(t.awaiting_settlement?'AWAITING EXCHANGE RESULTS':'OPEN - matures '+new Date(t.matures*1000).toLocaleTimeString()):((t.settlement_source==='TAKE_PROFIT'?'TAKE PROFIT '+pct(t.return_pct)+' | target '+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees):'VENUE RESULTS')+' - '+new Date(t.closed*1000).toLocaleString());
       [new Date(t.opened*1000).toLocaleString(),t.asset+' | '+t.route,t.qty,usdPrecise(t.cost),usdPrecise(t.fees),usdPrecise(t.reserve),cur,usdPrecise(t.payout),usdPrecise(t.closed==null?t.estimated_net:t.net),status].forEach((v,i)=>{
         const td=el('td',v);
         if(i===6&&t.closed==null&&Number.isFinite(t.current_net))td.className=t.current_net>0?'positive':t.current_net<0?'negative':'';
@@ -170,5 +174,10 @@ function render(s){
 }
 async function update(){try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error('Dashboard unavailable');render(await r.json())}catch(e){$('status').textContent='Dashboard disconnected'}}
 async function action(path,body){try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify(body)});const x=await r.json();$('message').textContent=x.message;if(x.ok){editing=false;lastRevision=null;await update()}}catch(e){$('message').textContent='Action failed: '+e.message}}
-$('amount').addEventListener('input',()=>editing=true);$('apply').onclick=()=>{if(confirm('Start a new paper simulation? Current virtual positions and performance will reset; the previous journal remains saved.'))action('/api/balance',{balance:$('amount').value,confirm_reset:true})};$('clear').onclick=()=>{if(confirm('Archive the three current research CSV logs? Your paper portfolio, journals and older research logs remain unchanged.'))action('/api/clear',{confirm_archive:true})};$('price-asset').onchange=()=>{if(current)priceChart(current.prices||[])};$('pair-filter').onchange=()=>{hideTooltip();if(current)renderResearchRows(current.rows||[])};update();setInterval(update,2000);
+$('amount').addEventListener('input',()=>editing=true);$('apply').onclick=()=>{if(confirm('Start a new paper simulation? Current virtual positions and performance will reset; the previous journal remains saved.'))action('/api/balance',{balance:$('amount').value,confirm_reset:true})};$('clear').onclick=()=>{if(confirm('Archive the three current research CSV logs? Your paper portfolio, journals and older research logs remain unchanged.'))action('/api/clear',{confirm_archive:true})};$('price-asset').onchange=()=>{if(current)priceChart(current.prices||[])};$('pair-filter').onchange=()=>{hideTooltip();if(current)renderResearchRows(current.rows||[])};$('tp-percent').addEventListener('input',()=>tpEditing=true);$('tp-enabled').addEventListener('change',()=>tpEditing=true);
+$('tp-save').onclick=async()=>{
+  const b=$('tp-save');b.disabled=true;
+  try{const r=await fetch('/api/take-profit',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('tp-enabled').checked,percent:$('tp-percent').value})});const x=await r.json();$('tp-message').textContent=x.message;if(x.ok){tpEditing=false;await update()}}
+  catch(e){$('tp-message').textContent='Could not save exit settings: '+e.message}finally{b.disabled=false}
+};update();setInterval(update,2000);
 </script></body></html>

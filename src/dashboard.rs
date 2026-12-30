@@ -169,6 +169,18 @@ fn apply_action(
         );
         c.set_balance(balance)?;
         json!({"ok":true,"paper_balance":c.paper as f64/1_000_000.0,"message":"New simulation started; previous session retained in journal"})
+    } else if path == "POST /api/take-profit HTTP/1.1" {
+        let value: Value = serde_json::from_str(body)?;
+        let enabled = value["enabled"]
+            .as_bool()
+            .context("missing take-profit enabled flag")?;
+        let bps = crate::controls::parse_take_profit(
+            value["percent"]
+                .as_str()
+                .context("missing take-profit percentage")?,
+        )?;
+        c.set_take_profit(enabled, bps)?;
+        json!({"ok":true,"message":"Take-profit updated; new confirmation required"})
     } else {
         let value: Value = serde_json::from_str(body)?;
         ensure!(
@@ -211,7 +223,9 @@ fn serve(
                     .unwrap_or(json!({"status":"Unavailable"}));
                 ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","paper_balance":c.paper as f64/1_000_000.0,"revision":c.revision,"threshold":threshold as f64/1_000_000.0,"interval":interval,"live":state,"rows":read_rows(),"prices":read_prices(),"forward":forward_stats(),"paper":c.ledger.snapshot()}).to_string())
             }
-            "POST /api/balance HTTP/1.1" | "POST /api/clear HTTP/1.1" => {
+            "POST /api/balance HTTP/1.1"
+            | "POST /api/clear HTTP/1.1"
+            | "POST /api/take-profit HTTP/1.1" => {
                 if !authorized_action(&head) {
                     ("403 Forbidden","application/json",json!({"ok":false,"message":"Only the local dashboard can change settings"}).to_string())
                 } else {
@@ -274,6 +288,46 @@ mod tests {
         assert_eq!(row["buffer"], 0.02);
         assert_eq!(row["net"], -0.038);
         assert!(parse_row("1,Kalshi,BTC,0,0,0,0,0,0,0,25,DIAGNOSTIC,YES + NO").is_none());
+    }
+    #[test]
+    fn take_profit_settings_endpoint_preserves_portfolio_and_validates_input() {
+        let root = std::env::temp_dir().join(format!(
+            "pred-exit-api-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let controls = Arc::new(Mutex::new(
+            crate::controls::Controls::new(&root, 10_000_000, true).unwrap(),
+        ));
+        let live = Arc::new(Mutex::new(json!({})));
+        let route = "POST /api/take-profit HTTP/1.1";
+        let old = controls.lock().unwrap().ledger.snapshot();
+        assert!(apply_action(
+            route,
+            r#"{"enabled":false,"percent":"2.50"}"#,
+            &controls,
+            &live
+        )
+        .is_ok());
+        let current = controls.lock().unwrap().ledger.snapshot();
+        assert_eq!(current["take_profit_enabled"], false);
+        assert_eq!(current["take_profit_pct"], 2.5);
+        assert_eq!(current["cash"], old["cash"]);
+        assert_eq!(current["history"], old["history"]);
+        assert!(
+            apply_action(route, r#"{"enabled":true,"percent":"0"}"#, &controls, &live).is_err()
+        );
+        assert_eq!(
+            controls.lock().unwrap().ledger.snapshot()["take_profit_enabled"],
+            false
+        );
+        drop(controls);
+        fs::remove_file(root.join(crate::paper::FILE)).unwrap();
+        fs::remove_dir(root).unwrap();
     }
     #[test]
     fn rejects_cross_origin_actions() {

@@ -12,6 +12,32 @@ pub const FILE: &str = "paper-trades-v2.jsonl";
 const MIN_NET: i128 = 20_000;
 const SETTLEMENT_DELAY: u64 = 60;
 const MARK_TTL: u64 = 7;
+pub const DEFAULT_TAKE_PROFIT_BPS: u64 = 300;
+pub const MAX_TAKE_PROFIT_BPS: u64 = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TakeProfitPolicy {
+    pub enabled: bool,
+    pub bps: u64,
+}
+impl Default for TakeProfitPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bps: DEFAULT_TAKE_PROFIT_BPS,
+        }
+    }
+}
+impl TakeProfitPolicy {
+    pub fn meets(self, total: u64, net: i128) -> bool {
+        self.enabled
+            && self.bps > 0
+            && self.bps <= MAX_TAKE_PROFIT_BPS
+            && total > 0
+            && net > 0
+            && net * 10_000 >= i128::from(total) * i128::from(self.bps)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Trade {
@@ -100,6 +126,21 @@ impl Trade {
 }
 #[derive(Clone, Debug)]
 enum Event {
+    TakeProfitPolicy {
+        enabled: bool,
+        bps: u64,
+    },
+    TakeProfit {
+        key: String,
+        time: u64,
+        first_observed: u64,
+        first_net: u64,
+        bps: u64,
+        kalshi_gross: u64,
+        kalshi_fee: u64,
+        poly_gross: u64,
+        poly_fee: u64,
+    },
     Reset {
         time: u64,
         starting: u64,
@@ -117,6 +158,23 @@ enum Event {
 impl Event {
     fn to_json(&self) -> Value {
         match self {
+            Self::TakeProfitPolicy { enabled, bps } => {
+                json!({"kind":"take_profit_policy","enabled":enabled,"bps":bps})
+            }
+            Self::TakeProfit {
+                key,
+                time,
+                first_observed,
+                first_net,
+                bps,
+                kalshi_gross,
+                kalshi_fee,
+                poly_gross,
+                poly_fee,
+            } => {
+                json!({"kind":"take_profit","key":key,"time":time,"first_observed":first_observed,"first_net":first_net,"bps":bps,
+                    "kalshi_gross":kalshi_gross,"kalshi_fee":kalshi_fee,"poly_gross":poly_gross,"poly_fee":poly_fee})
+            }
             Self::Reset { time, starting } => {
                 json!({"kind":"reset","time":time,"starting":starting})
             }
@@ -151,6 +209,21 @@ impl Event {
                 .with_context(|| format!("invalid journal field {k}"))
         }
         match v["kind"].as_str() {
+            Some("take_profit_policy") => Ok(Self::TakeProfitPolicy {
+                enabled: b(&v, "enabled")?,
+                bps: n(&v, "bps")?,
+            }),
+            Some("take_profit") => Ok(Self::TakeProfit {
+                key: s(&v, "key")?,
+                time: n(&v, "time")?,
+                first_observed: n(&v, "first_observed")?,
+                first_net: n(&v, "first_net")?,
+                bps: n(&v, "bps")?,
+                kalshi_gross: n(&v, "kalshi_gross")?,
+                kalshi_fee: n(&v, "kalshi_fee")?,
+                poly_gross: n(&v, "poly_gross")?,
+                poly_fee: n(&v, "poly_fee")?,
+            }),
             Some("reset") => Ok(Self::Reset {
                 time: n(&v, "time")?,
                 starting: n(&v, "starting")?,
@@ -196,6 +269,9 @@ struct SettledTrade {
     closed: u64,
     kalshi_payout: u64,
     poly_payout: u64,
+    source: &'static str,
+    exit_fee: u64,
+    target_bps: Option<u64>,
 }
 #[derive(Clone, Default)]
 struct State {
@@ -205,6 +281,7 @@ struct State {
     open: Vec<Trade>,
     settled: Vec<SettledTrade>,
     history: Vec<(u64, u64)>,
+    take_profit: TakeProfitPolicy,
 }
 impl State {
     fn locked(&self) -> u64 {
@@ -221,6 +298,84 @@ impl State {
     }
     fn apply(&mut self, event: &Event) -> Result<()> {
         match event {
+            Event::TakeProfitPolicy { enabled, bps } => {
+                ensure!(
+                    (1..=MAX_TAKE_PROFIT_BPS).contains(bps),
+                    "take-profit target must be 0.01% to 100%"
+                );
+                self.take_profit = TakeProfitPolicy {
+                    enabled: *enabled,
+                    bps: *bps,
+                };
+            }
+            Event::TakeProfit {
+                key,
+                time,
+                first_observed,
+                first_net,
+                bps,
+                kalshi_gross,
+                kalshi_fee,
+                poly_gross,
+                poly_fee,
+            } => {
+                let i = self
+                    .open
+                    .iter()
+                    .position(|t| &t.key == key)
+                    .context("paper position absent")?;
+                let t = &self.open[i];
+                ensure!(
+                    self.take_profit.enabled && self.take_profit.bps == *bps,
+                    "take-profit policy changed"
+                );
+                ensure!(
+                    *first_observed >= t.opened
+                        && *time > *first_observed
+                        && time - first_observed <= 15
+                        && *time < t.window_start + 900,
+                    "invalid exit confirmation or closed market"
+                );
+                ensure!(
+                    *kalshi_gross <= t.payout()
+                        && *poly_gross <= t.payout()
+                        && kalshi_fee <= kalshi_gross
+                        && poly_fee <= poly_gross,
+                    "invalid exit proceeds"
+                );
+                ensure!(
+                    self.take_profit.meets(t.total(), i128::from(*first_net))
+                        && i128::from(*first_net)
+                            <= i128::from(t.payout()) * 2 - i128::from(t.total()),
+                    "first take-profit observation below target"
+                );
+                let kp = kalshi_gross - kalshi_fee;
+                let pp = poly_gross - poly_fee;
+                let net = i128::from(kp) + i128::from(pp) - i128::from(t.total());
+                ensure!(
+                    self.take_profit.meets(t.total(), net),
+                    "take-profit target not met"
+                );
+                self.kalshi_cash = self
+                    .kalshi_cash
+                    .checked_add(kp)
+                    .context("Kalshi cash overflow")?;
+                self.poly_cash = self
+                    .poly_cash
+                    .checked_add(pp)
+                    .context("Polymarket cash overflow")?;
+                let t = self.open.remove(i);
+                self.settled.push(SettledTrade {
+                    trade: t,
+                    closed: *time,
+                    kalshi_payout: kp,
+                    poly_payout: pp,
+                    source: "TAKE_PROFIT",
+                    exit_fee: kalshi_fee + poly_fee,
+                    target_bps: Some(*bps),
+                });
+                self.history.push((*time, self.equity()));
+            }
             Event::Reset { time, starting } => {
                 ensure!(
                     (ONE..=100_000 * ONE).contains(starting),
@@ -231,6 +386,7 @@ impl State {
                     kalshi_cash: starting / 2,
                     poly_cash: starting - starting / 2,
                     history: vec![(*time, *starting)],
+                    take_profit: self.take_profit,
                     ..Default::default()
                 };
             }
@@ -285,6 +441,9 @@ impl State {
                     closed: *time,
                     kalshi_payout: kp,
                     poly_payout: pp,
+                    source: "VENUE_RESULTS",
+                    exit_fee: 0,
+                    target_bps: None,
                 });
                 self.history.push((*time, self.equity()));
             }
@@ -474,6 +633,35 @@ impl Ledger {
         self.live_marks.remove(key);
         Ok(())
     }
+    pub fn take_profit_policy(&self) -> TakeProfitPolicy {
+        self.state.take_profit
+    }
+    pub fn set_take_profit(&mut self, enabled: bool, bps: u64) -> Result<()> {
+        self.commit(Event::TakeProfitPolicy { enabled, bps })
+    }
+    pub fn take_profit_close(
+        &mut self,
+        key: &str,
+        time: u64,
+        first_observed: u64,
+        first_net: u64,
+        k: markets::ExitQuote,
+        p: markets::ExitQuote,
+    ) -> Result<()> {
+        self.commit(Event::TakeProfit {
+            key: key.into(),
+            time,
+            first_observed,
+            first_net,
+            bps: self.state.take_profit.bps,
+            kalshi_gross: k.gross,
+            kalshi_fee: k.fee,
+            poly_gross: p.gross,
+            poly_fee: p.fee,
+        })?;
+        self.live_marks.remove(key);
+        Ok(())
+    }
     pub fn snapshot(&self) -> Value {
         let s = &self.state;
         let usd = |x: u64| x as f64 / ONE as f64;
@@ -492,13 +680,24 @@ impl Ledger {
                 breakeven += 1
             }
         }
+        let realized_by_source = |source: &str| -> f64 {
+            usdi(
+                s.settled
+                    .iter()
+                    .filter(|st| st.source == source)
+                    .map(|st| {
+                        i128::from(st.kalshi_payout + st.poly_payout) - i128::from(st.trade.total())
+                    })
+                    .sum(),
+            )
+        };
         let open=s.open.iter().map(|t|{
             let mark=self.live_marks.get(&t.key).filter(|(at,_)|crate::now().saturating_sub(*at)<=MARK_TTL).map(|(_,n)|usdi(*n));
-            json!({"asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":Value::Null,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(i128::from(t.payout())-i128::from(t.total())),"current_net":mark,"settlement_source":Value::Null,"awaiting_settlement":crate::now()>=t.matures})
+            json!({"asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":Value::Null,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(i128::from(t.payout())-i128::from(t.total())),"current_net":mark,"current_return_pct":mark.map(|n| n / usd(t.total()) * 100.0),"settlement_source":Value::Null,"awaiting_settlement":crate::now()>=t.matures})
         });
         let settled=s.settled.iter().rev().take(100).map(|st|{
             let t=&st.trade;let payout=st.kalshi_payout+st.poly_payout;
-            json!({"asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":st.closed,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":usd(payout),"net":usdi(i128::from(payout)-i128::from(t.total())),"current_net":Value::Null,"settlement_source":"VENUE_RESULTS"})
+            json!({"asset":t.asset,"route":t.route,"opened":t.opened,"matures":t.matures,"closed":st.closed,"qty":t.qty,"cost":usd(t.cost()),"fees":usd(t.fees()),"reserve":usd(t.reserve()),"payout":usd(payout),"net":usdi(i128::from(payout)-i128::from(t.total())),"current_net":Value::Null,"settlement_source":st.source,"exit_fees":usd(st.exit_fee),"target_pct":st.target_bps.map(|v|v as f64/100.0),"return_pct":usdi(i128::from(payout)-i128::from(t.total()))/usd(t.total())*100.0})
         });
         let mut history = s
             .history
@@ -511,7 +710,7 @@ impl Ledger {
         if history.first() != s.history.first() {
             history.insert(0, s.history[0]);
         }
-        json!({"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len(),"pending_count":s.open.iter().filter(|t|crate::now()>=t.matures).count(),"settled_count":s.settled.len(),"total_opened":s.open.len()+s.settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":open.chain(settled).collect::<Vec<_>>(),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
+        json!({"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len(),"pending_count":s.open.iter().filter(|t|crate::now()>=t.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count(),"closed_count":s.settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT").count(),"take_profit_profit":realized_by_source("TAKE_PROFIT"),"settlement_profit":realized_by_source("VENUE_RESULTS"),"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"total_opened":s.open.len()+s.settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":open.chain(settled).collect::<Vec<_>>(),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
     }
 }
 #[cfg(test)]
@@ -587,6 +786,95 @@ mod tests {
         drop(p);
         fs::remove_file(r.join(FILE)).unwrap();
         fs::remove_file(r.join("paper-trades.jsonl")).unwrap();
+        fs::remove_dir(r).unwrap();
+    }
+    #[test]
+    fn take_profit_closes_full_pair_with_fees_and_replays_without_double_credit() {
+        let r = root();
+        let mut p = Ledger::load(&r, 10 * ONE, 1).unwrap();
+        assert_eq!(
+            p.take_profit_policy(),
+            TakeProfitPolicy {
+                enabled: true,
+                bps: 300
+            }
+        );
+        assert!(open(&mut p, "BTC:0", "BTC", estimate()).unwrap());
+        let k = markets::ExitQuote {
+            gross: 2_200_000,
+            fee: 30_000,
+        };
+        let poly = markets::ExitQuote {
+            gross: 2_200_000,
+            fee: 30_000,
+        };
+        let low = markets::ExitQuote {
+            gross: 2_000_000,
+            fee: 30_000,
+        };
+        // Reject first observation below target, same timestamp, stale confirmation,
+        // insufficient proceeds, market expiry and a disabled policy.
+        assert!(p
+            .take_profit_close("BTC:0", 20, 15, 124_499, k, poly)
+            .is_err());
+        assert!(p
+            .take_profit_close("BTC:0", 20, 20, 124_500, k, poly)
+            .is_err());
+        assert!(p
+            .take_profit_close("BTC:0", 40, 20, 124_500, k, poly)
+            .is_err());
+        assert!(p
+            .take_profit_close("BTC:0", 20, 15, 124_500, low, poly)
+            .is_err());
+        assert!(p
+            .take_profit_close("BTC:0", 900, 895, 124_500, k, poly)
+            .is_err());
+        p.set_take_profit(false, 300).unwrap();
+        assert!(p
+            .take_profit_close("BTC:0", 20, 15, 124_500, k, poly)
+            .is_err());
+        p.set_take_profit(true, 300).unwrap();
+        assert!(p.take_profit_policy().meets(4_150_000, 124_500));
+        assert!(!p.take_profit_policy().meets(4_150_000, 124_499));
+        p.take_profit_close("BTC:0", 20, 15, 124_500, k, poly)
+            .unwrap();
+        assert_eq!(p.cash_by_venue(), (5_095_000, 5_095_000));
+        assert_eq!(p.equity(), 10_190_000);
+        assert_eq!(p.snapshot()["take_profit_count"], 1);
+        assert_eq!(p.snapshot()["settled_count"], 0);
+        assert_eq!(
+            p.snapshot()["trades"][0]["settlement_source"],
+            "TAKE_PROFIT"
+        );
+        assert_eq!(p.snapshot()["trades"][0]["exit_fees"], 0.06);
+        assert!(p.open_due(960).is_empty());
+        assert!(!open(&mut p, "BTC:0", "BTC", estimate()).unwrap());
+        assert!(p
+            .take_profit_close("BTC:0", 25, 20, 124_500, k, poly)
+            .is_err());
+        assert!(p.settle_one("BTC:0", 960, true, false).is_err());
+        p.set_take_profit(false, 425).unwrap();
+        drop(p);
+        let mut p = Ledger::load(&r, 99 * ONE, 30).unwrap();
+        assert_eq!(p.cash_by_venue(), (5_095_000, 5_095_000));
+        assert_eq!(p.snapshot()["take_profit_count"], 1);
+        assert_eq!(
+            p.take_profit_policy(),
+            TakeProfitPolicy {
+                enabled: false,
+                bps: 425
+            }
+        );
+        p.reset(20 * ONE, 1000).unwrap();
+        assert_eq!(
+            p.take_profit_policy(),
+            TakeProfitPolicy {
+                enabled: false,
+                bps: 425
+            }
+        );
+        drop(p);
+        fs::remove_file(r.join(FILE)).unwrap();
         fs::remove_dir(r).unwrap();
     }
     #[test]

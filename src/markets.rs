@@ -859,16 +859,32 @@ fn parse_poly_settlement(metadata: &Value, price: &Value, id: &str) -> Option<bo
     }
     binary_price(&price["settlement"])
 }
-pub fn exit_proceeds(opp_levels: &[Level], q: u64, venue: Venue, kmult: u64) -> Option<i128> {
-    // Selling a long at the complementary bid costs the same modeled fee
-    // as buying the opposite ask, since p*(1-p) is symmetric.
+#[derive(Clone, Copy, Debug)]
+pub struct ExitQuote {
+    pub gross: u64,
+    pub fee: u64,
+}
+impl ExitQuote {
+    pub fn net(self) -> i128 {
+        i128::from(self.gross) - i128::from(self.fee)
+    }
+}
+pub fn exit_quote(opp_levels: &[Level], q: u64, venue: Venue, kmult: u64) -> Option<ExitQuote> {
+    // Complementary asks imply the bids for the held outcome. Require full depth.
     let (cost, fee) = leg(
         opp_levels,
         q,
         venue.coefficient(),
         if venue == Venue::Kalshi { kmult } else { 1000 },
     )?;
-    Some(i128::from(q.checked_mul(ONE)?) - i128::from(cost) - i128::from(fee))
+    Some(ExitQuote {
+        gross: q.checked_mul(ONE)?.checked_sub(cost)?,
+        fee,
+    })
+}
+#[cfg(test)]
+pub fn exit_proceeds(opp_levels: &[Level], q: u64, venue: Venue, kmult: u64) -> Option<i128> {
+    Some(exit_quote(opp_levels, q, venue, kmult)?.net())
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Estimate {

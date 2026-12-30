@@ -52,6 +52,12 @@ impl Controls {
         self.revision = next;
         Ok(())
     }
+    pub fn set_take_profit(&mut self, enabled: bool, bps: u64) -> Result<()> {
+        let next = self.revision.checked_add(1).context("revision overflow")?;
+        self.ledger.set_take_profit(enabled, bps)?;
+        self.revision = next;
+        Ok(())
+    }
     pub fn archive_history(&mut self) -> Result<(usize, Option<String>)> {
         let next = self.revision.checked_add(1).context("revision overflow")?;
         let mut files = Vec::new();
@@ -93,6 +99,29 @@ impl Controls {
         Ok((moved.len(), Some(dir_name)))
     }
 }
+pub fn parse_take_profit(s: &str) -> Result<u64> {
+    let (whole, fraction) = s.trim().split_once('.').unwrap_or((s.trim(), ""));
+    ensure!(
+        !whole.is_empty()
+            && whole.len() <= 3
+            && fraction.len() <= 2
+            && whole.bytes().all(|b| b.is_ascii_digit())
+            && fraction.bytes().all(|b| b.is_ascii_digit()),
+        "Enter a percentage from 0.01 to 100 with up to two decimal places"
+    );
+    let whole: u64 = whole.parse()?;
+    let frac: u64 = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse::<u64>()? * if fraction.len() == 1 { 10 } else { 1 }
+    };
+    let bps = whole * 100 + frac;
+    ensure!(
+        (1..=crate::paper::MAX_TAKE_PROFIT_BPS).contains(&bps),
+        "Take-profit percentage out of range"
+    );
+    Ok(bps)
+}
 pub fn parse_balance(s: &str) -> Result<u128> {
     let s = s.trim();
     let mut p = s.split('.');
@@ -133,6 +162,16 @@ pub fn lock_revision(shared: &Shared, rev: u64) -> Result<std::sync::MutexGuard<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_take_profit_percentage() {
+        assert_eq!(parse_take_profit("3").unwrap(), 300);
+        assert_eq!(parse_take_profit("2.75").unwrap(), 275);
+        assert_eq!(parse_take_profit("0.01").unwrap(), 1);
+        assert_eq!(parse_take_profit("100").unwrap(), 10_000);
+        for bad in ["0", "-1", "3.001", "100.01", "NaN", "1e2"] {
+            assert!(parse_take_profit(bad).is_err(), "{bad}");
+        }
+    }
     #[test]
     fn exact_balance() {
         assert_eq!(parse_balance("42.35").unwrap(), 42_350_000);
