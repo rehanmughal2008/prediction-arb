@@ -840,9 +840,9 @@ function renderPaper(p){
   if(!p)return;
   if(!tpEditing){$('tp-enabled').checked=p.take_profit_enabled===true;$('tp-percent').value=p.take_profit_pct??3}
   const bal=p.balance||0,cash=p.cash||0,locked=p.locked||0,lb=p.locked_breakdown||{};
-  $('paper-balance').textContent=usdPrecise(bal);$('paper-cash').textContent=usdPrecise(cash);
+  $('paper-balance').textContent=usd(bal);$('paper-cash').textContent=usd(cash);
   $('paper-cash-sub').textContent=bal>0?(locked>0?((cash/bal)*100).toFixed(1)+'% of balance · Free':'100% free to deploy'):'Free to deploy';
-  $('paper-locked').textContent=usdPrecise(locked);
+  $('paper-locked').textContent=usd(locked);
   if(locked>0){
     const parts=[];
     if(bal>0)parts.push(((locked/bal)*100).toFixed(1)+'% of balance');
@@ -863,7 +863,7 @@ function renderPaper(p){
   const markedOpen=openRows.filter(t=>Number.isFinite(t.current_net));
   const unpriced=openRows.length-markedOpen.length;
   const stats=p.execution||{};
-  $('execution-info').textContent='Unhedged arb contracts '+(stats.unhedged??0)+' · Partial entries '+(stats.partial_entries??0)+' · Trading fees '+usdPrecise(stats.fees||0)+' · Arb slippage '+usdPrecise(stats.arb_slippage||0);
+  $('execution-info').textContent='Unhedged arb contracts '+(stats.unhedged??0)+' · Partial entries '+(stats.partial_entries??0)+' · Trading fees '+usd(stats.fees||0)+' · Arb slippage '+usd(stats.arb_slippage||0);
   const pnlEl=$('paper-open-pnl'),pnlSub=$('paper-open-pnl-sub');
   if(!openRows.length){
     pnlEl.textContent='$0.00';pnlEl.className='';pnlSub.textContent='No open trades';
@@ -871,21 +871,21 @@ function renderPaper(p){
     const liveNet=markedOpen.reduce((s,t)=>s+t.current_net,0);
     const markedCost=markedOpen.reduce((s,t)=>s+(t.cost||0)+(t.fees||0)+(t.reserve||0),0);
     const livePct=markedCost>0?(liveNet/markedCost)*100:NaN;
-    pnlEl.textContent=(liveNet>0?'+':'')+usdPrecise(liveNet);
+    pnlEl.textContent=(liveNet>0?'+':'')+usd(liveNet);
     pnlEl.className=liveNet>0?'positive':liveNet<0?'negative':'';
     pnlSub.textContent=Number.isFinite(livePct)?pct(livePct)+' live mark on '+openRows.length+' open':'Live mark on '+openRows.length+' open';
   }else{
     pnlEl.textContent='—';pnlEl.className='';
     const subtotal=markedOpen.reduce((s,t)=>s+t.current_net,0);
-    pnlSub.textContent=markedOpen.length+'/'+openRows.length+' priced · '+unpriced+' unpriced'+(markedOpen.length?' · Priced subtotal '+usdPrecise(subtotal):'');
+    pnlSub.textContent=markedOpen.length+'/'+openRows.length+' priced · '+unpriced+' unpriced'+(markedOpen.length?' · Priced subtotal '+usd(subtotal):'');
   }
-  $('kalshi-cash').textContent=usdPrecise(p.kalshi_cash);$('poly-cash').textContent=usdPrecise(p.poly_cash);
+  $('kalshi-cash').textContent=usd(p.kalshi_cash);$('poly-cash').textContent=usd(p.poly_cash);
   const halfStart=p.starting>0?p.starting/2:0;
   const kPct=halfStart>0?((p.kalshi_cash-halfStart)/halfStart)*100:NaN;
   const pPct=halfStart>0?((p.poly_cash-halfStart)/halfStart)*100:NaN;
   $('kalshi-pct').textContent=pct(kPct)+((lb.kalshi||0)>0?' · '+usd(lb.kalshi)+' locked':'');$('kalshi-pct').className='small'+(kPct>0?' positive':kPct<0?' negative':'');
   $('poly-pct').textContent=pct(pPct)+((lb.poly||0)>0?' · '+usd(lb.poly)+' locked':'');$('poly-pct').className='small'+(pPct>0?' positive':pPct<0?' negative':'');
-  $('paper-pending').textContent=p.pending_count||0;$('legacy-note').textContent=p.legacy_present?'Legacy journal preserved separately. Previous assumed gains are not included in this simulation.':'';$('paper-profit').textContent=usdPrecise(p.profit);$('paper-return').textContent=pct(p.return_pct);
+  $('paper-pending').textContent=p.pending_count||0;$('legacy-note').textContent=p.legacy_present?'Legacy journal preserved separately. Previous assumed gains are not included in this simulation.':'';$('paper-profit').textContent=usd(p.profit);$('paper-return').textContent=pct(p.return_pct);
   ['paper-cash','paper-profit','paper-return'].forEach(id=>$(id).className=p.profit>0?'positive':p.profit<0?'negative':'');
   const scanOn=p.scanner_running!==false;
   const arbOn=p.arb_enabled!==false;
@@ -908,7 +908,7 @@ function renderPaper(p){
   renderRebalance(rb);
   const wins=p.wins||0,losses=p.losses||0,decided=wins+losses+(p.breakeven||0),opened=p.total_opened||(p.open_count+(p.closed_count??p.settled_count));
   $('paper-exit-count').textContent=(p.take_profit_count||0)+' / '+(p.settled_count||0);
-  $('paper-exit-profit').textContent='Net: '+usdPrecise(p.take_profit_profit)+' / '+usdPrecise(p.settlement_profit);
+  $('paper-exit-profit').textContent='Net: '+usd(p.take_profit_profit)+' / '+usd(p.settlement_profit);
   renderWL('paper-wl',wins,losses);
   $('paper-wl-sub').textContent=opened+' opened'+(decided?' · '+Math.round(wins/decided*100)+'% win rate':'');
   paperGraph('paper-balance-chart',p.history||[],'balance',usd,'#4ade9a');paperGraph('paper-return-chart',p.history||[],'return_pct',pct,'#60a5fa');

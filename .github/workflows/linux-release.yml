@@ -1,0 +1,38 @@
+name: Linux release (Chromebook)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+      - name: Package Linux binary
+        run: |
+          cp target/release/prediction-arb prediction-arb-linux-x86_64
+          sha256sum prediction-arb-linux-x86_64 > prediction-arb-linux-x86_64.sha256
+          echo "${GITHUB_SHA}" > build-commit.txt
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view chromebook-latest >/dev/null 2>&1; then
+            gh release create chromebook-latest \
+              --title "Chromebook latest build" \
+              --notes "Automated x86_64 Linux release for Chromebook collector." \
+              --latest=false
+          fi
+          gh release upload chromebook-latest \
+            prediction-arb-linux-x86_64 \
+            prediction-arb-linux-x86_64.sha256 \
+            build-commit.txt \
+            --clobber
+          gh release edit chromebook-latest \
+            --notes "Built from commit ${GITHUB_SHA}"
