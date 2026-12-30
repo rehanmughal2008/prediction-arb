@@ -1,4 +1,5 @@
-use crate::markets::{self, Estimate, ONE};
+use crate::bonding::{self, Bond, BondPolicy, SettledBond};
+use crate::markets::{self, Estimate, Venue, ONE};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -154,6 +155,17 @@ enum Event {
         kalshi_yes: bool,
         poly_yes: bool,
     },
+    BondPolicy {
+        policy: BondPolicy,
+    },
+    BondOpen {
+        bond: Bond,
+    },
+    BondSettle {
+        key: String,
+        time: u64,
+        outcome_yes: bool,
+    },
 }
 impl Event {
     fn to_json(&self) -> Value {
@@ -192,6 +204,31 @@ impl Event {
             } => {
                 json!({"kind":"settle","key":key,"time":time,"kalshi_yes":kalshi_yes,"poly_yes":poly_yes})
             }
+            Self::BondPolicy { policy } => json!({
+                "kind":"bond_policy",
+                "enabled":policy.enabled,
+                "window_secs":policy.window_secs,
+                "min_price":policy.min_price,
+                "max_price":policy.max_price,
+                "max_poly_alloc_pct":policy.max_poly_alloc_pct,
+                "min_move_bps":policy.min_move_bps
+            }),
+            Self::BondOpen { bond: b } => json!({"kind":"bond_open","bond":{
+                "key":b.key,"asset":b.asset,"market_id":b.market_id,"side_yes":b.side_yes,
+                "opened":b.opened,"secs_left":b.secs_left,"window_start":b.window_start,
+                "matures":b.matures,"qty":b.qty,"cost":b.cost,"fee":b.fee,
+                "spot_move_bps":b.spot_move_bps
+            }}),
+            Self::BondSettle {
+                key,
+                time,
+                outcome_yes,
+            } => json!({
+                "kind":"bond_settle",
+                "key":key,
+                "time":time,
+                "outcome_yes":outcome_yes
+            }),
         }
     }
     fn from_json(v: Value) -> Result<Self> {
@@ -259,6 +296,47 @@ impl Event {
                 kalshi_yes: b(&v, "kalshi_yes")?,
                 poly_yes: b(&v, "poly_yes")?,
             }),
+            Some("bond_policy") => Ok(Self::BondPolicy {
+                policy: BondPolicy {
+                    enabled: b(&v, "enabled")?,
+                    window_secs: n(&v, "window_secs")?,
+                    min_price: n(&v, "min_price")?,
+                    max_price: n(&v, "max_price")?,
+                    max_poly_alloc_pct: v
+                        .get("max_poly_alloc_pct")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(bonding::DEFAULT_MAX_POLY_ALLOC_PCT),
+                    min_move_bps: v
+                        .get("min_move_bps")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(bonding::DEFAULT_MIN_MOVE_BPS),
+                },
+            }),
+            Some("bond_open") => {
+                let bd = &v["bond"];
+                Ok(Self::BondOpen {
+                    bond: Bond {
+                        key: s(bd, "key")?,
+                        venue: Venue::Poly,
+                        asset: s(bd, "asset")?,
+                        market_id: s(bd, "market_id")?,
+                        side_yes: b(bd, "side_yes")?,
+                        opened: n(bd, "opened")?,
+                        secs_left: n(bd, "secs_left")?,
+                        window_start: n(bd, "window_start")?,
+                        matures: n(bd, "matures")?,
+                        qty: n(bd, "qty")?,
+                        cost: n(bd, "cost")?,
+                        fee: n(bd, "fee")?,
+                        spot_move_bps: bd.get("spot_move_bps").and_then(Value::as_i64),
+                    },
+                })
+            }
+            Some("bond_settle") => Ok(Self::BondSettle {
+                key: s(&v, "key")?,
+                time: n(&v, "time")?,
+                outcome_yes: b(&v, "outcome_yes")?,
+            }),
             _ => anyhow::bail!("unknown v2 journal event"),
         }
     }
@@ -280,12 +358,18 @@ struct State {
     poly_cash: u64,
     open: Vec<Trade>,
     settled: Vec<SettledTrade>,
+    bonds_open: Vec<Bond>,
+    bonds_settled: Vec<SettledBond>,
     history: Vec<(u64, u64)>,
     take_profit: TakeProfitPolicy,
+    bond_policy: BondPolicy,
 }
 impl State {
+    fn bonds_locked(&self) -> u64 {
+        self.bonds_open.iter().map(Bond::total).sum()
+    }
     fn locked(&self) -> u64 {
-        self.open.iter().map(Trade::total).sum()
+        self.open.iter().map(Trade::total).sum::<u64>() + self.bonds_locked()
     }
     fn cash(&self) -> u64 {
         self.kalshi_cash + self.poly_cash
@@ -296,18 +380,27 @@ impl State {
     fn seen(&self, key: &str) -> bool {
         self.open.iter().any(|t| t.key == key) || self.settled.iter().any(|s| s.trade.key == key)
     }
+    fn seen_bond(&self, key: &str) -> bool {
+        self.bonds_open.iter().any(|b| b.key == key)
+            || self.bonds_settled.iter().any(|s| s.bond.key == key)
+    }
     // Validate on a small working state; settled records and chart history are
     // immutable for non-reset events and need not be cloned for each commit.
     fn validate_event(&self, event: &Event) -> Result<()> {
         if let Event::Open { trade } = event {
             ensure!(!self.seen(&trade.key), "duplicate or uninitialized trade");
         }
+        if let Event::BondOpen { bond } = event {
+            ensure!(!self.seen_bond(&bond.key), "duplicate or uninitialized bond");
+        }
         let mut probe = Self {
             starting: self.starting,
             kalshi_cash: self.kalshi_cash,
             poly_cash: self.poly_cash,
             open: self.open.clone(),
+            bonds_open: self.bonds_open.clone(),
             take_profit: self.take_profit,
+            bond_policy: self.bond_policy,
             ..Default::default()
         };
         probe.apply(event)
@@ -405,6 +498,7 @@ impl State {
                     poly_cash: starting - starting / 2,
                     history: vec![(*time, *starting)],
                     take_profit: self.take_profit,
+                    bond_policy: self.bond_policy,
                     ..Default::default()
                 };
             }
@@ -465,6 +559,55 @@ impl State {
                     source: "VENUE_RESULTS",
                     exit_fee: 0,
                     target_bps: None,
+                });
+                self.history.push((*time, self.equity()));
+            }
+            Event::BondPolicy { policy } => {
+                policy.validate()?;
+                self.bond_policy = *policy;
+            }
+            Event::BondOpen { bond } => {
+                bond.validate()?;
+                ensure!(
+                    self.starting > 0 && !self.seen_bond(&bond.key),
+                    "duplicate or uninitialized bond"
+                );
+                let total = bond.total();
+                let locked = self.bonds_locked();
+                let avail = self.bond_policy.available_budget(self.poly_cash, locked);
+                ensure!(
+                    total <= self.poly_cash && total <= avail,
+                    "bonding allocation cap exceeded"
+                );
+                self.poly_cash -= total;
+                self.bonds_open.push(bond.clone());
+                self.history.push((bond.opened, self.equity()));
+            }
+            Event::BondSettle {
+                key,
+                time,
+                outcome_yes,
+            } => {
+                let i = self
+                    .bonds_open
+                    .iter()
+                    .position(|b| &b.key == key)
+                    .context("open bond absent")?;
+                let bond = self.bonds_open.remove(i);
+                let payout = if *outcome_yes == bond.side_yes {
+                    bond.payout()
+                } else {
+                    0
+                };
+                self.poly_cash = self
+                    .poly_cash
+                    .checked_add(payout)
+                    .context("Polymarket cash overflow")?;
+                self.bonds_settled.push(SettledBond {
+                    bond,
+                    closed: *time,
+                    outcome_yes: *outcome_yes,
+                    payout,
                 });
                 self.history.push((*time, self.equity()));
             }
@@ -665,6 +808,38 @@ impl Ledger {
     pub fn set_take_profit(&mut self, enabled: bool, bps: u64) -> Result<()> {
         self.commit(Event::TakeProfitPolicy { enabled, bps })
     }
+    pub fn bond_policy(&self) -> BondPolicy {
+        self.state.bond_policy
+    }
+    pub fn set_bond_policy(&mut self, policy: BondPolicy) -> Result<()> {
+        policy.validate()?;
+        self.commit(Event::BondPolicy { policy })
+    }
+    pub fn seen_bond(&self, key: &str) -> bool {
+        self.state.seen_bond(key)
+    }
+    pub fn bonds_locked(&self) -> u64 {
+        self.state.bonds_locked()
+    }
+    pub fn open_bond(&mut self, bond: Bond) -> Result<()> {
+        self.commit(Event::BondOpen { bond })
+    }
+    pub fn open_bonds_due(&self, time: u64) -> Vec<Bond> {
+        self.state
+            .bonds_open
+            .iter()
+            .filter(|b| b.matures <= time)
+            .cloned()
+            .collect()
+    }
+    pub fn settle_bond(&mut self, key: &str, time: u64, outcome_yes: bool) -> Result<Option<SettledBond>> {
+        self.commit(Event::BondSettle {
+            key: key.to_owned(),
+            time,
+            outcome_yes,
+        })?;
+        Ok(self.state.bonds_settled.last().cloned())
+    }
     pub fn take_profit_close(
         &mut self,
         key: &str,
@@ -750,6 +925,101 @@ impl Ledger {
             history.insert(0, s.history[0]);
         }
         json!({"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len(),"pending_count":s.open.iter().filter(|t|crate::now()>=t.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count(),"closed_count":s.settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT").count(),"take_profit_profit":realized_by_source("TAKE_PROFIT"),"settlement_profit":realized_by_source("VENUE_RESULTS"),"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"total_opened":s.open.len()+s.settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
+    }
+    pub fn bonding_snapshot(&self) -> Value {
+        let s = &self.state;
+        let now = crate::now();
+        let usd = |x: u64| x as f64 / ONE as f64;
+        let usdi = |x: i128| x as f64 / ONE as f64;
+        let wins = s.bonds_settled.iter().filter(|b| b.won()).count();
+        let losses = s.bonds_settled.len() - wins;
+        let realized: i128 = s.bonds_settled.iter().map(SettledBond::net).sum();
+        let win_rate = if s.bonds_settled.is_empty() {
+            None
+        } else {
+            Some(wins as f64 / s.bonds_settled.len() as f64 * 100.0)
+        };
+        let locked = s.bonds_locked();
+        let cap = s.bond_policy.poly_cap(s.poly_cash, locked);
+        let available = s.bond_policy.available_budget(s.poly_cash, locked);
+        let arb_reserve = s.poly_cash.saturating_sub(available);
+        let pending = s
+            .bonds_open
+            .iter()
+            .filter(|b| now >= b.window_start + bonding::WINDOW_SECS)
+            .count();
+        let mut rows: Vec<Value> = Vec::new();
+        for b in s.bonds_open.iter().rev() {
+            let avg_price = b.cost as f64 / (b.qty as f64 * ONE as f64);
+            rows.push(json!({
+                "key": b.key,
+                "venue": "Polymarket US 5m",
+                "asset": b.asset,
+                "market_id": b.market_id,
+                "side": if b.side_yes { "YES" } else { "NO" },
+                "opened": b.opened,
+                "secs_left": b.secs_left,
+                "matures": b.matures,
+                "qty": b.qty,
+                "entry_price": avg_price,
+                "move_pct": b.spot_move_bps.map(|m| m as f64 / 100.0),
+                "cost": usd(b.cost),
+                "fee": usd(b.fee),
+                "est_net": usdi(b.est_net()),
+                "net": Value::Null,
+                "closed": Value::Null,
+                "awaiting_settlement": now >= b.window_start + bonding::WINDOW_SECS,
+                "won": Value::Null,
+            }));
+        }
+        for st in s.bonds_settled.iter().rev().take(20) {
+            let b = &st.bond;
+            let avg_price = b.cost as f64 / (b.qty as f64 * ONE as f64);
+            rows.push(json!({
+                "key": b.key,
+                "venue": "Polymarket US 5m",
+                "asset": b.asset,
+                "market_id": b.market_id,
+                "side": if b.side_yes { "YES" } else { "NO" },
+                "opened": b.opened,
+                "secs_left": b.secs_left,
+                "matures": b.matures,
+                "qty": b.qty,
+                "entry_price": avg_price,
+                "move_pct": b.spot_move_bps.map(|m| m as f64 / 100.0),
+                "cost": usd(b.cost),
+                "fee": usd(b.fee),
+                "est_net": usdi(b.est_net()),
+                "net": usdi(st.net()),
+                "closed": st.closed,
+                "awaiting_settlement": false,
+                "won": st.won(),
+            }));
+        }
+        let p = s.bond_policy;
+        json!({
+            "poly_cash": usd(s.poly_cash),
+            "locked": usd(locked),
+            "cap_usd": usd(cap),
+            "available_usd": usd(available),
+            "arb_reserve_usd": usd(arb_reserve),
+            "profit": usdi(realized),
+            "wins": wins,
+            "losses": losses,
+            "win_rate": win_rate,
+            "open_count": s.bonds_open.len(),
+            "settled_count": s.bonds_settled.len(),
+            "pending_count": pending,
+            "policy": {
+                "enabled": p.enabled,
+                "window_secs": p.window_secs,
+                "min_cents": p.min_price as f64 / 10_000.0,
+                "max_cents": p.max_price as f64 / 10_000.0,
+                "max_poly_alloc_pct": p.max_poly_alloc_pct,
+                "min_move_pct": p.min_move_bps as f64 / 100.0,
+            },
+            "bonds": rows,
+        })
     }
 }
 fn history_matches(row: &Value, filters: &[&str]) -> bool {
@@ -1007,6 +1277,58 @@ mod tests {
         assert!(p.snapshot()["trades"][0]["current_net"].is_null());
         p.update_mark("BTC:0".into(), 100_000);
         assert_eq!(p.snapshot()["trades"][0]["current_net"], 0.1);
+        drop(p);
+        fs::remove_file(r.join(FILE)).unwrap();
+        fs::remove_dir(r).unwrap();
+    }
+    #[test]
+    fn bonding_shares_main_poly_cash_with_allocation_cap_and_replays() {
+        let r = root();
+        // $100 starting -> $50 Kalshi, $50 Polymarket; default 25% cap = $12.50 max for bonding
+        let mut p = Ledger::load(&r, 100 * ONE, 1).unwrap();
+        let start = 1_798_581_600;
+        let b1 = Bond {
+            key: format!("P5M:BTC:{start}"),
+            venue: Venue::Poly,
+            asset: "BTC".into(),
+            market_id: "cpc-btc-updown-5m-test".into(),
+            side_yes: true,
+            opened: start + 270,
+            secs_left: 30,
+            window_start: start,
+            matures: start + bonding::WINDOW_SECS + bonding::SETTLEMENT_DELAY,
+            qty: 10,
+            cost: 9_500_000,
+            fee: 10_000,
+            spot_move_bps: Some(35),
+        };
+        p.open_bond(b1.clone()).unwrap();
+        // Kalshi cash untouched ($50), Polymarket cash reduced by $9.51, equity unchanged ($100)
+        assert_eq!(p.cash_by_venue(), (50 * ONE, 40_490_000));
+        assert_eq!(p.bonds_locked(), 9_510_000);
+        assert_eq!(p.equity(), 100 * ONE);
+        // Second bond of $5 would exceed $12.50 (25% of $50) cap -> rejected to protect arb cash
+        let b2 = Bond {
+            key: format!("P5M:ETH:{start}"),
+            asset: "ETH".into(),
+            market_id: "cpc-eth-updown-5m-test".into(),
+            qty: 5,
+            cost: 4_750_000,
+            fee: 10_000,
+            ..b1.clone()
+        };
+        assert!(p.open_bond(b2).is_err());
+        // Settle win -> credits $10 back to main Polymarket cash (+$0.49 net profit)
+        let settled = p.settle_bond(&b1.key, start + 365, true).unwrap().unwrap();
+        assert!(settled.won());
+        assert_eq!(p.cash_by_venue(), (50 * ONE, 50_490_000));
+        assert_eq!(p.equity(), 100_490_000);
+        assert_eq!(p.bonds_locked(), 0);
+        drop(p);
+        // Replay from disk preserves main balance and bonding stats
+        let p = Ledger::load(&r, 99 * ONE, start + 400).unwrap();
+        assert_eq!(p.cash_by_venue(), (50 * ONE, 50_490_000));
+        assert_eq!(p.bonding_snapshot()["wins"].as_u64(), Some(1));
         drop(p);
         fs::remove_file(r.join(FILE)).unwrap();
         fs::remove_dir(r).unwrap();

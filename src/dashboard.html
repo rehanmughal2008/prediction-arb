@@ -66,7 +66,7 @@
 .paper-history-nav label{display:flex;align-items:center;gap:6px}
 .paper-history-nav #paper-history-count{margin-left:auto}
 @media(max-width:620px){.paper-history-body{padding:10px}.paper-history-nav #paper-history-count{margin-left:0;width:100%}}
-</style></head><body><main class="dashboard-shell"><header><div><h1>Prediction Arb</h1><div class="tag">BTC | ETH | SOL | 15-minute only</div><p>Kalshi × Polymarket US · Fee-adjusted research</p></div><div class="tag">PAPER TRADING | NO LIVE TRADING</div></header>
+</style></head><body><main class="dashboard-shell"><header><div><h1>Prediction Arb</h1><div class="tag">BTC | ETH | SOL | HYPE | 15-minute only</div><p>Kalshi × Polymarket US · Fee-adjusted research</p></div><div class="tag">PAPER TRADING | NO LIVE TRADING</div></header>
 <div class="dashboard-layout"><aside class="dashboard-sidebar" aria-label="Simulation summary and controls" tabindex="0">
 <div class="grid"><div class="panel"><div class="label">Starting simulation balance</div><strong id="budget">—</strong><span class="small">Not a wallet balance</span></div><div class="panel"><div class="label">Latest reviewed cross-venue estimate</div><strong id="net">—</strong><span class="small">Not realized profit</span></div><div class="panel"><div class="label">Reviewed positive estimates</div><strong id="signals">0</strong><span class="small">Last 1,000 rows</span></div><div class="panel"><div class="label">Forward rechecks</div><strong id="forward">0 / 0</strong><span class="small">Survived / tested, model only</span></div><div class="panel"><div class="label">Latest scan duration</div><strong id="latency">—</strong><span class="small" id="status">Connecting</span></div></div>
 <section class="panel"><h2>Simulation controls</h2><div class="controls"><label>Starting USD budget<br><input id="amount" type="number" min="1" max="100000" step=".01"></label><button id="apply">Start new simulation</button><button class="danger" id="clear">Archive research logs</button></div><p id="message"></p><div class="small" id="sources">Awaiting market catalog</div><div id="bookhealth" class="small"></div><p id="crosshealth" class="small"></p><p id="priority-status" class="small">Awaiting opportunity</p></section>
@@ -113,8 +113,20 @@
 <p class="small paper-note">Open-position exit estimates include modeled fees and expire when quotes are stale. Early take-profit exits are simulated using full-depth quotes from both venues; otherwise, paper settlement requires reported binary outcomes from both venues. If results are unavailable, funds remain locked. Each venue has its own virtual cash balance. Fills are simulated, not real.</p>
 </div>
 </section>
+<section class="panel"><div class="paper-heading"><h2>Polymarket 5m late-window bonding (Main balance)</h2><span class="tag" id="bond-status">Paper only · Main PM cash</span></div>
+<div class="controls"><label class="small"><input id="bond-enabled" type="checkbox" style="width:auto"> Enable bonding</label><label class="small">Final window (s)<br><input id="bond-window" type="number" min="10" max="120" step="5" value="45" style="width:82px"></label><label class="small">Min price (¢)<br><input id="bond-min" type="number" min="80" max="99" step="0.5" value="93" style="width:78px"></label><label class="small">Max price (¢)<br><input id="bond-max" type="number" min="80" max="99" step="0.5" value="98" style="width:78px"></label><label class="small">Min move (%)<br><input id="bond-move" type="number" min="0" max="5" step="0.05" value="0.25" style="width:78px"></label><label class="small">PM cash cap (%)<br><input id="bond-stake" type="number" min="1" max="80" step="1" value="25" style="width:78px"></label><button id="bond-save">Save bonding</button><span id="bond-message" class="small" role="status"></span></div>
+<p class="small">Runs on the main paper ledger (<code>paper-trades-v2.jsonl</code>) using only Polymarket US 5-minute crypto markets in the final seconds (stopping 5s before expiry) when live spot clears the breakeven strike. Capped at the configured % of Polymarket virtual cash so the rest remains reserved for cross-venue arbitrage.</p>
+<div class="grid paper-grid">
+<div class="panel"><div class="label">Main PM cash (free)</div><strong id="bond-pm-cash">-</strong><span class="small" id="bond-arb-reserve">Arb reserve: -</span></div>
+<div class="panel"><div class="label">Bond cap / available</div><strong id="bond-cap">-</strong><span class="small" id="bond-avail">Available now: -</span></div>
+<div class="panel"><div class="label">Locked in 5m bonds</div><strong id="bond-locked">-</strong><span class="small" id="bond-open">0 open / 0 awaiting</span></div>
+<div class="panel"><div class="label">Bonding realized P&amp;L</div><strong id="bond-profit">-</strong><span class="small">Credited to main PM cash</span></div>
+<div class="panel"><div class="label">Win / Loss</div><strong id="bond-wl">0W / 0L</strong><span class="small" id="bond-wr">Win rate: -</span></div>
+</div>
+<div class="scroll" style="margin-top:12px"><table class="paper-table"><thead><tr><th>Opened</th><th>Market</th><th>Asset</th><th>Side</th><th>Entry ¢</th><th>Move vs strike</th><th>Time left</th><th>Qty</th><th>Cost + Fee</th><th>Est. / Realized net</th><th>Status</th></tr></thead><tbody id="bond-rows"></tbody></table></div>
+</section>
 <section class="panel"><h2>API usage</h2><p class="small">Actual HTTP attempts since program start; includes retries and settlement requests. Cooldown and last success sampled on scans.</p><div class="scroll"><table><thead><tr><th>Venue</th><th>Last 60s</th><th>Total</th><th>OK / Failed</th><th>429</th><th>Retries / Cache rejected</th><th>Avg / Peak ms</th><th>Cooldown</th><th>Last success</th></tr></thead><tbody id="api-usage"></tbody></table></div><p id="storage-health" class="small"></p></section><section class="panel"><h2>Scan reliability and paper valuation</h2><p id="telemetry-sample" class="small">Waiting for scan telemetry</p><div class="paper-graphs"><div><h3>Two-sided books by venue</h3><div id="telemetry-venues"></div><h3>Liquidity and availability limits</h3><div id="telemetry-reasons"></div></div><div><h3>Two-sided books by contract phase</h3><div id="telemetry-phases"></div></div></div><p id="telemetry-valuation" class="small"></p><h3>Priority verification (recent scans)</h3><div id="priority-counts" class="small"></div><p class="small">Two-sided availability is sampled, not continuous uptime; one-sided books may still support a valid route. Missing quotes stay blank; missing marks are excluded from recent drawdown. Kalshi exchange quote age may be unknown.</p></section>
-<section class="panel"><div class="paper-heading"><h2>Exchange YES / NO price history — past hour</h2><label class="small">Asset <select id="price-asset"><option value="BTC">BTC</option><option value="ETH">ETH</option><option value="SOL">SOL</option></select></label></div>
+<section class="panel"><div class="paper-heading"><h2>Exchange YES / NO price history — past hour</h2><label class="small">Asset <select id="price-asset"><option value="BTC">BTC</option><option value="ETH">ETH</option><option value="SOL">SOL</option><option value="HYPE">HYPE</option></select></label></div>
 <div class="price-graphs">
 <div><h3>Kalshi</h3><p id="kalshi-price-meta" class="small price-meta">Waiting for price history</p><canvas id="kalshi-price-chart" width="650" height="240" aria-label="Kalshi historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79d7bd"></i>YES ask</span><span><i class="dot" style="background:#f2a3a4"></i>NO ask</span></div></div>
 <div><h3>Polymarket US</h3><p id="poly-price-meta" class="small price-meta">Waiting for price history</p><canvas id="poly-price-chart" width="650" height="240" aria-label="Polymarket US historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79b6ff"></i>YES ask</span><span><i class="dot" style="background:#f5cb82"></i>NO ask</span></div></div>
@@ -123,7 +135,7 @@
 <section class="panel"><h2>Potential contract matches — manual review required</h2><p>Matching asset, 15-minute UTC window and target alone do not establish identical settlement. Review outcome direction, full rules, deadlines, fee schedule, and payout before adding approval to approved-templates.json or approved-pairs.json.</p><div id="candidates">No candidates yet.</div></section>
 <section class="panel"><div class="paper-heading"><h2>Recent research estimates</h2><label class="small table-filter" for="pair-filter">Pair type <select id="pair-filter"><option value="all">All pairs</option><option value="Cross-venue">Kalshi / Polymarket</option><option value="Kalshi">Kalshi / Kalshi</option><option value="Polymarket US">Polymarket / Polymarket</option></select></label></div><p id="table-count" class="small table-count" aria-live="polite"></p><p class="small">YES and NO prices are weighted averages per individual contract (aligned outcomes). Combined cost, fees, reserve and estimated net are totals for all matched pairs. The modeled payout is $1 per pair only if outcomes are complementary. Hover over a title to see the full route.</p><div class="scroll"><table><thead><tr><th>Time</th><th>Venue / event</th><th>Pairs</th><th title="Weighted average per contract for the aligned YES outcome">YES price</th><th title="Weighted average per contract for the aligned NO outcome">NO price</th><th>Combined cost</th><th>Fees</th><th>Reserve</th><th>Est. net</th><th>Quote ms</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div></section></div></div></main><div id="full-title-tooltip" role="tooltip" hidden></div>
 <script>
-const $=id=>document.getElementById(id);let current=null,editing=false,lastRevision=null,tpEditing=false;
+const $=id=>document.getElementById(id);let current=null,editing=false,lastRevision=null,tpEditing=false,bondEditing=false;
 const usdPrecise=n=>Number.isFinite(n)?new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',minimumFractionDigits:2,maximumFractionDigits:6}).format(n):'-';
 const usd=n=>Number.isFinite(n)?(n<0?'-$':'$')+Math.abs(n).toFixed(2):'—';
 function el(tag,text){const n=document.createElement(tag);n.textContent=text;return n}
@@ -343,6 +355,7 @@ function render(s){
   $('api-usage').replaceChildren(...apiRows);
   $('storage-health').textContent=s.storage_error?'Research storage: '+s.storage_error:'Research log cache healthy | Active research logs: '+((s.active_log_bytes||0)/1048576).toFixed(2)+' MB | Process RAM: '+(s.process_memory_bytes==null?'unavailable':(s.process_memory_bytes/1048576).toFixed(1)+' MB')+' | Dashboard prep: '+(s.dashboard_ms??'—')+' ms';
   renderPaper(s.paper);
+  renderBonding(s.bonding,s.revision);
   priceChart(s.prices);
   current=s;
   const rows=s.rows||[],l=s.live||{},reviewed=rows.filter(x=>x.venue==='Cross-venue'&&x.status!=='UNVERIFIED_MATCH');
@@ -382,6 +395,51 @@ function render(s){
 let updating=false,pendingUpdate=false; async function update(){if(updating){pendingUpdate=true;return}updating=true;try{do{pendingUpdate=false;const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error('Dashboard unavailable');render(await r.json())}while(pendingUpdate)}catch(e){$('status').textContent='Dashboard disconnected'}finally{updating=false}}
 async function action(path,body){try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify(body)});const x=await r.json();$('message').textContent=x.message;if(x.ok){editing=false;lastRevision=null;await update()}}catch(e){$('message').textContent='Action failed: '+e.message}}
 $('amount').addEventListener('input',()=>editing=true);$('apply').onclick=()=>{if(confirm('Start a new paper simulation? Current virtual positions and performance will reset; the previous journal remains saved.'))action('/api/balance',{balance:$('amount').value,confirm_reset:true})};$('clear').onclick=()=>{if(confirm('Archive the current SQLite research database and telemetry logs? Your paper portfolio, journals and older research logs remain unchanged.'))action('/api/clear',{confirm_archive:true})};$('price-asset').onchange=()=>{if(current)priceChart(current.prices||[])};$('pair-filter').onchange=()=>{hideTooltip();if(current)renderResearchRows(current.rows||[])};$('tp-percent').addEventListener('input',()=>tpEditing=true);$('tp-enabled').addEventListener('change',()=>tpEditing=true);
+function renderBonding(b,rev){
+  if(!b)return;
+  const p=b.policy||{};
+  $('bond-status').textContent=p.enabled?'Active · Polymarket 5m (Main PM cash)':'Paused · Polymarket 5m';
+  if(!bondEditing&&lastRevision!==rev){
+    $('bond-enabled').checked=!!p.enabled;
+    $('bond-window').value=p.window_secs??45;
+    $('bond-min').value=p.min_cents??93;
+    $('bond-max').value=p.max_cents??98;
+    $('bond-move').value=p.min_move_pct??0.25;
+    $('bond-stake').value=p.max_poly_alloc_pct??25;
+  }
+  $('bond-pm-cash').textContent=usd(b.poly_cash);
+  $('bond-arb-reserve').textContent='Arb reserve: '+usd(b.arb_reserve_usd);
+  $('bond-cap').textContent=usd(b.cap_usd)+' ('+(p.max_poly_alloc_pct??25)+'%)';
+  $('bond-avail').textContent='Available now: '+usd(b.available_usd);
+  $('bond-locked').textContent=usd(b.locked);
+  $('bond-open').textContent=(b.open_count||0)+' open / '+(b.pending_count||0)+' awaiting';
+  $('bond-profit').textContent=usdPrecise(b.profit);
+  $('bond-profit').className=b.profit>0?'positive':b.profit<0?'negative':'';
+  $('bond-wl').textContent=(b.wins||0)+'W / '+(b.losses||0)+'L';
+  $('bond-wr').textContent='Win rate: '+(b.win_rate==null?'—':b.win_rate.toFixed(1)+'%');
+  const rows=(b.bonds||[]).map(x=>{
+    const tr=el('tr','');
+    const netVal=x.closed==null?x.est_net:x.net;
+    const moveTxt=x.move_pct==null?'—':(x.move_pct>=0?'+':'')+x.move_pct.toFixed(2)+'%';
+    const status=x.closed==null?(x.awaiting_settlement?'AWAITING RESULT':'OPEN ('+x.secs_left+'s)'):(x.won?'WON':'LOST');
+    [new Date(x.opened*1000).toLocaleTimeString(),x.venue,x.asset,x.side,(x.entry_price*100).toFixed(1)+'¢',moveTxt,x.secs_left+'s',x.qty,usdPrecise(x.cost+x.fee),usdPrecise(netVal)+(x.closed==null?' (est)':''),status].forEach((v,i)=>{
+      const td=el('td',String(v));
+      if(i===9)td.className=netVal>0?'positive':netVal<0?'negative':'';
+      if(i===10&&x.closed!=null)td.className=x.won?'positive':'negative';
+      tr.append(td);
+    });
+    return tr;
+  });
+  if(!rows.length){const tr=el('tr',''),td=el('td','No Polymarket 5m bonds opened yet.');td.colSpan=11;tr.append(td);rows.push(tr)}
+  $('bond-rows').replaceChildren(...rows);
+}
+['bond-enabled','bond-window','bond-min','bond-max','bond-move','bond-stake'].forEach(id=>$(id).addEventListener('input',()=>bondEditing=true));
+$('bond-enabled').addEventListener('change',()=>bondEditing=true);
+$('bond-save').onclick=async()=>{
+  const b=$('bond-save');b.disabled=true;
+  try{const r=await fetch('/api/bonding',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('bond-enabled').checked,window_secs:Number($('bond-window').value),min_cents:Number($('bond-min').value),max_cents:Number($('bond-max').value),min_move_pct:Number($('bond-move').value),max_poly_alloc_pct:Number($('bond-stake').value)})});const x=await r.json();$('bond-message').textContent=x.message;if(x.ok){bondEditing=false;lastRevision=null;await update()}}
+  catch(e){$('bond-message').textContent='Could not save bonding settings: '+e.message}finally{b.disabled=false}
+};
 $('tp-save').onclick=async()=>{
   const b=$('tp-save');b.disabled=true;
   try{const r=await fetch('/api/take-profit',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('tp-enabled').checked,percent:$('tp-percent').value})});const x=await r.json();$('tp-message').textContent=x.message;if(x.ok){tpEditing=false;await update()}}

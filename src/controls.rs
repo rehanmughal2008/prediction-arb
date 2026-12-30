@@ -38,8 +38,9 @@ impl Controls {
                         .and_then(|s| parse_balance(s).ok())
                 })
         };
-        let ledger =
-            crate::paper::Ledger::load(&root, saved.unwrap_or(default) as u64, crate::now())?;
+        let initial = saved.unwrap_or(default) as u64;
+        let now = crate::now();
+        let ledger = crate::paper::Ledger::load(&root, initial, now)?;
         Ok(Self {
             paper: u128::from(ledger.starting()),
             ledger,
@@ -61,6 +62,12 @@ impl Controls {
     pub fn set_take_profit(&mut self, enabled: bool, bps: u64) -> Result<()> {
         let next = self.revision.checked_add(1).context("revision overflow")?;
         self.ledger.set_take_profit(enabled, bps)?;
+        self.revision = next;
+        Ok(())
+    }
+    pub fn set_bonding_policy(&mut self, policy: crate::bonding::BondPolicy) -> Result<()> {
+        let next = self.revision.checked_add(1).context("revision overflow")?;
+        self.ledger.set_bond_policy(policy)?;
         self.revision = next;
         Ok(())
     }

@@ -92,6 +92,48 @@ fn apply_action(
         )?;
         c.set_take_profit(enabled, bps)?;
         json!({"ok":true,"message":"Take-profit updated; new confirmation required"})
+    } else if path == "POST /api/bonding HTTP/1.1" {
+        let value: Value = serde_json::from_str(body)?;
+        let enabled = value["enabled"]
+            .as_bool()
+            .context("missing bonding enabled flag")?;
+        let window_secs = value["window_secs"]
+            .as_u64()
+            .context("missing bonding window seconds")?;
+        let min_cents = value["min_cents"]
+            .as_f64()
+            .context("missing bonding min cents")?;
+        let max_cents = value["max_cents"]
+            .as_f64()
+            .context("missing bonding max cents")?;
+        let max_poly_alloc_pct = value
+            .get("max_poly_alloc_pct")
+            .or_else(|| value.get("max_stake_pct"))
+            .and_then(Value::as_u64)
+            .context("missing bonding Polymarket cash cap pct")?;
+        let min_move_pct = value
+            .get("min_move_pct")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.25);
+        ensure!(
+            min_cents.is_finite()
+                && max_cents.is_finite()
+                && min_move_pct.is_finite()
+                && min_cents >= 0.0
+                && max_cents >= 0.0
+                && min_move_pct >= 0.0,
+            "invalid bonding price or distance bounds"
+        );
+        let policy = crate::bonding::BondPolicy {
+            enabled,
+            window_secs,
+            min_price: (min_cents * 10_000.0).round() as u64,
+            max_price: (max_cents * 10_000.0).round() as u64,
+            max_poly_alloc_pct,
+            min_move_bps: (min_move_pct * 100.0).round() as u64,
+        };
+        c.set_bonding_policy(policy)?;
+        json!({"ok":true,"message":"Polymarket 5m bonding settings updated"})
     } else {
         let value: Value = serde_json::from_str(body)?;
         ensure!(
@@ -210,6 +252,7 @@ fn serve(
                     .lock()
                     .map_err(|_| anyhow::anyhow!("settings unavailable"))?;
                 let paper = c.ledger.snapshot();
+                let bonding = c.ledger.bonding_snapshot();
                 let paper_balance = c.paper;
                 let revision = c.revision;
                 let state = live
@@ -232,7 +275,7 @@ fn serve(
                         .map(|e| format!("{e:#}"));
                     (cache.snapshot(), error)
                 };
-                ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","paper_balance":paper_balance as f64/1_000_000.0,"revision":revision,"threshold":threshold as f64/1_000_000.0,"interval":state["polling"]["interval_secs"].as_u64().unwrap_or(interval),"live":state,"rows":data["rows"],"prices":data["prices"],"forward":data["forward"],"paper":paper,"storage_error":storage_error,"process_memory_bytes":process_memory_bytes(),"active_log_bytes":crate::controls::LOGS.iter().filter_map(|p| fs::metadata(p).ok().map(|m|m.len())).sum::<u64>(),"dashboard_ms":request_started.elapsed().as_millis(),"telemetry":crate::telemetry::recent_summary(paper["history"][0]["time"].as_u64())}).to_string())
+                ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","paper_balance":paper_balance as f64/1_000_000.0,"revision":revision,"threshold":threshold as f64/1_000_000.0,"interval":state["polling"]["interval_secs"].as_u64().unwrap_or(interval),"live":state,"rows":data["rows"],"prices":data["prices"],"forward":data["forward"],"paper":paper,"bonding":bonding,"storage_error":storage_error,"process_memory_bytes":process_memory_bytes(),"active_log_bytes":crate::controls::LOGS.iter().filter_map(|p| fs::metadata(p).ok().map(|m|m.len())).sum::<u64>(),"dashboard_ms":request_started.elapsed().as_millis(),"telemetry":crate::telemetry::recent_summary(paper["history"][0]["time"].as_u64())}).to_string())
             }
             _ if path.starts_with("GET /api/paper-history?") => {
                 if let Some((page, filters)) = paper_history_query(path) {
@@ -254,7 +297,8 @@ fn serve(
             }
             "POST /api/balance HTTP/1.1"
             | "POST /api/clear HTTP/1.1"
-            | "POST /api/take-profit HTTP/1.1" => {
+            | "POST /api/take-profit HTTP/1.1"
+            | "POST /api/bonding HTTP/1.1" => {
                 if !authorized_action(&head) {
                     ("403 Forbidden","application/json",json!({"ok":false,"message":"Only the local dashboard can change settings"}).to_string())
                 } else {

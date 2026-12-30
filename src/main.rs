@@ -1,3 +1,4 @@
+mod bonding;
 mod console;
 mod controls;
 mod dashboard;
@@ -582,6 +583,8 @@ struct Scanner {
     base_interval: u64,
     kalshi: Vec<Market>,
     poly: Vec<Market>,
+    poly_5m: Vec<Market>,
+    poly_5m_refreshed: Option<Instant>,
     discovery: Vec<Value>,
     pairs: Vec<Match>,
     catalog_at: Option<Instant>,
@@ -597,6 +600,8 @@ impl Scanner {
             base_interval: 5,
             kalshi: vec![],
             poly: vec![],
+            poly_5m: vec![],
+            poly_5m_refreshed: None,
             discovery: vec![],
             pairs: vec![],
             catalog_at: None,
@@ -1212,6 +1217,100 @@ impl Scanner {
                 }
             }
         }
+        let bond_policy = guard.ledger.bond_policy();
+        drop(guard);
+        if !force && auto_paper_enabled() && bond_policy.enabled {
+            let at_now = now();
+            let refresh_5m = self.poly_5m.is_empty()
+                || self.poly_5m.iter().any(|m| !m.active_at(at_now))
+                || self
+                    .poly_5m_refreshed
+                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(60));
+            if refresh_5m {
+                match api.poly_5m_catalog().await {
+                    Ok(ms) => {
+                        self.poly_5m = ms;
+                        self.poly_5m_refreshed = Some(Instant::now());
+                    }
+                    Err(e) => console::warning(&format!("Polymarket 5m catalog refresh failed: {e:#}")),
+                }
+            }
+            let at_bond = now();
+            let eligible_5m: Vec<Market> = {
+                let g = control.lock().unwrap();
+                self.poly_5m
+                    .iter()
+                    .filter(|m| {
+                        !g.ledger.seen_bond(&bonding::bond_key(m))
+                            && (5..=bond_policy.window_secs)
+                                .contains(&m.window_end.saturating_sub(at_bond))
+                    })
+                    .cloned()
+                    .collect()
+            };
+            if !eligible_5m.is_empty() {
+                let mut bond_books = tokio::task::JoinSet::new();
+                for m in eligible_5m {
+                    let api = api.clone();
+                    bond_books.spawn(async move {
+                        let b = api.book(&m).await;
+                        (m, b)
+                    });
+                }
+                let spots = if bond_policy.min_move_bps > 0 {
+                    api.spot_prices().await
+                } else {
+                    std::collections::HashMap::new()
+                };
+                let mut fetched_5m = Vec::new();
+                while let Some(res) = bond_books.join_next().await {
+                    if let Ok((m, Ok(b))) = res {
+                        fetched_5m.push((m, b));
+                    }
+                }
+                let mut guard = control.lock().unwrap();
+                if guard.revision == revision {
+                    let at = now();
+                    for (market, book) in &fetched_5m {
+                        let key = bonding::bond_key(market);
+                        if guard.ledger.seen_bond(&key) {
+                            continue;
+                        }
+                        let (_, poly_cash) = guard.ledger.cash_by_venue();
+                        let bonds_locked = guard.ledger.bonds_locked();
+                        let spot = spots.get(&market.asset).copied();
+                        if let Some(bond) = bonding::find_candidate(
+                            market,
+                            book,
+                            poly_cash,
+                            bonds_locked,
+                            bond_policy,
+                            at,
+                            spot,
+                        ) {
+                            let side = if bond.side_yes { "YES" } else { "NO" };
+                            let avg =
+                                bond.cost as f64 / (bond.qty as f64 * markets::ONE as f64) * 100.0;
+                            let est = money(bond.est_net());
+                            let secs = bond.secs_left;
+                            let move_str = bond
+                                .spot_move_bps
+                                .map(|m| format!("{:+.2}%", m as f64 / 100.0))
+                                .unwrap_or_else(|| "n/a".into());
+                            let asset_name = bond.asset.clone();
+                            let qty = bond.qty;
+                            if let Err(e) = guard.ledger.open_bond(bond) {
+                                console::warning(&format!("Bond open failed: {e:#}"));
+                            } else {
+                                println!(
+                                    "[BOND OPEN] Polymarket US 5m {asset_name} {side} x{qty} @ {avg:.1}c ({secs}s left, move {move_str}) | est net {est} USD"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let cross_status = if self.discovery.is_empty() {
             "No equal-window 15-minute crypto contract candidates".to_owned()
         } else if self.pairs.is_empty() {
@@ -1326,6 +1425,47 @@ async fn settle_batch(api: &Api, controls: &controls::Shared, cursor: &mut usize
             (k, p) => console::warning(&format!(
                 "Settlement pending {} / {} | Kalshi: {:?} | Polymarket: {:?}",
                 t.kalshi_id, t.poly_id, k, p
+            )),
+        }
+    }
+    let (bond_rev, due_bonds) = {
+        let c = controls.lock().unwrap();
+        (c.revision, c.ledger.open_bonds_due(now()))
+    };
+    let mut bond_tasks = tokio::task::JoinSet::new();
+    for b in due_bonds.into_iter().take(8) {
+        let api = api.clone();
+        bond_tasks.spawn(async move {
+            let r = api.settlement_diagnostic(Venue::Poly, &b.market_id).await;
+            (b, r)
+        });
+    }
+    while let Some(task) = bond_tasks.join_next().await {
+        let (b, r) = task?;
+        match r {
+            Ok(Some(outcome_yes)) => {
+                let settled = {
+                    let mut c = controls.lock().unwrap();
+                    if c.revision == bond_rev {
+                        c.ledger.settle_bond(&b.key, now(), outcome_yes).ok().flatten()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(s) = settled {
+                    let tag = if s.won() { "WIN" } else { "LOSS" };
+                    println!(
+                        "[BOND SETTLED] Polymarket US 5m {} {} | {tag} | net {} USD",
+                        s.bond.asset,
+                        if s.bond.side_yes { "YES" } else { "NO" },
+                        money(s.net())
+                    );
+                }
+            }
+            other => console::warning(&format!(
+                "Bond settlement pending Polymarket US 5m {}: {:?}",
+                b.market_id,
+                other
             )),
         }
     }
@@ -1449,6 +1589,15 @@ async fn main() -> Result<()> {
                 "Candidate: {} | {} | {}",
                 d["kalshi_title"], d["poly_title"], d["status"]
             );
+            if matches!(
+                d["status"].as_str(),
+                Some("TARGET MISMATCH" | "TARGET UNKNOWN")
+            ) {
+                println!(
+                    "  targets: Kalshi={} | Polymarket={}",
+                    d["kalshi_target"], d["poly_target"]
+                );
+            }
         }
         let templates = read_templates();
         println!(
@@ -1865,6 +2014,7 @@ mod tests {
                 "BTC" => markets::Asset::Btc,
                 "ETH" => markets::Asset::Eth,
                 "SOL" => markets::Asset::Sol,
+                "HYPE" => markets::Asset::Hype,
                 other => panic!("unexpected template asset: {other}"),
             };
             for start in ["2026-12-30T01:30:00Z", "2026-12-30T01:45:00Z"] {

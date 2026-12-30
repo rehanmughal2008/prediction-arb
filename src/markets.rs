@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 pub const ONE: u64 = 1_000_000;
+pub const TARGET_SCALE: u64 = 100_000_000;
 pub const K: &str = "https://external-api.kalshi.com/trade-api/v2";
 pub const P: &str = "https://gateway.polymarket.us/v1";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,19 +27,21 @@ impl Venue {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Asset {
     Btc,
     Eth,
     Sol,
+    Hype,
 }
 impl Asset {
-    pub const ALL: [Self; 3] = [Self::Btc, Self::Eth, Self::Sol];
+    pub const ALL: [Self; 4] = [Self::Btc, Self::Eth, Self::Sol, Self::Hype];
     pub fn name(self) -> &'static str {
         match self {
             Self::Btc => "BTC",
             Self::Eth => "ETH",
             Self::Sol => "SOL",
+            Self::Hype => "HYPE",
         }
     }
     pub fn from_name(s: &str) -> Option<Self> {
@@ -46,6 +49,7 @@ impl Asset {
             "BTC" => Some(Self::Btc),
             "ETH" => Some(Self::Eth),
             "SOL" => Some(Self::Sol),
+            "HYPE" => Some(Self::Hype),
             _ => None,
         }
     }
@@ -57,6 +61,7 @@ impl Asset {
             Self::Btc => "KXBTC15M",
             Self::Eth => "KXETH15M",
             Self::Sol => "KXSOL15M",
+            Self::Hype => "KXHYPE15M",
         }
     }
     fn poly_query(self) -> &'static str {
@@ -64,6 +69,15 @@ impl Asset {
             Self::Btc => "BTC Up or Down 15 min",
             Self::Eth => "ETH Up or Down 15 min",
             Self::Sol => "SOL Up or Down 15 min",
+            Self::Hype => "HYPE Up or Down 15 min",
+        }
+    }
+    fn poly_query_5m(self) -> &'static str {
+        match self {
+            Self::Btc => "BTC Up or Down 5m",
+            Self::Eth => "ETH Up or Down 5m",
+            Self::Sol => "SOL Up or Down 5m",
+            Self::Hype => "HYPE Up or Down 5m",
         }
     }
 }
@@ -103,7 +117,16 @@ pub fn target_status(k: &Market, p: &Market) -> &'static str {
 }
 pub fn target_display(m: &Market) -> String {
     m.target
-        .map(|t| format!("{}.{:06}", t / ONE, t % ONE))
+        .map(|t| {
+            let full = format!("{:08}", t % TARGET_SCALE);
+            let trimmed = full.trim_end_matches('0');
+            let frac = if trimmed.len() < 2 {
+                &full[..2]
+            } else {
+                trimmed
+            };
+            format!("{}.{frac}", t / TARGET_SCALE)
+        })
         .unwrap_or("unknown".into())
 }
 #[derive(Clone, Copy, Debug)]
@@ -355,11 +378,11 @@ fn price_target(v: &Value) -> Option<u64> {
         return None;
     };
     if s.split_once('.')
-        .is_some_and(|(_, d)| d.trim_end_matches('0').len() > 6)
+        .is_some_and(|(_, d)| d.trim_end_matches('0').len() > 8)
     {
         return None;
     }
-    decimal(raw, ONE).filter(|p| *p > 0)
+    decimal(raw, TARGET_SCALE).filter(|p| *p > 0)
 }
 fn kalshi_market(x: &Value, asset: Asset, now: u64) -> Option<Market> {
     let id = text(x, &["ticker"]);
@@ -427,7 +450,11 @@ fn kalshi_market(x: &Value, asset: Asset, now: u64) -> Option<Market> {
         target,
     })
 }
+#[cfg(test)]
 fn poly_market(x: &Value, now: u64) -> Option<Market> {
+    poly_market_window(x, now, 900)
+}
+fn poly_market_window(x: &Value, now: u64, window_secs: u64) -> Option<Market> {
     let id = text(x, &["slug"]);
     if !valid_id(&id)
         || x.get("active").and_then(Value::as_bool) != Some(true)
@@ -449,8 +476,8 @@ fn poly_market(x: &Value, now: u64) -> Option<Market> {
     let asset = Asset::from_name(terms.pointer("/asset/symbol").and_then(Value::as_str)?)?;
     let start = crate::utc_seconds(terms.get("windowStart")?.as_str()?)?;
     let end = crate::utc_seconds(terms.get("windowEnd")?.as_str()?)?;
-    if end.checked_sub(start) != Some(900)
-        || end % 900 != 0
+    if end.checked_sub(start) != Some(window_secs)
+        || end % window_secs != 0
         || start > now
         || now.saturating_add(2) >= end
     {
@@ -480,12 +507,13 @@ fn poly_market(x: &Value, now: u64) -> Option<Market> {
         rules.push_str(&format!("\nAsset: {}; UTC window: {} to {}; target (USD micro): {:?}; index: {}; direction: {}; market type: {}",asset.name(),utc_format(start),utc_format(end),target,text(terms,&["indexSymbol"]),text(terms,&["direction"]),text(terms,&["marketType"])));
     }
     let close = utc_format(end);
+    let mins = window_secs / 60;
     Some(Market {
         venue: Venue::Poly,
         asset,
         id,
         title: format!(
-            "{} 15-minute | {} | {} to {}",
+            "{} {mins}-minute | {} | {} to {}",
             asset.name(),
             title,
             utc_format(start),
@@ -689,6 +717,9 @@ impl Api {
             .collect())
     }
     async fn poly_nearby(&self) -> Result<Vec<Market>> {
+        self.poly_nearby_window(900).await
+    }
+    async fn poly_nearby_window(&self, window_secs: u64) -> Result<Vec<Market>> {
         let now = crate::now();
         let mut out = vec![];
         for page in 0..2 {
@@ -697,7 +728,7 @@ impl Api {
                 .append_pair("active", "true")
                 .append_pair("closed", "false")
                 .append_pair("endDateMin", &utc_format(now))
-                .append_pair("endDateMax", &utc_format(now + 1800))
+                .append_pair("endDateMax", &utc_format(now + window_secs * 2))
                 .append_pair("limit", "100")
                 .append_pair("offset", &(page * 100).to_string());
             let body = self.get(u.as_str()).await?;
@@ -705,7 +736,10 @@ impl Api {
                 .get("markets")
                 .and_then(Value::as_array)
                 .context("missing Polymarket markets")?;
-            out.extend(arr.iter().filter_map(|x| poly_market(x, crate::now())));
+            out.extend(
+                arr.iter()
+                    .filter_map(|x| poly_market_window(x, crate::now(), window_secs)),
+            );
             if arr.len() < 100 || Asset::ALL.iter().all(|a| out.iter().any(|m| m.asset == *a)) {
                 break;
             }
@@ -713,6 +747,9 @@ impl Api {
         Ok(out)
     }
     async fn poly_search(&self, q: &str) -> Result<Vec<Market>> {
+        self.poly_search_window(q, 900).await
+    }
+    async fn poly_search_window(&self, q: &str, window_secs: u64) -> Result<Vec<Market>> {
         let mut u = reqwest::Url::parse(&format!("{P}/search"))?;
         u.query_pairs_mut()
             .append_pair("query", q)
@@ -725,21 +762,57 @@ impl Api {
         let mut out = vec![];
         for e in events {
             if let Some(ms) = e.get("markets").and_then(Value::as_array) {
-                out.extend(ms.iter().filter_map(|x| poly_market(x, crate::now())));
+                out.extend(
+                    ms.iter()
+                        .filter_map(|x| poly_market_window(x, crate::now(), window_secs)),
+                );
             }
         }
         Ok(out)
+    }
+    pub async fn poly_5m_catalog(&self) -> Result<Vec<Market>> {
+        let mut out = vec![];
+        if let Ok(v) = self.poly_nearby_window(300).await {
+            out.extend(v);
+        }
+        let (btc, eth, sol, hype) = tokio::join!(
+            self.poly_search_window(Asset::Btc.poly_query_5m(), 300),
+            self.poly_search_window(Asset::Eth.poly_query_5m(), 300),
+            self.poly_search_window(Asset::Sol.poly_query_5m(), 300),
+            self.poly_search_window(Asset::Hype.poly_query_5m(), 300)
+        );
+        for r in [btc, eth, sol, hype] {
+            if let Ok(v) = r {
+                out.extend(v);
+            }
+        }
+        out.retain(|m| m.active_at(crate::now()));
+        let mut selected = select_current(out);
+        // Keep one current 5m contract per asset (preferring ones with a known target).
+        let mut by_asset = Vec::<Market>::new();
+        for m in selected.drain(..) {
+            if !by_asset.iter().any(|x| x.asset == m.asset) {
+                by_asset.push(m);
+            }
+        }
+        Ok(by_asset)
     }
     pub async fn catalog(&self, venue: Venue) -> Result<Catalog> {
         let mut out = vec![];
         let mut notes = vec![];
         if venue == Venue::Kalshi {
-            let (btc, eth, sol) = tokio::join!(
+            let (btc, eth, sol, hype) = tokio::join!(
                 self.kalshi_series(Asset::Btc),
                 self.kalshi_series(Asset::Eth),
-                self.kalshi_series(Asset::Sol)
+                self.kalshi_series(Asset::Sol),
+                self.kalshi_series(Asset::Hype)
             );
-            for (asset, r) in [(Asset::Btc, btc), (Asset::Eth, eth), (Asset::Sol, sol)] {
+            for (asset, r) in [
+                (Asset::Btc, btc),
+                (Asset::Eth, eth),
+                (Asset::Sol, sol),
+                (Asset::Hype, hype),
+            ] {
                 match r {
                     Ok(v) => {
                         notes.push(format!("{} series: {} eligible", asset.name(), v.len()));
@@ -758,12 +831,18 @@ impl Api {
             }
             // Always sample targeted search as a fallback, even when nearby catalog has a slug.
             {
-                let (btc, eth, sol) = tokio::join!(
+                let (btc, eth, sol, hype) = tokio::join!(
                     self.poly_search(Asset::Btc.poly_query()),
                     self.poly_search(Asset::Eth.poly_query()),
-                    self.poly_search(Asset::Sol.poly_query())
+                    self.poly_search(Asset::Sol.poly_query()),
+                    self.poly_search(Asset::Hype.poly_query())
                 );
-                for (asset, r) in [(Asset::Btc, btc), (Asset::Eth, eth), (Asset::Sol, sol)] {
+                for (asset, r) in [
+                    (Asset::Btc, btc),
+                    (Asset::Eth, eth),
+                    (Asset::Sol, sol),
+                    (Asset::Hype, hype),
+                ] {
                     let q = asset.name();
                     match r {
                         Ok(v) => {
@@ -787,7 +866,7 @@ impl Api {
         ensure!(valid_id(&market.id), "invalid market id");
         ensure!(
             market.active_at(crate::now()),
-            "15-minute contract is outside its active window"
+            "contract is outside its active window"
         );
         let start = Instant::now();
         let url = if market.venue == Venue::Kalshi {
@@ -825,6 +904,72 @@ impl Api {
             received: Instant::now(),
             server_time,
         })
+    }
+    async fn coinbase_spot(&self, asset: Asset) -> Option<f64> {
+        let url = format!(
+            "https://api.exchange.coinbase.com/products/{}-USD/ticker",
+            asset.name()
+        );
+        let res = self
+            .client
+            .get(url)
+            .timeout(Duration::from_millis(850))
+            .send()
+            .await
+            .ok()?;
+        if !res.status().is_success() {
+            return None;
+        }
+        let v: Value = res.json().await.ok()?;
+        v.get("price")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|p| p.is_finite() && *p > 0.0)
+    }
+    pub async fn spot_prices(&self) -> std::collections::HashMap<Asset, f64> {
+        let (btc, eth, sol, hype) = tokio::join!(
+            self.coinbase_spot(Asset::Btc),
+            self.coinbase_spot(Asset::Eth),
+            self.coinbase_spot(Asset::Sol),
+            self.coinbase_spot(Asset::Hype)
+        );
+        let mut out = std::collections::HashMap::new();
+        for (asset, px) in [
+            (Asset::Btc, btc),
+            (Asset::Eth, eth),
+            (Asset::Sol, sol),
+            (Asset::Hype, hype),
+        ] {
+            if let Some(p) = px {
+                out.insert(asset, p);
+            }
+        }
+        if out.len() < Asset::ALL.len() {
+            if let Ok(res) = self
+                .client
+                .post("https://api.hyperliquid.xyz/info")
+                .timeout(Duration::from_millis(900))
+                .json(&json!({"type": "allMids"}))
+                .send()
+                .await
+            {
+                if res.status().is_success() {
+                    if let Ok(v) = res.json::<Value>().await {
+                        for asset in Asset::ALL {
+                            out.entry(asset).or_insert_with(|| {
+                                v.get(asset.name())
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| s.parse::<f64>().ok())
+                                    .filter(|p| p.is_finite() && *p > 0.0)
+                                    .unwrap_or(0.0)
+                            });
+                        }
+                        out.retain(|_, p| *p > 0.0);
+                    }
+                }
+            }
+        }
+        out
     }
     pub async fn settlement_diagnostic(&self, venue: Venue, id: &str) -> Result<Option<bool>> {
         ensure!(valid_id(id), "invalid settlement id");
@@ -1016,6 +1161,25 @@ fn leg(levels: &[Level], q: u64, coef: u64, mult: u64) -> Option<(u64, u64)> {
     }
     None
 }
+pub fn single_leg_capped(
+    levels: &[Level],
+    q: u64,
+    venue: Venue,
+    kmult: u64,
+    max_price: u64,
+) -> Option<(u64, u64)> {
+    let capped: Vec<Level> = levels
+        .iter()
+        .copied()
+        .take_while(|l| l.price <= max_price)
+        .collect();
+    leg(
+        &capped,
+        q,
+        venue.coefficient(),
+        if venue == Venue::Kalshi { kmult } else { 1000 },
+    )
+}
 pub fn optimize(
     yes: &[Level],
     no: &[Level],
@@ -1196,9 +1360,10 @@ mod tests {
         assert!(kalshi_market(&k(Asset::Btc, start + 900), Asset::Btc, start + 900).is_none());
         assert!(poly_market(&p("eth", start, start + 900, 100000.25), now).is_some());
         assert!(poly_market(&p("sol", start, start + 900, 100000.25), now).is_some());
+        assert!(poly_market(&p("hype", start, start + 900, 100000.25), now).is_some());
+        assert!(poly_market(&p("doge", start, start + 900, 100000.25), now).is_none());
         assert!(poly_market(&p("xrp", start, start + 900, 100000.25), now).is_none());
         assert!(poly_market(&p("bnb", start, start + 900, 100000.25), now).is_none());
-        assert!(poly_market(&p("doge", start, start + 900, 100000.25), now).is_none());
         assert!(poly_market(&p("btc", start, start + 300, 100000.25), now).is_none());
         assert!(poly_market(&p("btc", start, start + 3600, 100000.25), now).is_none());
         assert!(poly_market(&p("btc", start + 900, start + 1800, 100000.25), now).is_none());
@@ -1227,6 +1392,13 @@ mod tests {
         let mut unknown = same;
         unknown.target = None;
         assert!(!compatible_target(&k, &unknown));
+        let mut kh_val = tests::k(Asset::Hype, start + 900);
+        kh_val["floor_strike"] = json!(64.8115);
+        let kh = kalshi_market(&kh_val, Asset::Hype, now).unwrap();
+        let ph = poly_market(&p("hype", start, start + 900, 64.8115), now).unwrap();
+        assert!(compatible_target(&kh, &ph));
+        assert_eq!(target_display(&kh), "64.8115");
+        assert!(price_target(&json!("0.123456789")).is_none());
     }
     #[test]
     fn utc_round_trip() {
