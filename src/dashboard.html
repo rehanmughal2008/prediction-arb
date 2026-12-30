@@ -2,10 +2,15 @@
 *{box-sizing:border-box}body{margin:0;background:#10151d;color:#e8edf4;font:14px system-ui,sans-serif}main{max-width:1400px;margin:auto;padding:28px}header{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}h1{font-size:26px;margin:0}h2{font-size:16px;margin:0 0 15px}p{color:#9daebf;line-height:1.5}.tag{color:#83d4b1;background:#17372f;padding:8px 12px;border-radius:6px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:20px 0}.panel{background:#18212c;border:1px solid #2a3849;border-radius:12px;padding:18px;margin-bottom:15px}.grid .panel{margin:0}.label{color:#9daebf;font-size:12px}strong{display:block;font-size:26px;margin:8px 0;font-variant-numeric:tabular-nums}.controls{display:flex;align-items:end;gap:12px;flex-wrap:wrap}input,button,select{font:inherit;background:#202c3b;color:#e8edf4;border:1px solid #40546a;border-radius:7px;padding:10px 12px}button{cursor:pointer;background:#256c61;border-color:#357e72}button:hover{filter:brightness(1.15)}button.danger{background:#493238;border-color:#74474d}input{width:125px}canvas{display:block;width:100%;height:250px}table{width:100%;border-collapse:collapse;font-size:12px}td,th{text-align:left;padding:10px;border-bottom:1px solid #2a3849}th{color:#9daebf}td{overflow-wrap:anywhere}tr:last-child td{border:0}.scroll{overflow:auto}.positive{color:#81e1ad}.negative{color:#f2a3a4}details{border-top:1px solid #2c3b4b;padding:12px 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#b7c5d4}.small{font-size:12px;color:#a3b3c6}textarea{width:100%;height:145px;background:#10151d;color:#b7c5d4;border:1px solid #40546a;padding:10px;border-radius:6px}#message{min-height:20px}
 .title-clip{display:block;max-width:min(100%,42ch);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;cursor:help;outline-offset:3px}.title-clip:focus-visible{outline:1px solid #79d7bd;border-radius:3px}.event-cell{width:24%;max-width:350px}.event-cell .title-clip{max-width:100%}.venue-label{display:block;font-size:11px;color:#a3b3c6;margin-bottom:3px}.candidate-heading{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;align-items:center;gap:12px;padding-left:8px}.candidate-heading .title-clip{max-width:100%}.candidate-label{display:block;font-size:11px;color:#a3b3c6}.candidate-heading .small{white-space:normal}.cross-card{border:1px solid #344458;border-radius:8px;padding:12px;margin-bottom:10px}table{table-layout:fixed;min-width:1240px}th:nth-child(2){width:24%}th:nth-child(11){width:15%}th:nth-child(3){width:5%}th:nth-child(10){width:6%}.route-breakdown{font-size:12px;color:#a3b3c6;margin-top:3px;line-height:1.6}#full-title-tooltip{position:fixed;z-index:9999;max-width:min(620px,calc(100vw - 24px));padding:12px 15px;border:1px solid #52657b;border-radius:8px;background:#0b1119;color:#e8edf4;box-shadow:0 8px 25px #0009;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;pointer-events:none;font-size:13px}#full-title-tooltip[hidden]{display:none}@media(max-width:700px){.candidate-heading{grid-template-columns:minmax(0,1fr)}.candidate-heading .title-clip{max-width:100%}main{padding:15px}}
 .paper-grid{grid-template-columns:repeat(auto-fit,minmax(145px,1fr));margin:0 0 16px}.paper-grid strong{font-size:24px}.paper-graphs{display:grid;grid-template-columns:1fr 1fr;gap:18px}.paper-graphs canvas{height:220px}.paper-table{table-layout:auto;min-width:1080px}.paper-table th{width:auto!important}.paper-table td{white-space:nowrap}.paper-table td:nth-child(2){white-space:normal;min-width:210px}.paper-table td:last-child{white-space:normal}.paper-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.paper-heading h2{margin:0}.paper-note{margin-top:10px}.legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:#a3b3c6}.legend span{display:inline-flex;align-items:center;gap:6px}.dot{width:10px;height:10px;border-radius:50%;display:inline-block}@media(max-width:850px){.paper-graphs{grid-template-columns:1fr}}
+.price-graphs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin-top:15px}.price-graphs>div{min-width:0;background:#151e29;border:1px solid #2a3849;border-radius:8px;padding:12px}.price-graphs h3{font-size:14px;margin:0 0 5px;font-weight:600}.price-graphs canvas{height:235px}.price-graphs .legend{margin-top:3px}.price-meta{margin:4px 0 0;min-height:18px}.table-filter{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.table-filter select{padding:7px 10px}.table-count{margin:7px 0 10px}@media(max-width:850px){.price-graphs{grid-template-columns:1fr}}
 </style></head><body><main><header><div><h1>Prediction Arb</h1><div class="tag">BTC | ETH | 15-minute only</div><p>Kalshi × Polymarket US · Fee-adjusted research</p></div><div class="tag">PAPER TRADING | NO LIVE TRADING</div></header>
 <div class="grid"><div class="panel"><div class="label">Starting simulation balance</div><strong id="budget">—</strong><span class="small">Not a wallet balance</span></div><div class="panel"><div class="label">Latest reviewed cross-venue estimate</div><strong id="net">—</strong><span class="small">Not realized profit</span></div><div class="panel"><div class="label">Reviewed positive estimates</div><strong id="signals">0</strong><span class="small">Last 1,000 rows</span></div><div class="panel"><div class="label">Forward rechecks</div><strong id="forward">0 / 0</strong><span class="small">Survived / tested, model only</span></div><div class="panel"><div class="label">Latest scan duration</div><strong id="latency">—</strong><span class="small" id="status">Connecting</span></div></div>
 <section class="panel"><h2>Simulation controls</h2><div class="controls"><label>Starting USD budget<br><input id="amount" type="number" min="1" max="100000" step=".01"></label><button id="apply">Start new simulation</button><button class="danger" id="clear">Archive research CSVs</button></div><p id="message"></p><div class="small" id="sources">Awaiting market catalog</div><div id="bookhealth" class="small"></div><p id="crosshealth" class="small"></p></section>
-<section class="panel"><div class="paper-heading"><h2>Exchange YES / NO price history</h2><label class="small">Asset <select id="price-asset"><option value="BTC">BTC</option><option value="ETH">ETH</option></select></label></div><canvas id="price-chart" width="1000" height="240" aria-label="Historical YES and NO ask prices per exchange"></canvas><div class="legend"><span><i class="dot" style="background:#79d7bd"></i>Kalshi YES</span><span><i class="dot" style="background:#f2a3a4"></i>Kalshi NO</span><span><i class="dot" style="background:#79b6ff"></i>Polymarket US YES</span><span><i class="dot" style="background:#f5cb82"></i>Polymarket US NO</span></div><p class="small">Top-of-book YES and NO ask prices; lines break at rollover and missing observations. Target cadence: 5 seconds. Data logged to <code>btc-eth-15m-prices.csv</code>.</p></section>
+<section class="panel"><div class="paper-heading"><h2>Exchange YES / NO price history</h2><label class="small">Asset <select id="price-asset"><option value="BTC">BTC</option><option value="ETH">ETH</option></select></label></div>
+<div class="price-graphs">
+<div><h3>Kalshi</h3><p id="kalshi-price-meta" class="small price-meta">Waiting for price history</p><canvas id="kalshi-price-chart" width="650" height="240" aria-label="Kalshi historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79d7bd"></i>YES ask</span><span><i class="dot" style="background:#f2a3a4"></i>NO ask</span></div></div>
+<div><h3>Polymarket US</h3><p id="poly-price-meta" class="small price-meta">Waiting for price history</p><canvas id="poly-price-chart" width="650" height="240" aria-label="Polymarket US historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79b6ff"></i>YES ask</span><span><i class="dot" style="background:#f5cb82"></i>NO ask</span></div></div>
+</div><p class="small">Both charts share the same time and price scales. Top-of-book asks only; lines break at market rollover and gaps in observations. Data logged to <code>btc-eth-15m-prices.csv</code>.</p></section>
 <section class="panel"><div class="paper-heading"><h2>Paper portfolio</h2><span class="tag" id="paper-status">Simulation only</span></div>
 <p class="small">Reviewed pairs only. Paper fills require at least $0.02 estimated net after modeled fees and reserve. One entry per asset and 15-minute window.</p>
 <div class="grid paper-grid">
@@ -22,7 +27,7 @@
 <p id="legacy-note" class="small"></p><h2>Paper trades</h2><div class="scroll"><table class="paper-table"><thead><tr><th>Opened</th><th>Asset / route</th><th>Pairs</th><th>Cost</th><th>Fees</th><th>Reserve</th><th>Current profit</th><th>Payout</th><th>Entry estimate / Settled net</th><th>Status</th></tr></thead><tbody id="paper-trades"></tbody></table></div></section>
 <section class="panel"><h2>Two-direction comparison</h2><div id="directions">Waiting for fresh cross-exchange books.</div><p class="small">Both opposite-outcome combinations use the same two book snapshots. Unreviewed matches are diagnostics only.</p></section><section class="panel"><h2>Estimated net per scan (USD) — All estimates</h2><canvas id="chart" width="1000" height="250" aria-label="Estimated net history"></canvas><p class="small">Includes all estimates (diagnostics and cross-venue), net of estimated fees and reserve.</p></section>
 <section class="panel"><h2>Potential contract matches — manual review required</h2><p>Matching asset, 15-minute UTC window and target alone do not establish identical settlement. Review outcome direction, full rules, deadlines, fee schedule, and payout before adding approval to approved-templates.json or approved-pairs.json.</p><div id="candidates">No candidates yet.</div></section>
-<section class="panel"><h2>Recent research estimates</h2><p class="small">YES and NO prices are weighted averages per individual contract (aligned outcomes). Combined cost, fees, reserve and estimated net are totals for all matched pairs. The modeled payout is $1 per pair only if outcomes are complementary. Hover over a title to see the full route.</p><div class="scroll"><table><thead><tr><th>Time</th><th>Venue / event</th><th>Pairs</th><th title="Weighted average per contract for the aligned YES outcome">YES price</th><th title="Weighted average per contract for the aligned NO outcome">NO price</th><th>Combined cost</th><th>Fees</th><th>Reserve</th><th>Est. net</th><th>Quote ms</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div></section></main><div id="full-title-tooltip" role="tooltip" hidden></div>
+<section class="panel"><div class="paper-heading"><h2>Recent research estimates</h2><label class="small table-filter" for="pair-filter">Pair type <select id="pair-filter"><option value="all">All pairs</option><option value="Cross-venue">Kalshi / Polymarket</option><option value="Kalshi">Kalshi / Kalshi</option><option value="Polymarket US">Polymarket / Polymarket</option></select></label></div><p id="table-count" class="small table-count" aria-live="polite"></p><p class="small">YES and NO prices are weighted averages per individual contract (aligned outcomes). Combined cost, fees, reserve and estimated net are totals for all matched pairs. The modeled payout is $1 per pair only if outcomes are complementary. Hover over a title to see the full route.</p><div class="scroll"><table><thead><tr><th>Time</th><th>Venue / event</th><th>Pairs</th><th title="Weighted average per contract for the aligned YES outcome">YES price</th><th title="Weighted average per contract for the aligned NO outcome">NO price</th><th>Combined cost</th><th>Fees</th><th>Reserve</th><th>Est. net</th><th>Quote ms</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table></div></section></main><div id="full-title-tooltip" role="tooltip" hidden></div>
 <script>
 const $=id=>document.getElementById(id);let current=null,editing=false,lastRevision=null;
 const usdPrecise=n=>Number.isFinite(n)?new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',minimumFractionDigits:2,maximumFractionDigits:6}).format(n):'-';
@@ -30,29 +35,38 @@ const usd=n=>Number.isFinite(n)?(n<0?'-$':'$')+Math.abs(n).toFixed(2):'—';
 function el(tag,text){const n=document.createElement(tag);n.textContent=text;return n}
 function chart(rows){const c=$('chart'),ctx=c.getContext('2d'),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);ctx.font='13px system-ui';ctx.fillStyle='#9daebf';const r=(rows||[]).slice(-200);if(!r.length){ctx.fillText('No estimates yet.',22,32);return}const lo=Math.min(0,...r.map(x=>x.net)),hi=Math.max(0,...r.map(x=>x.net)),span=Math.max(.02,hi-lo),Y=n=>h-25-(n-lo)/span*(h-48);ctx.strokeStyle='#33475b';ctx.beginPath();ctx.moveTo(70,Y(0));ctx.lineTo(w-12,Y(0));ctx.stroke();ctx.fillText('$0',10,Y(0)-3);ctx.fillText(usd(hi),10,14);ctx.fillText(usd(lo),10,h-6);ctx.strokeStyle='#79d7bd';ctx.lineWidth=2;ctx.beginPath();r.forEach((x,i)=>{let px=70+i/Math.max(1,r.length-1)*(w-85),py=Y(x.net);i?ctx.lineTo(px,py):ctx.moveTo(px,py)});ctx.stroke();ctx.fillStyle='#79d7bd';ctx.beginPath();ctx.arc(70+(r.length-1)/Math.max(1,r.length-1)*(w-85),Y(r.at(-1).net),4,0,Math.PI*2);ctx.fill()}
 function priceChart(prices){
-  const c=$('price-chart'),ctx=c.getContext('2d'),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);
-  ctx.font='12px system-ui';ctx.fillStyle='#a3b3c6';
   const asset=$('price-asset').value;
-  const rows=(prices||[]).filter(p=>p.asset===asset);
-  if(!rows.length){ctx.fillText('No '+asset+' price history logged yet.',18,28);return}
-  const loT=rows[0].time,hiT=Math.max(loT+1,rows.at(-1).time);
+  const rows=(prices||[]).filter(p=>p.asset===asset&&Number.isFinite(p.time)).sort((a,b)=>a.time-b.time);
+  const loT=rows.length?rows[0].time:null,hiT=rows.length?Math.max(loT+1,rows.at(-1).time):null;
+  drawVenuePrices('kalshi-price-chart','kalshi-price-meta',rows,'Kalshi',asset,loT,hiT,['#79d7bd','#f2a3a4']);
+  drawVenuePrices('poly-price-chart','poly-price-meta',rows,'Polymarket US',asset,loT,hiT,['#79b6ff','#f5cb82']);
+}
+function drawVenuePrices(id,metaId,rows,venue,asset,loT,hiT,colors){
+  const c=$(id),ctx=c.getContext('2d'),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);
+  ctx.font='12px system-ui';ctx.fillStyle='#a3b3c6';ctx.textAlign='left';
+  const pts=rows.filter(r=>r.venue===venue);
+  $(metaId).textContent=pts.length?pts.length+' observations | Last: '+new Date(pts.at(-1).time*1000).toLocaleString():'No '+asset+' observations';
   const X=t=>65+(t-loT)/(hiT-loT)*(w-80),Y=v=>h-30-v*(h-50);
-  for(let i=0;i<=4;i++){const v=i*0.25,y=Y(v);ctx.strokeStyle='#33475b';ctx.beginPath();ctx.moveTo(65,y);ctx.lineTo(w-15,y);ctx.stroke();ctx.fillText('$'+v.toFixed(2),10,y+4)}
-  const series=[
-    ['Kalshi','yes','#79d7bd'],
-    ['Kalshi','no','#f2a3a4'],
-    ['Polymarket US','yes','#79b6ff'],
-    ['Polymarket US','no','#f5cb82']
-  ];
-  series.forEach(([venue,side,color])=>{
-    const pts=rows.filter(r=>r.venue===venue);
-    if(!pts.length)return;
-    ctx.strokeStyle=color;ctx.lineWidth=2;ctx.beginPath();
-    pts.forEach((p,i)=>{const px=X(p.time),py=Y(Math.max(0,Math.min(1,p[side])));if(i&&pts[i-1].market_id===p.market_id&&p.time-pts[i-1].time<=15)ctx.lineTo(px,py);else ctx.moveTo(px,py)});
+  for(let i=0;i<=4;i++){const v=i*0.25,y=Y(v);ctx.strokeStyle='#33475b';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(65,y);ctx.lineTo(w-15,y);ctx.stroke();ctx.fillText('$'+v.toFixed(2),10,y+4)}
+  if(loT!==null){
+    ctx.fillText(new Date(loT*1000).toLocaleTimeString(),65,h-8);
+    ctx.textAlign='right';ctx.fillText(new Date(hiT*1000).toLocaleTimeString(),w-15,h-8);ctx.textAlign='left';
+  }
+  if(!pts.length){ctx.fillText('No '+asset+' price history for '+venue+'.',75,38);return}
+  ['yes','no'].forEach((side,j)=>{
+    ctx.strokeStyle=colors[j];ctx.lineWidth=2;ctx.beginPath();
+    let prev=null;
+    pts.forEach(p=>{
+      if(!Number.isFinite(p[side])||p[side]<0||p[side]>1){prev=null;return}
+      const px=X(p.time),py=Y(p[side]);
+      if(prev&&prev.market_id===p.market_id&&p.time-prev.time<=15)ctx.lineTo(px,py);else ctx.moveTo(px,py);
+      prev=p;
+    });
     ctx.stroke();
+    // Points remain visible even if they are isolated by a rollover or gap.
+    ctx.fillStyle=colors[j];
+    pts.forEach(p=>{if(Number.isFinite(p[side])&&p[side]>=0&&p[side]<=1){ctx.beginPath();ctx.arc(X(p.time),Y(p[side]),2,0,Math.PI*2);ctx.fill()}});
   });
-  ctx.fillStyle='#a3b3c6';ctx.fillText(new Date(loT*1000).toLocaleTimeString(),65,h-8);
-  ctx.textAlign='right';ctx.fillText(new Date(hiT*1000).toLocaleTimeString(),w-15,h-8);ctx.textAlign='left';
 }
 let activeTitle=null;
 function positionTooltip(){if(!activeTitle||!activeTitle.isConnected){hideTooltip();return}const t=$('full-title-tooltip'),r=activeTitle.getBoundingClientRect();const x=Math.max(12,Math.min(r.left,innerWidth-t.offsetWidth-12));let y=r.bottom+8;if(y+t.offsetHeight>innerHeight-12)y=Math.max(12,r.top-t.offsetHeight-8);t.style.left=x+'px';t.style.top=y+'px'}
@@ -103,6 +117,20 @@ function renderPaper(p){
     });
   }
 }
+function filterResearchRows(rows,filter){return filter==='all'?rows:rows.filter(row=>row.venue===filter)}
+function renderResearchRows(rows){
+  const filter=$('pair-filter').value,matched=filterResearchRows(rows,filter),recent=matched.slice(-75).reverse();
+  $('table-count').textContent='Showing '+recent.length+' of '+matched.length+' matching estimates (latest '+rows.length+' loaded)';
+  const tb=$('rows'),rf=JSON.stringify([filter,recent]);
+  if(!held(tb)&&tb.dataset.fingerprint!==rf){
+    tb.dataset.fingerprint=rf;tb.replaceChildren();
+    if(!recent.length){const tr=el('tr',''),td=el('td','No estimates for the selected pair type.');td.colSpan=11;tr.append(td);tb.append(tr)}
+    recent.forEach(x=>{const tr=el('tr','');
+      tr.append(el('td',new Date(x.time*1000).toLocaleTimeString()));
+      const event=el('td','');event.className='event-cell';const venue=el('span',x.venue);venue.className='venue-label';const title=clipped(x.event);title.dataset.fullTitle=x.event+'\nRoute: '+x.route;title.setAttribute('aria-label',title.dataset.fullTitle);event.append(venue,title);tr.append(event);
+      [x.qty,usdPrecise(x.yes_price),usdPrecise(x.no_price),usdPrecise(x.cost),usdPrecise(x.fees),usdPrecise(x.buffer),usdPrecise(x.net),x.latency,x.status].forEach((v,i)=>{const d=el('td',v);if(i===6)d.className=x.net>0?'positive':x.net<0?'negative':'';tr.append(d)});tb.append(tr)})
+  }
+}
 function render(s){
   renderPaper(s.paper);
   priceChart(s.prices);
@@ -125,13 +153,7 @@ function render(s){
     cross.forEach(c=>{const card=el('div','');card.className='cross-card';card.append(el('strong',c.asset||'15 min'),clipped(c.event),el('p',c.reviewed?'Reviewed model estimate':'Unverified match'));
       (c.routes||[]).forEach((r,i)=>{const line=el('p',r.label+': '+usdPrecise(r.net)+(r.qty===null?'':' | '+r.qty+' pairs')+(i===c.best?' | Best modeled route':''));line.className=r.net>0?'positive':r.net<0?'negative':'';card.append(line);if(Number.isFinite(r.qty)){const d=el('div','YES outcome: '+usdPrecise(r.yes_price)+' | NO outcome: '+usdPrecise(r.no_price)+' per contract | Total cost: '+usdPrecise(r.cost)+' | Fees: '+usdPrecise(r.fees)+' | Reserve: '+usdPrecise(r.buffer));d.className='route-breakdown';card.append(d)}});dirs.append(card)})
   }
-  const tb=$('rows'),recent=rows.slice(-75).reverse(),rf=JSON.stringify(recent);
-  if(!held(tb)&&tb.dataset.fingerprint!==rf){
-    tb.dataset.fingerprint=rf;tb.replaceChildren();recent.forEach(x=>{const tr=el('tr','');
-      tr.append(el('td',new Date(x.time*1000).toLocaleTimeString()));
-      const event=el('td','');event.className='event-cell';const venue=el('span',x.venue);venue.className='venue-label';const title=clipped(x.event);title.dataset.fullTitle=x.event+'\nRoute: '+x.route;title.setAttribute('aria-label',title.dataset.fullTitle);event.append(venue,title);tr.append(event);
-      [x.qty,usdPrecise(x.yes_price),usdPrecise(x.no_price),usdPrecise(x.cost),usdPrecise(x.fees),usdPrecise(x.buffer),usdPrecise(x.net),x.latency,x.status].forEach((v,i)=>{const d=el('td',v);if(i===6)d.className=x.net>0?'positive':x.net<0?'negative':'';tr.append(d)});tb.append(tr)})
-  }
+  renderResearchRows(rows);
   const list=$('candidates'),cand=l.candidates||[],fingerprint=JSON.stringify(cand);
   if(!held(list)&&list.dataset.fingerprint!==fingerprint){
     list.dataset.fingerprint=fingerprint;list.replaceChildren();
@@ -148,5 +170,5 @@ function render(s){
 }
 async function update(){try{const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error('Dashboard unavailable');render(await r.json())}catch(e){$('status').textContent='Dashboard disconnected'}}
 async function action(path,body){try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify(body)});const x=await r.json();$('message').textContent=x.message;if(x.ok){editing=false;lastRevision=null;await update()}}catch(e){$('message').textContent='Action failed: '+e.message}}
-$('amount').addEventListener('input',()=>editing=true);$('apply').onclick=()=>{if(confirm('Start a new paper simulation? Current virtual positions and performance will reset; the previous journal remains saved.'))action('/api/balance',{balance:$('amount').value,confirm_reset:true})};$('clear').onclick=()=>{if(confirm('Archive the three current research CSV logs? Your paper portfolio, journals and older research logs remain unchanged.'))action('/api/clear',{confirm_archive:true})};$('price-asset').onchange=()=>{if(current)priceChart(current.prices||[])};update();setInterval(update,2000);
+$('amount').addEventListener('input',()=>editing=true);$('apply').onclick=()=>{if(confirm('Start a new paper simulation? Current virtual positions and performance will reset; the previous journal remains saved.'))action('/api/balance',{balance:$('amount').value,confirm_reset:true})};$('clear').onclick=()=>{if(confirm('Archive the three current research CSV logs? Your paper portfolio, journals and older research logs remain unchanged.'))action('/api/clear',{confirm_archive:true})};$('price-asset').onchange=()=>{if(current)priceChart(current.prices||[])};$('pair-filter').onchange=()=>{hideTooltip();if(current)renderResearchRows(current.rows||[])};update();setInterval(update,2000);
 </script></body></html>
