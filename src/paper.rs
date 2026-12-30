@@ -40,6 +40,91 @@ impl TakeProfitPolicy {
     }
 }
 
+pub const DEFAULT_REBALANCE_THRESHOLD_PCT: u64 = 70;
+const USDC_GAS_FEE_MICRO: u64 = 100_000; // $0.10 estimated on-chain USDC gas
+const USDC_PM_DEPOSIT_BPS: u64 = 5; // 0.05% Polymarket US stablecoin deposit fee
+const CARD_DEPOSIT_BPS: u64 = 200; // 2.00% debit/card deposit fee
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RebalanceRail {
+    #[default]
+    Usdc,
+    Ach,
+    Card,
+}
+impl RebalanceRail {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Usdc => "usdc",
+            Self::Ach => "ach",
+            Self::Card => "card",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Usdc => "USDC (0.05% PM + $0.10 gas)",
+            Self::Ach => "ACH ($0)",
+            Self::Card => "Card (2.00%)",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "usdc" | "crypto" => Ok(Self::Usdc),
+            "ach" | "bank" => Ok(Self::Ach),
+            "card" | "debit" => Ok(Self::Card),
+            _ => anyhow::bail!("Rebalance rail must be usdc, ach, or card"),
+        }
+    }
+    pub fn fee_micro(self, amount: u64, to_poly: bool) -> u64 {
+        match self {
+            Self::Usdc => {
+                let pct = if to_poly {
+                    ((u128::from(amount) * u128::from(USDC_PM_DEPOSIT_BPS)) / 10_000) as u64
+                } else {
+                    0
+                };
+                pct.saturating_add(USDC_GAS_FEE_MICRO)
+            }
+            Self::Ach => 0,
+            Self::Card => ((u128::from(amount) * u128::from(CARD_DEPOSIT_BPS)) / 10_000) as u64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RebalancePolicy {
+    pub enabled: bool,
+    pub threshold_pct: u64,
+    pub rail: RebalanceRail,
+}
+impl Default for RebalancePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_pct: DEFAULT_REBALANCE_THRESHOLD_PCT,
+            rail: RebalanceRail::Usdc,
+        }
+    }
+}
+impl RebalancePolicy {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            (55..=95).contains(&self.threshold_pct),
+            "Rebalance threshold must be between 55% and 95%"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RebalanceRecord {
+    pub time: u64,
+    pub from_kalshi: bool,
+    pub amount: u64,
+    pub fee: u64,
+    pub rail: RebalanceRail,
+}
+
 #[derive(Clone, Debug)]
 pub struct Trade {
     pub key: String,
@@ -172,6 +257,16 @@ enum Event {
     Runtime {
         secs: u64,
     },
+    RebalancePolicy {
+        policy: RebalancePolicy,
+    },
+    Rebalance {
+        time: u64,
+        from_kalshi: bool,
+        amount: u64,
+        fee: u64,
+        rail: RebalanceRail,
+    },
 }
 impl Event {
     fn to_json(&self) -> Value {
@@ -243,6 +338,26 @@ impl Event {
             Self::Runtime { secs } => json!({
                 "kind":"runtime",
                 "secs":secs
+            }),
+            Self::RebalancePolicy { policy } => json!({
+                "kind":"rebalance_policy",
+                "enabled":policy.enabled,
+                "threshold_pct":policy.threshold_pct,
+                "rail":policy.rail.as_str()
+            }),
+            Self::Rebalance {
+                time,
+                from_kalshi,
+                amount,
+                fee,
+                rail,
+            } => json!({
+                "kind":"rebalance",
+                "time":time,
+                "from_kalshi":from_kalshi,
+                "amount":amount,
+                "fee":fee,
+                "rail":rail.as_str()
             }),
         }
     }
@@ -367,6 +482,30 @@ impl Event {
                 time: n(&v, "time")?,
                 outcome_yes: b(&v, "outcome_yes")?,
             }),
+            Some("rebalance_policy") => Ok(Self::RebalancePolicy {
+                policy: RebalancePolicy {
+                    enabled: b(&v, "enabled")?,
+                    threshold_pct: n(&v, "threshold_pct")?,
+                    rail: v
+                        .get("rail")
+                        .and_then(Value::as_str)
+                        .map(RebalanceRail::parse)
+                        .transpose()?
+                        .unwrap_or(RebalanceRail::Usdc),
+                },
+            }),
+            Some("rebalance") => Ok(Self::Rebalance {
+                time: n(&v, "time")?,
+                from_kalshi: b(&v, "from_kalshi")?,
+                amount: n(&v, "amount")?,
+                fee: n(&v, "fee")?,
+                rail: v
+                    .get("rail")
+                    .and_then(Value::as_str)
+                    .map(RebalanceRail::parse)
+                    .transpose()?
+                    .unwrap_or(RebalanceRail::Usdc),
+            }),
             _ => anyhow::bail!("unknown v2 journal event"),
         }
     }
@@ -393,6 +532,8 @@ struct State {
     history: Vec<(u64, u64)>,
     take_profit: TakeProfitPolicy,
     bond_policy: BondPolicy,
+    rebalance_policy: RebalancePolicy,
+    rebalances: Vec<RebalanceRecord>,
     arb_disabled: bool,
     run_secs: u64,
 }
@@ -408,6 +549,36 @@ impl State {
     }
     fn equity(&self) -> u64 {
         self.cash() + self.locked()
+    }
+    fn venue_totals(&self) -> (u64, u64) {
+        let k_locked: u64 = self.open.iter().map(Trade::kalshi_total).sum();
+        let p_locked: u64 = self.open.iter().map(Trade::poly_total).sum::<u64>() + self.bonds_locked();
+        (self.kalshi_cash.saturating_add(k_locked), self.poly_cash.saturating_add(p_locked))
+    }
+    fn venue_pcts(&self) -> (f64, f64) {
+        let (k, p) = self.venue_totals();
+        let total = k.saturating_add(p);
+        if total == 0 {
+            (50.0, 50.0)
+        } else {
+            let kp = k as f64 / total as f64 * 100.0;
+            (kp, 100.0 - kp)
+        }
+    }
+    fn needs_rebalance(&self) -> bool {
+        if !self.rebalance_policy.enabled {
+            return false;
+        }
+        let (k, p) = self.venue_totals();
+        let total = u128::from(k) + u128::from(p);
+        if total == 0 {
+            return false;
+        }
+        let thresh = u128::from(self.rebalance_policy.threshold_pct);
+        u128::from(k) * 100 >= total * thresh || u128::from(p) * 100 >= total * thresh
+    }
+    fn rebalance_ready(&self) -> bool {
+        self.needs_rebalance() && self.open.is_empty() && self.bonds_open.is_empty()
     }
     fn seen(&self, key: &str) -> bool {
         self.open.iter().any(|t| t.key == key) || self.settled.iter().any(|s| s.trade.key == key)
@@ -436,6 +607,7 @@ impl State {
             bonds_open: self.bonds_open.clone(),
             take_profit: self.take_profit,
             bond_policy: self.bond_policy,
+            rebalance_policy: self.rebalance_policy,
             arb_disabled: self.arb_disabled,
             run_secs: self.run_secs,
             ..Default::default()
@@ -460,6 +632,47 @@ impl State {
             Event::Runtime { secs } => {
                 self.run_secs = self.run_secs.saturating_add(*secs);
             }
+            Event::RebalancePolicy { policy } => {
+                policy.validate()?;
+                self.rebalance_policy = *policy;
+            }
+            Event::Rebalance {
+                time,
+                from_kalshi,
+                amount,
+                fee,
+                rail,
+            } => {
+                ensure!(
+                    self.starting > 0 && self.open.is_empty() && self.bonds_open.is_empty(),
+                    "cannot rebalance with open positions"
+                );
+                ensure!(*amount > 0 && *fee < *amount, "invalid rebalance amount or fee");
+                let credit = amount - fee;
+                if *from_kalshi {
+                    ensure!(*amount <= self.kalshi_cash, "insufficient Kalshi cash for rebalance");
+                    self.kalshi_cash -= *amount;
+                    self.poly_cash = self
+                        .poly_cash
+                        .checked_add(credit)
+                        .context("Polymarket cash overflow")?;
+                } else {
+                    ensure!(*amount <= self.poly_cash, "insufficient Polymarket cash for rebalance");
+                    self.poly_cash -= *amount;
+                    self.kalshi_cash = self
+                        .kalshi_cash
+                        .checked_add(credit)
+                        .context("Kalshi cash overflow")?;
+                }
+                self.rebalances.push(RebalanceRecord {
+                    time: *time,
+                    from_kalshi: *from_kalshi,
+                    amount: *amount,
+                    fee: *fee,
+                    rail: *rail,
+                });
+                self.history.push((*time, self.equity()));
+            }
             Event::TakeProfit {
                 key,
                 time,
@@ -477,10 +690,15 @@ impl State {
                     .position(|t| &t.key == key)
                     .context("paper position absent")?;
                 let t = &self.open[i];
-                ensure!(
-                    self.take_profit.enabled && self.take_profit.bps == *bps,
-                    "take-profit policy changed"
-                );
+                let rebalance_exit = *bps == 0;
+                if rebalance_exit {
+                    ensure!(self.needs_rebalance(), "rebalance exit without active rebalance");
+                } else {
+                    ensure!(
+                        self.take_profit.enabled && self.take_profit.bps == *bps,
+                        "take-profit policy changed"
+                    );
+                }
                 ensure!(
                     *first_observed >= t.opened
                         && *time > *first_observed
@@ -495,19 +713,32 @@ impl State {
                         && poly_fee <= poly_gross,
                     "invalid exit proceeds"
                 );
-                ensure!(
-                    self.take_profit.meets(t.total(), i128::from(*first_net))
-                        && i128::from(*first_net)
-                            <= i128::from(t.payout()) * 2 - i128::from(t.total()),
-                    "first take-profit observation below target"
-                );
+                if rebalance_exit {
+                    ensure!(
+                        *first_net > 0
+                            && i128::from(*first_net)
+                                <= i128::from(t.payout()) * 2 - i128::from(t.total()),
+                        "first rebalance exit observation not profitable"
+                    );
+                } else {
+                    ensure!(
+                        self.take_profit.meets(t.total(), i128::from(*first_net))
+                            && i128::from(*first_net)
+                                <= i128::from(t.payout()) * 2 - i128::from(t.total()),
+                        "first take-profit observation below target"
+                    );
+                }
                 let kp = kalshi_gross - kalshi_fee;
                 let pp = poly_gross - poly_fee;
                 let net = i128::from(kp) + i128::from(pp) - i128::from(t.total());
-                ensure!(
-                    self.take_profit.meets(t.total(), net),
-                    "take-profit target not met"
-                );
+                if rebalance_exit {
+                    ensure!(net > 0, "rebalance exit not profitable");
+                } else {
+                    ensure!(
+                        self.take_profit.meets(t.total(), net),
+                        "take-profit target not met"
+                    );
+                }
                 let next_kalshi_cash = self
                     .kalshi_cash
                     .checked_add(kp)
@@ -524,9 +755,9 @@ impl State {
                     closed: *time,
                     kalshi_payout: kp,
                     poly_payout: pp,
-                    source: "TAKE_PROFIT",
+                    source: if rebalance_exit { "REBALANCE_EXIT" } else { "TAKE_PROFIT" },
                     exit_fee: kalshi_fee + poly_fee,
-                    target_bps: Some(*bps),
+                    target_bps: if rebalance_exit { None } else { Some(*bps) },
                 });
                 self.history.push((*time, self.equity()));
             }
@@ -542,6 +773,7 @@ impl State {
                     history: vec![(*time, *starting)],
                     take_profit: self.take_profit,
                     bond_policy: self.bond_policy,
+                    rebalance_policy: self.rebalance_policy,
                     arb_disabled: self.arb_disabled,
                     ..Default::default()
                 };
@@ -616,6 +848,15 @@ impl State {
                     self.starting > 0 && !self.seen_bond(&bond.key),
                     "duplicate or uninitialized bond"
                 );
+                if bond.is_15m() {
+                    ensure!(
+                        !self
+                            .open
+                            .iter()
+                            .any(|t| t.asset == bond.asset && t.window_start == bond.window_start),
+                        "15m arbitrage trade already open for window"
+                    );
+                }
                 let total = bond.total();
                 let locked = self.bonds_locked();
                 let avail = self.bond_policy.available_budget(self.poly_cash, locked);
@@ -906,6 +1147,12 @@ impl Ledger {
     pub fn seen_bond(&self, key: &str) -> bool {
         self.state.seen_bond(key)
     }
+    pub fn has_open_arb_for_window(&self, asset: &str, window_start: u64) -> bool {
+        self.state
+            .open
+            .iter()
+            .any(|t| t.asset == asset && t.window_start == window_start)
+    }
     pub fn bonds_locked(&self) -> u64 {
         self.state.bonds_locked()
     }
@@ -956,6 +1203,62 @@ impl Ledger {
         self.live_marks.remove(key);
         Ok(())
     }
+    pub fn rebalance_profit_close(
+        &mut self,
+        key: &str,
+        time: u64,
+        first_observed: u64,
+        first_net: u64,
+        k: markets::ExitQuote,
+        p: markets::ExitQuote,
+    ) -> Result<()> {
+        self.commit(Event::TakeProfit {
+            key: key.into(),
+            time,
+            first_observed,
+            first_net,
+            bps: 0,
+            kalshi_gross: k.gross,
+            kalshi_fee: k.fee,
+            poly_gross: p.gross,
+            poly_fee: p.fee,
+        })?;
+        self.live_marks.remove(key);
+        Ok(())
+    }
+    pub fn rebalance_policy(&self) -> RebalancePolicy {
+        self.state.rebalance_policy
+    }
+    pub fn set_rebalance_policy(&mut self, policy: RebalancePolicy) -> Result<()> {
+        policy.validate()?;
+        self.commit(Event::RebalancePolicy { policy })
+    }
+    pub fn needs_rebalance(&self) -> bool {
+        self.state.needs_rebalance()
+    }
+    pub fn rebalance_ready(&self) -> bool {
+        self.state.rebalance_ready()
+    }
+    pub fn execute_rebalance(&mut self, time: u64) -> Result<Option<RebalanceRecord>> {
+        if !self.state.rebalance_ready() {
+            return Ok(None);
+        }
+        let from_kalshi = self.state.kalshi_cash > self.state.poly_cash;
+        let amount = self.state.kalshi_cash.abs_diff(self.state.poly_cash) / 2;
+        let rail = self.state.rebalance_policy.rail;
+        let fee = rail.fee_micro(amount, from_kalshi);
+        if amount <= fee {
+            return Ok(None);
+        }
+        self.commit(Event::Rebalance {
+            time,
+            from_kalshi,
+            amount,
+            fee,
+            rail,
+        })?;
+        Ok(self.state.rebalances.last().cloned())
+    }
     fn trade_rows(&self, closed_limit: Option<usize>) -> Vec<Value> {
         let s = &self.state;
         let now = crate::now();
@@ -963,13 +1266,14 @@ impl Ledger {
         let usdi = |x: i128| x as f64 / ONE as f64;
         let bond_route = |b: &Bond| {
             let side = if b.side_yes { "YES" } else { "NO" };
+            let tf = b.timeframe_label();
             let avg_cents = b.cost as f64 / (b.qty as f64 * ONE as f64) * 100.0;
             let mv = b
                 .spot_move_bps
                 .map(|m| format!(", move {:+.2}%", m as f64 / 100.0))
                 .unwrap_or_default();
             format!(
-                "Polymarket 5m {side} @ {avg_cents:.1}c ({}s left{mv})",
+                "Polymarket {tf} {side} @ {avg_cents:.1}c ({}s left{mv})",
                 b.secs_left
             )
         };
@@ -986,7 +1290,7 @@ impl Ledger {
             })
             .collect();
         open.extend(s.bonds_open.iter().map(|b| {
-            json!({"strategy":"bond","asset":b.asset,"route":bond_route(b),"opened":b.opened,"matures":b.matures,"closed":Value::Null,"qty":b.qty,"cost":usd(b.cost),"fees":usd(b.fee),"reserve":0.0,"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(b.est_net()),"current_net":Value::Null,"current_return_pct":Value::Null,"settlement_source":Value::Null,"awaiting_settlement":now>=b.window_start+bonding::WINDOW_SECS,"won":Value::Null})
+            json!({"strategy":"bond","asset":b.asset,"route":bond_route(b),"opened":b.opened,"matures":b.matures,"closed":Value::Null,"qty":b.qty,"cost":usd(b.cost),"fees":usd(b.fee),"reserve":0.0,"payout":Value::Null,"net":Value::Null,"estimated_net":usdi(b.est_net()),"current_net":Value::Null,"current_return_pct":Value::Null,"settlement_source":Value::Null,"awaiting_settlement":now>=b.window_start+b.window_secs(),"won":Value::Null})
         }));
         let mut settled: Vec<Value> = s
             .settled
@@ -999,7 +1303,8 @@ impl Ledger {
             .collect();
         settled.extend(s.bonds_settled.iter().map(|st| {
             let b = &st.bond;
-            json!({"strategy":"bond","asset":b.asset,"route":bond_route(b),"opened":b.opened,"matures":b.matures,"closed":st.closed,"qty":b.qty,"cost":usd(b.cost),"fees":usd(b.fee),"reserve":0.0,"payout":usd(st.payout),"net":usdi(st.net()),"current_net":Value::Null,"settlement_source":"POLY_5M_BOND","return_pct":usdi(st.net())/usd(b.total())*100.0,"won":st.won()})
+            let src = if b.is_15m() { "POLY_15M_BOND" } else { "POLY_5M_BOND" };
+            json!({"strategy":"bond","asset":b.asset,"route":bond_route(b),"opened":b.opened,"matures":b.matures,"closed":st.closed,"qty":b.qty,"cost":usd(b.cost),"fees":usd(b.fee),"reserve":0.0,"payout":usd(st.payout),"net":usdi(st.net()),"current_net":Value::Null,"settlement_source":src,"return_pct":usdi(st.net())/usd(b.total())*100.0,"won":st.won()})
         }));
         settled.sort_by(|a, b| {
             b["closed"]
@@ -1038,6 +1343,16 @@ impl Ledger {
                 breakeven += 1
             }
         }
+        for sb in &s.bonds_settled {
+            let net = sb.net();
+            if net > 0 {
+                wins += 1
+            } else if net < 0 {
+                losses += 1
+            } else {
+                breakeven += 1
+            }
+        }
         let realized_by_source = |source: &str| -> f64 {
             usdi(
                 s.settled
@@ -1049,6 +1364,7 @@ impl Ledger {
                     .sum(),
             )
         };
+        let bond_settlement_profit = usdi(s.bonds_settled.iter().map(SettledBond::net).sum());
         let mut history = s
             .history
             .iter()
@@ -1061,7 +1377,32 @@ impl Ledger {
             history.insert(0, s.history[0]);
         }
         let sampled_at = crate::now();
-        json!({"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len(),"pending_count":s.open.iter().filter(|t|sampled_at>=t.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count(),"closed_count":s.settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT").count(),"take_profit_profit":realized_by_source("TAKE_PROFIT"),"settlement_profit":realized_by_source("VENUE_RESULTS"),"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"arb_enabled":!s.arb_disabled,"scanner_running":self.running,"run_secs":self.active_run_secs(sampled_at),"run_sampled_at":sampled_at,"total_opened":s.open.len()+s.settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
+        let (k_pct, p_pct) = s.venue_pcts();
+        let rebal_fees: u64 = s.rebalances.iter().map(|r| r.fee).sum();
+        let last_rebal = s.rebalances.last().map(|r| {
+            json!({
+                "time": r.time,
+                "from": if r.from_kalshi { "Kalshi" } else { "Polymarket" },
+                "to": if r.from_kalshi { "Polymarket" } else { "Kalshi" },
+                "amount": usd(r.amount),
+                "fee": usd(r.fee),
+                "rail": r.rail.as_str()
+            })
+        });
+        let rebalance = json!({
+            "enabled": s.rebalance_policy.enabled,
+            "threshold_pct": s.rebalance_policy.threshold_pct,
+            "rail": s.rebalance_policy.rail.as_str(),
+            "rail_label": s.rebalance_policy.rail.label(),
+            "active": s.needs_rebalance(),
+            "open_positions": s.open.len() + s.bonds_open.len(),
+            "kalshi_pct": k_pct,
+            "poly_pct": p_pct,
+            "count": s.rebalances.len(),
+            "total_fees": usd(rebal_fees),
+            "last": last_rebal
+        });
+        json!({"starting":usd(s.starting),"cash":usd(s.cash()),"kalshi_cash":usd(s.kalshi_cash),"poly_cash":usd(s.poly_cash),"locked":usd(s.locked()),"balance":usd(s.equity()),"profit":usd(s.equity())-usd(s.starting),"return_pct":percent(s.equity()),"open_count":s.open.len()+s.bonds_open.len(),"pending_count":s.open.iter().filter(|t|sampled_at>=t.matures).count()+s.bonds_open.iter().filter(|b|sampled_at>=b.matures).count(),"settled_count":s.settled.iter().filter(|t|t.source=="VENUE_RESULTS").count()+s.bonds_settled.len(),"closed_count":s.settled.len()+s.bonds_settled.len(),"take_profit_count":s.settled.iter().filter(|t|t.source=="TAKE_PROFIT"||t.source=="REBALANCE_EXIT").count(),"take_profit_profit":realized_by_source("TAKE_PROFIT")+realized_by_source("REBALANCE_EXIT"),"settlement_profit":realized_by_source("VENUE_RESULTS")+bond_settlement_profit,"take_profit_enabled":s.take_profit.enabled,"take_profit_pct":s.take_profit.bps as f64/100.0,"arb_enabled":!s.arb_disabled,"scanner_running":self.running,"run_secs":self.active_run_secs(sampled_at),"run_sampled_at":sampled_at,"rebalance":rebalance,"total_opened":s.open.len()+s.settled.len()+s.bonds_open.len()+s.bonds_settled.len(),"wins":wins,"losses":losses,"breakeven":breakeven,"trades":self.trade_rows(Some(100)),"history":history.iter().map(|(time,equity)|json!({"time":time,"balance":usd(*equity),"return_pct":percent(*equity)})).collect::<Vec<_>>(),"faulted":self.faulted,"legacy_present":self.legacy_present})
     }
     pub fn bonding_snapshot(&self) -> Value {
         let s = &self.state;
@@ -1083,14 +1424,16 @@ impl Ledger {
         let pending = s
             .bonds_open
             .iter()
-            .filter(|b| now >= b.window_start + bonding::WINDOW_SECS)
+            .filter(|b| now >= b.window_start + b.window_secs())
             .count();
         let mut rows: Vec<Value> = Vec::new();
         for b in s.bonds_open.iter().rev() {
             let avg_price = b.cost as f64 / (b.qty as f64 * ONE as f64);
+            let tf = b.timeframe_label();
             rows.push(json!({
                 "key": b.key,
-                "venue": "Polymarket US 5m",
+                "venue": format!("Polymarket US {tf}"),
+                "timeframe": tf,
                 "asset": b.asset,
                 "market_id": b.market_id,
                 "side": if b.side_yes { "YES" } else { "NO" },
@@ -1106,16 +1449,18 @@ impl Ledger {
                 "est_net": usdi(b.est_net()),
                 "net": Value::Null,
                 "closed": Value::Null,
-                "awaiting_settlement": now >= b.window_start + bonding::WINDOW_SECS,
+                "awaiting_settlement": now >= b.window_start + b.window_secs(),
                 "won": Value::Null,
             }));
         }
         for st in s.bonds_settled.iter().rev().take(20) {
             let b = &st.bond;
             let avg_price = b.cost as f64 / (b.qty as f64 * ONE as f64);
+            let tf = b.timeframe_label();
             rows.push(json!({
                 "key": b.key,
-                "venue": "Polymarket US 5m",
+                "venue": format!("Polymarket US {tf}"),
+                "timeframe": tf,
                 "asset": b.asset,
                 "market_id": b.market_id,
                 "side": if b.side_yes { "YES" } else { "NO" },
@@ -1476,6 +1821,86 @@ mod tests {
         let p = Ledger::load(&r, 99 * ONE, start + 400).unwrap();
         assert_eq!(p.cash_by_venue(), (50 * ONE, 50_490_000));
         assert_eq!(p.bonding_snapshot()["wins"].as_u64(), Some(1));
+        let snap = p.snapshot();
+        assert_eq!(snap["wins"].as_u64(), Some(1));
+        assert_eq!(snap["losses"].as_u64(), Some(0));
+        assert_eq!(snap["closed_count"].as_u64(), Some(1));
+        assert_eq!(snap["settled_count"].as_u64(), Some(1));
+        assert_eq!(snap["total_opened"].as_u64(), Some(1));
+        drop(p);
+        fs::remove_file(r.join(FILE)).unwrap();
+        fs::remove_dir(r).unwrap();
+    }
+    #[test]
+    fn fifteen_min_bond_blocked_when_arb_trade_is_open() {
+        let r = root();
+        let mut p = Ledger::load(&r, 100 * ONE, 1).unwrap();
+        let start = 0; // divisible by 900
+        assert!(open(&mut p, "BTC:0", "BTC", estimate()).unwrap());
+        assert!(p.has_open_arb_for_window("BTC", start));
+        assert!(!p.has_open_arb_for_window("ETH", start));
+        let btc_15m = Bond {
+            key: format!("P15M:BTC:{start}"),
+            venue: Venue::Poly,
+            asset: "BTC".into(),
+            market_id: "cpc-btc-updown-15m-test".into(),
+            side_yes: true,
+            opened: start + 870,
+            secs_left: 30,
+            window_start: start,
+            matures: start + bonding::WINDOW_SECS_15M + bonding::SETTLEMENT_DELAY,
+            qty: 5,
+            cost: 4_750_000,
+            fee: 10_000,
+            spot_move_bps: Some(35),
+            tier: 2,
+        };
+        // Blocked because BTC has an open 15m arb trade in the same window
+        assert!(p.open_bond(btc_15m.clone()).is_err());
+        // Allowed for ETH in the same 15m window since ETH has no open arb trade
+        let eth_15m = Bond {
+            key: format!("P15M:ETH:{start}"),
+            asset: "ETH".into(),
+            market_id: "cpc-eth-updown-15m-test".into(),
+            ..btc_15m
+        };
+        p.open_bond(eth_15m.clone()).unwrap();
+        let settled = p
+            .settle_bond(
+                &eth_15m.key,
+                start + bonding::WINDOW_SECS_15M + bonding::SETTLEMENT_DELAY + 5,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(settled.won());
+        assert_eq!(p.bonding_snapshot()["wins"].as_u64(), Some(1));
+        drop(p);
+        fs::remove_file(r.join(FILE)).unwrap();
+        fs::remove_dir(r).unwrap();
+    }
+    #[test]
+    fn auto_rebalance_triggers_at_70_30_with_realistic_usdc_fee_and_replays() {
+        let r = root();
+        // Start with $100 ($50 K / $50 PM) -> balanced (50/50)
+        let mut p = Ledger::load(&r, 100 * ONE, 1).unwrap();
+        assert!(!p.needs_rebalance());
+        // Simulate Kalshi winning a large arb settlement so Kalshi reaches >70% ($75 K / $25 PM)
+        p.state.kalshi_cash = 75 * ONE;
+        p.state.poly_cash = 25 * ONE;
+        assert!(p.needs_rebalance());
+        assert!(p.rebalance_ready());
+        // Execute USDC rebalance: transfers $25.00 from Kalshi -> Polymarket
+        // Fee = 0.05% of $25 ($0.0125 = 12_500 micro) + $0.10 gas (100_000 micro) = $0.1125 (112_500)
+        let rec = p.execute_rebalance(500).unwrap().unwrap();
+        assert!(rec.from_kalshi);
+        assert_eq!(rec.amount, 25 * ONE);
+        assert_eq!(rec.fee, 112_500);
+        assert_eq!(p.cash_by_venue(), (50 * ONE, 50 * ONE - 112_500));
+        assert!(!p.needs_rebalance());
+        // Verify ACH rail has $0 fee and Card rail has 2% fee
+        assert_eq!(RebalanceRail::Ach.fee_micro(25 * ONE, true), 0);
+        assert_eq!(RebalanceRail::Card.fee_micro(25 * ONE, true), 500_000);
         drop(p);
         fs::remove_file(r.join(FILE)).unwrap();
         fs::remove_dir(r).unwrap();

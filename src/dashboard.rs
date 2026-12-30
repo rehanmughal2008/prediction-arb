@@ -169,6 +169,25 @@ fn apply_action(
             "running":c.scanner_running,
             "message":if c.scanner_running {"Scanner started"} else {"Scanner paused (no scans or new entries)"}
         })
+    } else if path == "POST /api/rebalance HTTP/1.1" {
+        let value: Value = serde_json::from_str(body)?;
+        let mut policy = c.ledger.rebalance_policy();
+        if let Some(enabled) = value.get("enabled") {
+            policy.enabled = enabled.as_bool().context("enabled must be a boolean")?;
+        }
+        if let Some(t) = value.get("threshold_pct") {
+            policy.threshold_pct = t.as_u64().context("threshold_pct must be an integer")?;
+        }
+        if let Some(r) = value.get("rail") {
+            policy.rail = crate::paper::RebalanceRail::parse(
+                r.as_str().context("rail must be a string")?,
+            )?;
+        }
+        c.set_rebalance_policy(policy)?;
+        json!({
+            "ok":true,
+            "message":format!("Auto-rebalance {} ({}/{}% via {})", if policy.enabled {"enabled"} else {"disabled"}, policy.threshold_pct, 100 - policy.threshold_pct, policy.rail.label())
+        })
     } else {
         let value: Value = serde_json::from_str(body)?;
         ensure!(
@@ -345,7 +364,8 @@ fn serve(
             | "POST /api/take-profit HTTP/1.1"
             | "POST /api/bonding HTTP/1.1"
             | "POST /api/strategies HTTP/1.1"
-            | "POST /api/scanner HTTP/1.1" => {
+            | "POST /api/scanner HTTP/1.1"
+            | "POST /api/rebalance HTTP/1.1" => {
                 if !authorized_action(&head) {
                     ("403 Forbidden","application/json",json!({"ok":false,"message":"Only the local dashboard can change settings"}).to_string())
                 } else {

@@ -16,6 +16,7 @@ pub enum Candidate {
     Exit {
         trade: paper::Trade,
         policy: paper::TakeProfitPolicy,
+        rebalance_exit: bool,
         first_net: u64,
         initial_k: markets::ExitQuote,
         initial_p: markets::ExitQuote,
@@ -43,6 +44,25 @@ impl Candidate {
         Self::Exit {
             trade,
             policy,
+            rebalance_exit: false,
+            first_net: net,
+            initial_k: k,
+            initial_p: p,
+            observed: now(),
+            at: Instant::now(),
+        }
+    }
+    pub fn rebalance_exit(
+        trade: paper::Trade,
+        policy: paper::TakeProfitPolicy,
+        net: u64,
+        k: markets::ExitQuote,
+        p: markets::ExitQuote,
+    ) -> Self {
+        Self::Exit {
+            trade,
+            policy,
+            rebalance_exit: true,
             first_net: net,
             initial_k: k,
             initial_p: p,
@@ -276,6 +296,7 @@ fn check(
         } => {
             ensure!(auto_paper_enabled(), "automatic paper entry disabled");
             ensure!(g.ledger.arb_enabled(), "15m arbitrage strategy paused");
+            ensure!(!g.ledger.needs_rebalance(), "rebalance in progress; new entries paused");
             let approved_now = approved(&pair.kalshi, &pair.poly, &read_approvals())
                 .or_else(|| approved_by_template(&pair.kalshi, &pair.poly, &read_templates()));
             ensure!(
@@ -330,14 +351,19 @@ fn check(
         Candidate::Exit {
             trade,
             policy,
+            rebalance_exit,
             first_net,
             observed,
             ..
         } => {
-            ensure!(
-                g.ledger.take_profit_policy() == *policy,
-                "take-profit policy changed"
-            );
+            if *rebalance_exit {
+                ensure!(g.ledger.needs_rebalance(), "rebalance no longer needed");
+            } else {
+                ensure!(
+                    g.ledger.take_profit_policy() == *policy,
+                    "take-profit policy changed"
+                );
+            }
             ensure!(
                 g.ledger.open_trades().iter().any(|t| t.key == trade.key
                     && t.kalshi_id == trade.kalshi_id
@@ -357,8 +383,13 @@ fn check(
             event["estimate"] = exit_details(trade, ke, pe);
             let net = ke.net() + pe.net() - i128::from(trade.total());
             g.ledger.update_mark(trade.key.clone(), net);
+            let ok_profit = if *rebalance_exit {
+                net > 0
+            } else {
+                policy.meets(trade.total(), net)
+            };
             ensure!(
-                ke.net() >= 0 && pe.net() >= 0 && policy.meets(trade.total(), net),
+                ke.net() >= 0 && pe.net() >= 0 && ok_profit,
                 "take-profit threshold or venue proceeds rejected"
             );
             if stage == 1 {
@@ -367,8 +398,13 @@ fn check(
                     timing(k, p) && now() < trade.window_start + 900,
                     "exit quote or window became invalid"
                 );
-                g.ledger
-                    .take_profit_close(&trade.key, now(), *observed, *first_net, ke, pe)?;
+                if *rebalance_exit {
+                    g.ledger
+                        .rebalance_profit_close(&trade.key, now(), *observed, *first_net, ke, pe)?;
+                } else {
+                    g.ledger
+                        .take_profit_close(&trade.key, now(), *observed, *first_net, ke, pe)?;
+                }
             }
         }
     }

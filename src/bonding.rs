@@ -3,6 +3,7 @@ use anyhow::{ensure, Result};
 use std::time::Duration;
 
 pub const WINDOW_SECS: u64 = 300;
+pub const WINDOW_SECS_15M: u64 = 900;
 pub const DEFAULT_WINDOW_SECS: u64 = 60;
 pub const DEFAULT_MAX_POLY_ALLOC_PCT: u64 = 25;
 pub const DEFAULT_MIN_MOVE_BPS: u64 = 8;
@@ -13,6 +14,18 @@ pub const EARLY_TIER_MAX_PRICE: u64 = 930_000;
 pub const SETTLEMENT_DELAY: u64 = 60;
 const MIN_NET: i128 = 10_000;
 const MIN_SECS_FLOOR: u64 = 5;
+
+pub fn supported_window_secs(duration: u64) -> bool {
+    duration == WINDOW_SECS || duration == WINDOW_SECS_15M
+}
+
+pub fn bond_window_secs(key: &str) -> u64 {
+    if key.starts_with("P15M:") {
+        WINDOW_SECS_15M
+    } else {
+        WINDOW_SECS
+    }
+}
 
 /// 2-Tier E per-asset Tier 1 (120s-61s) minimum spot move thresholds in bps.
 pub fn early_tier_min_move_bps(asset: markets::Asset) -> u64 {
@@ -148,6 +161,19 @@ pub struct Bond {
 }
 
 impl Bond {
+    pub fn window_secs(&self) -> u64 {
+        bond_window_secs(&self.key)
+    }
+    pub fn is_15m(&self) -> bool {
+        self.window_secs() == WINDOW_SECS_15M
+    }
+    pub fn timeframe_label(&self) -> &'static str {
+        if self.is_15m() {
+            "15m"
+        } else {
+            "5m"
+        }
+    }
     pub fn total(&self) -> u64 {
         self.cost + self.fee
     }
@@ -160,23 +186,22 @@ impl Bond {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.venue == Venue::Poly,
-            "bonding is restricted to Polymarket US 5-minute markets"
+            "bonding is restricted to Polymarket US 5-minute and 15-minute markets"
         );
+        let dur = self.window_secs();
+        let prefix = if dur == WINDOW_SECS_15M { "P15M" } else { "P5M" };
         ensure!(
             markets::Asset::from_name(&self.asset).is_some()
-                && self.key == format!("P5M:{}:{}", self.asset, self.window_start),
+                && self.key == format!("{prefix}:{}:{}", self.asset, self.window_start),
             "invalid bond key"
         );
         ensure!(markets::valid_id(&self.market_id), "invalid bond market id");
         ensure!(
-            self.window_start.is_multiple_of(WINDOW_SECS)
+            self.window_start.is_multiple_of(dur)
                 && self.window_start <= self.opened
-                && self.opened < self.window_start.saturating_add(WINDOW_SECS)
-                && self.matures
-                    == self
-                        .window_start
-                        .saturating_add(WINDOW_SECS + SETTLEMENT_DELAY),
-            "invalid 5-minute bond maturity"
+                && self.opened < self.window_start.saturating_add(dur)
+                && self.matures == self.window_start.saturating_add(dur + SETTLEMENT_DELAY),
+            "invalid bond maturity"
         );
         ensure!(
             (1..=1000).contains(&self.qty)
@@ -209,7 +234,12 @@ impl SettledBond {
 }
 
 pub fn bond_key(market: &Market) -> String {
-    format!("P5M:{}:{}", market.asset.name(), market.window_start)
+    let prefix = if market.window_end.saturating_sub(market.window_start) == WINDOW_SECS_15M {
+        "P15M"
+    } else {
+        "P5M"
+    };
+    format!("{prefix}:{}:{}", market.asset.name(), market.window_start)
 }
 
 pub fn spot_move_bps(market: &Market, spot_usd: Option<f64>) -> Option<i64> {
@@ -251,9 +281,8 @@ pub fn evaluate_candidate(
     if !policy.enabled {
         return Err("BOND_DISABLED");
     }
-    if market.venue != Venue::Poly
-        || market.window_end.saturating_sub(market.window_start) != WINDOW_SECS
-    {
+    let duration = market.window_end.saturating_sub(market.window_start);
+    if market.venue != Venue::Poly || !supported_window_secs(duration) {
         return Err("INVALID_MARKET");
     }
     if book.received.elapsed() > Duration::from_secs(2) {
@@ -326,7 +355,7 @@ pub fn evaluate_candidate(
                 opened: now,
                 secs_left,
                 window_start: market.window_start,
-                matures: market.window_start + WINDOW_SECS + SETTLEMENT_DELAY,
+                matures: market.window_start + duration + SETTLEMENT_DELAY,
                 qty,
                 cost,
                 fee,
@@ -413,7 +442,7 @@ mod tests {
         assert_eq!(cand.spot_move_bps, Some(35));
         assert!(cand.est_net() >= MIN_NET);
 
-        // Rejects Kalshi and 15m markets
+        // Rejects Kalshi and unsupported durations (e.g. 1h), while accepting Polymarket 15m
         let mut kalshi = m.clone();
         kalshi.venue = Venue::Kalshi;
         assert!(find_candidate(
@@ -426,10 +455,29 @@ mod tests {
             Some(100_350.0)
         )
         .is_none());
+        let start_15m = 1_798_581_600; // divisible by 900
         let mut m15 = m.clone();
-        m15.window_end = start + 900;
+        m15.id = "cpc-btc-updown-15m-test".into();
+        m15.window_start = start_15m;
+        m15.window_end = start_15m + WINDOW_SECS_15M;
+        let cand15 = find_candidate(
+            &m15,
+            &b,
+            50 * ONE,
+            0,
+            policy,
+            start_15m + 870,
+            Some(100_350.0),
+        )
+        .unwrap();
+        assert!(cand15.is_15m());
+        assert_eq!(cand15.key, format!("P15M:BTC:{start_15m}"));
+        assert_eq!(cand15.matures, start_15m + WINDOW_SECS_15M + SETTLEMENT_DELAY);
+        assert!(cand15.validate().is_ok());
+        let mut m60 = m.clone();
+        m60.window_end = start + 3600;
         assert!(
-            find_candidate(&m15, &b, 50 * ONE, 0, policy, start + 870, Some(100_350.0)).is_none()
+            find_candidate(&m60, &b, 50 * ONE, 0, policy, start + 3570, Some(100_350.0)).is_none()
         );
     }
 

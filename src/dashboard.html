@@ -318,8 +318,9 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
           <span class="small" id="poly-pct">-</span>
         </div>
         <div class="metric-cell">
-          <div class="label">Locked</div>
-          <strong id="paper-locked">-</strong>
+          <div class="label">Open P&amp;L</div>
+          <strong id="paper-open-pnl">$0.00</strong>
+          <span class="small" id="paper-open-pnl-sub">No open trades</span>
         </div>
         <div class="metric-cell">
           <div class="label">Awaiting results</div>
@@ -360,13 +361,21 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
           </div>
           <div class="strategy-row">
             <div class="strategy-info">
-              <span class="strategy-name">5m Bonding</span>
+              <span class="strategy-name">5m / 15m Bonding</span>
               <span id="strat-bond-state" class="small">Running</span>
             </div>
             <button type="button" id="strat-bond-btn" class="strategy-btn secondary">Stop</button>
           </div>
         </div>
         <p id="strategy-message" class="small" role="status"></p>
+        <div class="controls" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+          <label class="check-field"><input id="rebal-enabled" type="checkbox" checked> Auto-rebalance</label>
+          <label class="small">Split %<input id="rebal-threshold" class="bond-input-narrow" type="number" min="55" max="95" step="1" value="70"></label>
+          <label class="small">Rail<select id="rebal-rail"><option value="usdc">USDC (0.05% + $0.10)</option><option value="ach">ACH ($0)</option><option value="card">Card (2.00%)</option></select></label>
+          <button type="button" id="rebal-save" class="secondary">Save</button>
+        </div>
+        <p id="rebal-status" class="small">50% K / 50% PM · 0 rebalances</p>
+        <p id="rebal-message" class="small status-msg" role="status"></p>
       </section>
 
       <section class="panel">
@@ -450,7 +459,7 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
             <fieldset class="paper-filter-group">
               <legend>Strategy</legend>
               <label class="paper-filter-option"><input type="checkbox" data-paper-filter="arb">Arbitrage <span class="filter-count" id="filter-arb-count">0</span></label>
-              <label class="paper-filter-option"><input type="checkbox" data-paper-filter="bond">5m Bonding <span class="filter-count" id="filter-bond-count">0</span></label>
+              <label class="paper-filter-option"><input type="checkbox" data-paper-filter="bond">Bonding <span class="filter-count" id="filter-bond-count">0</span></label>
             </fieldset>
             <button type="button" class="paper-filter-clear" id="paper-filter-clear" disabled>Clear filters</button>
           </div>
@@ -531,7 +540,7 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
 
       <section class="panel">
         <div class="section-head">
-          <h2>Polymarket 5m bonding</h2>
+          <h2>Polymarket 5m &amp; 15m bonding</h2>
           <span class="section-status" id="bond-status">Paper only · Main PM cash</span>
         </div>
 
@@ -547,7 +556,7 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
           <span id="bond-message" class="small status-msg" role="status"></span>
         </div>
 
-        <p class="helper-copy">Uses main Polymarket cash (up to cap) on 5m crypto markets in the final window, stopping 5s before expiry.</p>
+        <p class="helper-copy">Uses main Polymarket cash (up to cap) on 5m &amp; 15m crypto markets in the final window (stopping 5s before expiry). 15m bonds only enter when no 15m arb trade is open for that asset/window.</p>
 
         <div class="metric-grid paper-grid">
           <div class="metric-cell">
@@ -816,7 +825,28 @@ function renderPaper(p){
   renderElapsed(p);
   if(!p)return;
   if(!tpEditing){$('tp-enabled').checked=p.take_profit_enabled===true;$('tp-percent').value=p.take_profit_pct??3}
-  $('paper-balance').textContent=usdPrecise(p.balance);$('paper-cash').textContent=usdPrecise(p.cash);$('paper-locked').textContent=usdPrecise(p.locked);
+  $('paper-balance').textContent=usdPrecise(p.balance);$('paper-cash').textContent=usdPrecise(p.cash);
+  const openRows=(p.trades||[]).filter(t=>t.closed==null);
+  const markedOpen=openRows.filter(t=>Number.isFinite(t.current_net));
+  const bondOpen=openRows.filter(t=>t.strategy==='bond'&&Number.isFinite(t.estimated_net));
+  const pnlEl=$('paper-open-pnl'),pnlSub=$('paper-open-pnl-sub');
+  if(!openRows.length){
+    pnlEl.textContent='$0.00';pnlEl.className='';pnlSub.textContent='No open trades';
+  }else if(markedOpen.length){
+    const liveNet=markedOpen.reduce((s,t)=>s+t.current_net,0);
+    const markedCost=markedOpen.reduce((s,t)=>s+(t.cost||0)+(t.fees||0)+(t.reserve||0),0);
+    const livePct=markedCost>0?(liveNet/markedCost)*100:NaN;
+    pnlEl.textContent=(liveNet>0?'+':'')+usdPrecise(liveNet);
+    pnlEl.className=liveNet>0?'positive':liveNet<0?'negative':'';
+    pnlSub.textContent=(Number.isFinite(livePct)?pct(livePct)+' · ':'')+'Locked '+usd(p.locked);
+  }else if(bondOpen.length){
+    const estNet=bondOpen.reduce((s,t)=>s+t.estimated_net,0);
+    pnlEl.textContent=(estNet>0?'+':'')+usdPrecise(estNet);
+    pnlEl.className=estNet>0?'positive':estNet<0?'negative':'';
+    pnlSub.textContent='Est. bond · Locked '+usd(p.locked);
+  }else{
+    pnlEl.textContent='—';pnlEl.className='';pnlSub.textContent='Mark pending · Locked '+usd(p.locked);
+  }
   $('kalshi-cash').textContent=usdPrecise(p.kalshi_cash);$('poly-cash').textContent=usdPrecise(p.poly_cash);
   const halfStart=p.starting>0?p.starting/2:0;
   const kPct=halfStart>0?((p.kalshi_cash-halfStart)/halfStart)*100:NaN;
@@ -831,11 +861,14 @@ function renderPaper(p){
   $('scanner-state').className='small'+(scanOn?' positive':'');
   $('scanner-btn').textContent=scanOn?'Stop':'Start';
   $('scanner-btn').className='strategy-btn'+(scanOn?' danger':'');
-  $('paper-count').textContent=p.open_count+' / '+(p.closed_count??p.settled_count);$('paper-status').textContent=p.faulted?'Ledger unavailable':(!scanOn?'Scanner paused':(arbOn?'15m Arb running':'15m Arb paused'));
-  $('strat-arb-state').textContent=arbOn?'Running':'Paused';
-  $('strat-arb-state').className='small'+(arbOn?' positive':'');
+  const rb=p.rebalance||{};
+  const rebalActive=!!rb.active;
+  $('paper-count').textContent=p.open_count+' / '+(p.closed_count??p.settled_count);$('paper-status').textContent=p.faulted?'Ledger unavailable':(!scanOn?'Scanner paused':(rebalActive?'Rebalancing — entries paused':(arbOn?'15m Arb running':'15m Arb paused')));
+  $('strat-arb-state').textContent=rebalActive?'Rebalancing':(arbOn?'Running':'Paused');
+  $('strat-arb-state').className='small'+(rebalActive?' warn':(arbOn?' positive':''));
   $('strat-arb-btn').textContent=arbOn?'Stop':'Start';
   $('strat-arb-btn').className='strategy-btn'+(arbOn?' secondary':'');
+  renderRebalance(rb);
   const wins=p.wins||0,losses=p.losses||0,decided=wins+losses+(p.breakeven||0),opened=p.total_opened||(p.open_count+(p.closed_count??p.settled_count));
   $('paper-exit-count').textContent=(p.take_profit_count||0)+' / '+(p.settled_count||0);
   $('paper-exit-profit').textContent='Net: '+usdPrecise(p.take_profit_profit)+' / '+usdPrecise(p.settlement_profit);
@@ -1024,7 +1057,7 @@ function renderBonding(b,rev){
   const p=b.policy||{};
   const earlyOn=p.early_tier_enabled!==false;
   const bondOn=!!p.enabled;
-  $('bond-status').textContent=bondOn?(earlyOn?'Active · 2-Tier E (120s+60s)':'Active · 1-Tier ('+(p.window_secs??60)+'s)'):'Paused · Polymarket 5m';
+  $('bond-status').textContent=bondOn?(earlyOn?'Active · 5m & 15m · 2-Tier E (120s+60s)':'Active · 5m & 15m · 1-Tier ('+(p.window_secs??60)+'s)'):'Paused · Polymarket 5m & 15m';
   $('strat-bond-state').textContent=bondOn?'Running':'Paused';
   $('strat-bond-state').className='small'+(bondOn?' positive':'');
   $('strat-bond-btn').textContent=bondOn?'Stop':'Start';
@@ -1049,6 +1082,33 @@ function renderBonding(b,rev){
   renderWL('bond-wl',b.wins||0,b.losses||0);
   $('bond-wr').textContent='Win rate: '+(b.win_rate==null?'—':b.win_rate.toFixed(1)+'%');
 }
+let rebalEditing=false;
+function renderRebalance(rb){
+  if(!rb)return;
+  if(!rebalEditing){
+    $('rebal-enabled').checked=rb.enabled!==false;
+    $('rebal-threshold').value=rb.threshold_pct??70;
+    $('rebal-rail').value=rb.rail||'usdc';
+  }
+  const kp=Number.isFinite(rb.kalshi_pct)?rb.kalshi_pct.toFixed(0):'50';
+  const pp=Number.isFinite(rb.poly_pct)?rb.poly_pct.toFixed(0):'50';
+  const cnt=rb.count||0;
+  const fees=usdPrecise(rb.total_fees||0);
+  if(rb.active){
+    const open=rb.open_positions||0;
+    $('rebal-status').textContent='Rebalancing ('+kp+'% K / '+pp+'% PM) · '+(open>0?'waiting on '+open+' open':'ready');
+    $('rebal-status').className='small warn';
+  }else{
+    $('rebal-status').textContent=kp+'% K / '+pp+'% PM · '+cnt+' rebalance'+(cnt===1?'':'s')+' ('+fees+' fees)';
+    $('rebal-status').className='small';
+  }
+}
+['rebal-enabled','rebal-threshold','rebal-rail'].forEach(id=>{$(id).addEventListener('input',()=>rebalEditing=true);$(id).addEventListener('change',()=>rebalEditing=true);});
+$('rebal-save').onclick=async()=>{
+  const b=$('rebal-save');b.disabled=true;
+  try{const r=await fetch('/api/rebalance',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('rebal-enabled').checked,threshold_pct:Number($('rebal-threshold').value),rail:$('rebal-rail').value})});const x=await r.json();$('rebal-message').textContent=x.message;if(x.ok){rebalEditing=false;lastRevision=null;await update()}}
+  catch(e){$('rebal-message').textContent='Could not save rebalance settings: '+e.message}finally{b.disabled=false}
+};
 ['bond-enabled','bond-early-tier','bond-window','bond-min','bond-max','bond-move','bond-stake'].forEach(id=>$(id).addEventListener('input',()=>bondEditing=true));
 ['bond-enabled','bond-early-tier'].forEach(id=>$(id).addEventListener('change',()=>bondEditing=true));
 $('bond-save').onclick=async()=>{

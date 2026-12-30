@@ -104,6 +104,12 @@ impl Controls {
         self.revision = next;
         Ok(())
     }
+    pub fn set_rebalance_policy(&mut self, policy: crate::paper::RebalancePolicy) -> Result<()> {
+        let next = self.revision.checked_add(1).context("revision overflow")?;
+        self.ledger.set_rebalance_policy(policy)?;
+        self.revision = next;
+        Ok(())
+    }
     pub fn archive_history(&mut self) -> Result<(usize, Option<String>)> {
         let next = self.revision.checked_add(1).context("revision overflow")?;
         let _io = RESEARCH_IO
