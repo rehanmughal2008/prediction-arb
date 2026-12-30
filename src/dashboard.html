@@ -5,15 +5,15 @@
 .price-graphs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin-top:15px}.price-graphs>div{min-width:0;background:#151e29;border:1px solid #2a3849;border-radius:8px;padding:12px}.price-graphs h3{font-size:14px;margin:0 0 5px;font-weight:600}.price-graphs canvas{height:235px}.price-graphs .legend{margin-top:3px}.price-meta{margin:4px 0 0;min-height:18px}.table-filter{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.table-filter select{padding:7px 10px}.table-count{margin:7px 0 10px}@media(max-width:850px){.price-graphs{grid-template-columns:1fr}}
 </style></head><body><main><header><div><h1>Prediction Arb</h1><div class="tag">BTC | ETH | 15-minute only</div><p>Kalshi × Polymarket US · Fee-adjusted research</p></div><div class="tag">PAPER TRADING | NO LIVE TRADING</div></header>
 <div class="grid"><div class="panel"><div class="label">Starting simulation balance</div><strong id="budget">—</strong><span class="small">Not a wallet balance</span></div><div class="panel"><div class="label">Latest reviewed cross-venue estimate</div><strong id="net">—</strong><span class="small">Not realized profit</span></div><div class="panel"><div class="label">Reviewed positive estimates</div><strong id="signals">0</strong><span class="small">Last 1,000 rows</span></div><div class="panel"><div class="label">Forward rechecks</div><strong id="forward">0 / 0</strong><span class="small">Survived / tested, model only</span></div><div class="panel"><div class="label">Latest scan duration</div><strong id="latency">—</strong><span class="small" id="status">Connecting</span></div></div>
-<section class="panel"><h2>Simulation controls</h2><div class="controls"><label>Starting USD budget<br><input id="amount" type="number" min="1" max="100000" step=".01"></label><button id="apply">Start new simulation</button><button class="danger" id="clear">Archive research CSVs</button></div><p id="message"></p><div class="small" id="sources">Awaiting market catalog</div><div id="bookhealth" class="small"></div><p id="crosshealth" class="small"></p></section>
-<section class="panel"><h2>Scan reliability and paper valuation</h2><p id="telemetry-sample" class="small">Waiting for scan telemetry</p><div class="paper-graphs"><div><h3>Usable books by venue</h3><div id="telemetry-venues"></div><h3>Rejection counts</h3><div id="telemetry-reasons"></div></div><div><h3>Usable books by contract phase</h3><div id="telemetry-phases"></div></div></div><p id="telemetry-valuation" class="small"></p><p class="small">Availability measures sampled books, not continuous exchange uptime; missing marks are excluded from recent drawdown. Kalshi exchange quote age may be unknown.</p></section>
-<section class="panel"><div class="paper-heading"><h2>Exchange YES / NO price history</h2><label class="small">Asset <select id="price-asset"><option value="BTC">BTC</option><option value="ETH">ETH</option></select></label></div>
+<section class="panel"><h2>Simulation controls</h2><div class="controls"><label>Starting USD budget<br><input id="amount" type="number" min="1" max="100000" step=".01"></label><button id="apply">Start new simulation</button><button class="danger" id="clear">Archive research CSVs</button></div><p id="message"></p><div class="small" id="sources">Awaiting market catalog</div><div id="bookhealth" class="small"></div><p id="crosshealth" class="small"></p><p id="priority-status" class="small">Awaiting opportunity</p></section>
+<section class="panel"><h2>Scan reliability and paper valuation</h2><p id="telemetry-sample" class="small">Waiting for scan telemetry</p><div class="paper-graphs"><div><h3>Usable books by venue</h3><div id="telemetry-venues"></div><h3>Rejection counts</h3><div id="telemetry-reasons"></div></div><div><h3>Usable books by contract phase</h3><div id="telemetry-phases"></div></div></div><p id="telemetry-valuation" class="small"></p><h3>Priority verification (recent scans)</h3><div id="priority-counts" class="small"></div><p class="small">Availability measures sampled books, not continuous exchange uptime; missing marks are excluded from recent drawdown. Kalshi exchange quote age may be unknown.</p></section>
+<section class="panel"><div class="paper-heading"><h2>Exchange YES / NO price history — past hour</h2><label class="small">Asset <select id="price-asset"><option value="BTC">BTC</option><option value="ETH">ETH</option></select></label></div>
 <div class="price-graphs">
 <div><h3>Kalshi</h3><p id="kalshi-price-meta" class="small price-meta">Waiting for price history</p><canvas id="kalshi-price-chart" width="650" height="240" aria-label="Kalshi historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79d7bd"></i>YES ask</span><span><i class="dot" style="background:#f2a3a4"></i>NO ask</span></div></div>
 <div><h3>Polymarket US</h3><p id="poly-price-meta" class="small price-meta">Waiting for price history</p><canvas id="poly-price-chart" width="650" height="240" aria-label="Polymarket US historical YES and NO ask prices"></canvas><div class="legend"><span><i class="dot" style="background:#79b6ff"></i>YES ask</span><span><i class="dot" style="background:#f5cb82"></i>NO ask</span></div></div>
-</div><p class="small">Both charts share the same time and price scales. Top-of-book asks only; lines break at market rollover and gaps in observations. Data logged to <code>btc-eth-15m-prices.csv</code>.</p></section>
+</div><p class="small">Both charts show the same rolling 60-minute window and price scale. Only recorded observations are plotted. Top-of-book asks only; lines break at market rollover and gaps in observations. Data logged to <code>btc-eth-15m-prices.csv</code>.</p></section>
 <section class="panel"><div class="paper-heading"><h2>Paper portfolio</h2><span class="tag" id="paper-status">Simulation only</span></div>
-<div class="controls"><label class="small"><input id="tp-enabled" type="checkbox" style="width:auto"> Automatic take-profit</label><label class="small">Net return target (%)<br><input id="tp-percent" type="number" min="0.01" max="100" step="0.01" value="3"></label><button id="tp-save">Save exit settings</button><span id="tp-message" class="small" role="status"></span></div><p class="small">Take-profit requires two fresh qualifying scans, adequate liquidity on both legs, and net return after modeled exit and entry costs plus reserve. No partial exits.</p>
+<div class="controls"><label class="small"><input id="tp-enabled" type="checkbox" style="width:auto"> Automatic take-profit</label><label class="small">Net return target (%)<br><input id="tp-percent" type="number" min="0.01" max="100" step="0.01" value="3"></label><button id="tp-save">Save exit settings</button><span id="tp-message" class="small" role="status"></span></div><p class="small">Take-profit requires discovery plus fresh rechecks at +1s and +2s, adequate liquidity on both legs, and net return after modeled exit and entry costs plus reserve. No partial exits.</p>
 <p class="small">Reviewed pairs only. Paper fills require at least $0.02 estimated net after modeled fees and reserve. One entry per asset and 15-minute window.</p>
 <div class="grid paper-grid">
 <div class="panel"><div class="label">Current balance (book value)</div><strong id="paper-balance">-</strong></div>
@@ -38,8 +38,8 @@ function el(tag,text){const n=document.createElement(tag);n.textContent=text;ret
 function chart(rows){const c=$('chart'),ctx=c.getContext('2d'),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);ctx.font='13px system-ui';ctx.fillStyle='#9daebf';const r=(rows||[]).slice(-200);if(!r.length){ctx.fillText('No estimates yet.',22,32);return}const lo=Math.min(0,...r.map(x=>x.net)),hi=Math.max(0,...r.map(x=>x.net)),span=Math.max(.02,hi-lo),Y=n=>h-25-(n-lo)/span*(h-48);ctx.strokeStyle='#33475b';ctx.beginPath();ctx.moveTo(70,Y(0));ctx.lineTo(w-12,Y(0));ctx.stroke();ctx.fillText('$0',10,Y(0)-3);ctx.fillText(usd(hi),10,14);ctx.fillText(usd(lo),10,h-6);ctx.strokeStyle='#79d7bd';ctx.lineWidth=2;ctx.beginPath();r.forEach((x,i)=>{let px=70+i/Math.max(1,r.length-1)*(w-85),py=Y(x.net);i?ctx.lineTo(px,py):ctx.moveTo(px,py)});ctx.stroke();ctx.fillStyle='#79d7bd';ctx.beginPath();ctx.arc(70+(r.length-1)/Math.max(1,r.length-1)*(w-85),Y(r.at(-1).net),4,0,Math.PI*2);ctx.fill()}
 function priceChart(prices){
   const asset=$('price-asset').value;
-  const rows=(prices||[]).filter(p=>p.asset===asset&&Number.isFinite(p.time)).sort((a,b)=>a.time-b.time);
-  const loT=rows.length?rows[0].time:null,hiT=rows.length?Math.max(loT+1,rows.at(-1).time):null;
+  const hiT=Math.floor(Date.now()/1000),loT=hiT-3600;
+  const rows=(prices||[]).filter(p=>p.asset===asset&&Number.isFinite(p.time)&&p.time>=loT&&p.time<=hiT).sort((a,b)=>a.time-b.time);
   drawVenuePrices('kalshi-price-chart','kalshi-price-meta',rows,'Kalshi',asset,loT,hiT,['#79d7bd','#f2a3a4']);
   drawVenuePrices('poly-price-chart','poly-price-meta',rows,'Polymarket US',asset,loT,hiT,['#79b6ff','#f5cb82']);
 }
@@ -47,13 +47,16 @@ function drawVenuePrices(id,metaId,rows,venue,asset,loT,hiT,colors){
   const c=$(id),ctx=c.getContext('2d'),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);
   ctx.font='12px system-ui';ctx.fillStyle='#a3b3c6';ctx.textAlign='left';
   const pts=rows.filter(r=>r.venue===venue);
-  $(metaId).textContent=pts.length?pts.length+' observations | Last: '+new Date(pts.at(-1).time*1000).toLocaleString():'No '+asset+' observations';
+  $(metaId).textContent=pts.length?pts.length+' observations | Last: '+new Date(pts.at(-1).time*1000).toLocaleString():'No '+asset+' observations in the past hour';
   const X=t=>65+(t-loT)/(hiT-loT)*(w-80),Y=v=>h-30-v*(h-50);
   for(let i=0;i<=4;i++){const v=i*0.25,y=Y(v);ctx.strokeStyle='#33475b';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(65,y);ctx.lineTo(w-15,y);ctx.stroke();ctx.fillText('$'+v.toFixed(2),10,y+4)}
-  if(loT!==null){
-    ctx.fillText(new Date(loT*1000).toLocaleTimeString(),65,h-8);
-    ctx.textAlign='right';ctx.fillText(new Date(hiT*1000).toLocaleTimeString(),w-15,h-8);ctx.textAlign='left';
+  for(let i=0;i<=4;i++){
+    const t=loT+i*900,x=X(t);
+    ctx.strokeStyle='#33475b';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x,20);ctx.lineTo(x,h-30);ctx.stroke();
+    ctx.textAlign=i===0?'left':i===4?'right':'center';
+    ctx.fillText(new Date(t*1000).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}),x,h-8);
   }
+  ctx.textAlign='left';
   if(!pts.length){ctx.fillText('No '+asset+' price history for '+venue+'.',75,38);return}
   ['yes','no'].forEach((side,j)=>{
     ctx.strokeStyle=colors[j];ctx.lineWidth=2;ctx.beginPath();
@@ -138,6 +141,7 @@ function renderResearchRows(rows){
 }
 function renderTelemetry(t){
   t=t||{};const rows=(id,list)=>{$(id).replaceChildren();(list||[]).forEach(r=>$(id).append(el("p",r.name.replaceAll("_"," ").replace(" | "," — ")+": "+r.usable+"/"+r.total+" ("+r.pct.toFixed(1)+"%)")));if(!list?.length)$(id).append(el("p","No observations yet"))};
+  const stages=Object.entries(t.priority||{});$("priority-counts").replaceChildren(...(stages.length?stages.map(([name,count])=>el("p",name.replaceAll("_"," ")+": "+count)):[el("p","No priority candidates yet")]));
   $("telemetry-sample").textContent=(t.scans||0)+" recent scans (up to 240; local telemetry)";
   rows("telemetry-venues",t.venues); rows("telemetry-phases",t.phases);
   const reasons=Object.entries(t.reasons||{});$("telemetry-reasons").replaceChildren(...(reasons.length?reasons.map(([name,count])=>el("p",name.replaceAll("_"," ")+": "+count)):[el("p","No recorded rejections")]));
@@ -158,6 +162,7 @@ function render(s){
   $('status').textContent=l.status||'Waiting';
   $('sources').textContent='Kalshi: '+(l.kalshi||'waiting')+' | Polymarket US: '+(l.poly||'waiting')+' | Reviewed pairs: '+(l.reviewed_pairs||0)+' | '+s.interval+'s target interval';
   $('bookhealth').replaceChildren();(l.book_health||[]).forEach(h=>$('bookhealth').append(el('p',h)));
+  $('priority-status').textContent=l.priority_status||'Awaiting profitable opportunity';
   $('crosshealth').textContent=(l.candidate_count??0)+' same-window candidates | '+(l.cross_status||'Awaiting cross-exchange scan');
   const dirs=$('directions'),cross=Array.isArray(l.cross)?l.cross:(l.cross?[l.cross]:[]),df=JSON.stringify(cross);
   if(!held(dirs)&&dirs.dataset.fingerprint!==df){

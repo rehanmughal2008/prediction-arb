@@ -47,16 +47,24 @@ fn read_rows() -> Vec<Value> {
     }
     rows
 }
+const PRICE_HISTORY_SECS: u64 = 3600;
 fn read_prices() -> Vec<Value> {
     let Ok(data) = fs::read_to_string("btc-eth-15m-prices.csv") else {
         return vec![];
     };
-    let mut rows: Vec<Value> = data
-        .lines()
+    price_window(&data, crate::now())
+}
+fn price_window(data: &str, now: u64) -> Vec<Value> {
+    let cutoff = now.saturating_sub(PRICE_HISTORY_SECS);
+    data.lines()
         .skip(1)
         .filter_map(|line| {
             let v: Vec<_> = line.split(',').collect();
             if v.len() != 6 {
+                return None;
+            }
+            let time = v[0].parse::<u64>().ok()?;
+            if !(cutoff..=now).contains(&time) {
                 return None;
             }
             let yes = v[4].parse::<f64>().ok()?;
@@ -65,7 +73,7 @@ fn read_prices() -> Vec<Value> {
                 return None;
             }
             Some(json!({
-                "time": v[0].parse::<u64>().ok()?,
+                "time": time,
                 "asset": v[1],
                 "venue": v[2],
                 "market_id": v[3],
@@ -73,11 +81,7 @@ fn read_prices() -> Vec<Value> {
                 "no": no
             }))
         })
-        .collect();
-    if rows.len() > 1000 {
-        rows.drain(0..rows.len() - 1000);
-    }
-    rows
+        .collect()
 }
 fn forward_stats() -> Value {
     let data = fs::read_to_string("btc-eth-15m-forward.csv").unwrap_or_default();
@@ -278,6 +282,25 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn price_history_keeps_the_full_hour_across_both_assets_and_venues() {
+        let now = 10_000u64;
+        let mut csv = String::from("unix_time,asset,venue,market_id,yes_ask,no_ask\n");
+        csv.push_str("6399,BTC,Kalshi,old,0.4,0.6\n");
+        for time in (6400..=now).step_by(5) {
+            for asset in ["BTC", "ETH"] {
+                for venue in ["Kalshi", "Polymarket US"] {
+                    csv.push_str(&format!("{time},{asset},{venue},market,0.4,0.6\n"));
+                }
+            }
+        }
+        csv.push_str("10001,BTC,Kalshi,future,0.4,0.6\n");
+        let rows = price_window(&csv, now);
+        assert_eq!(rows.len(), 721 * 4);
+        assert_eq!(rows.first().unwrap()["time"], 6400);
+        assert_eq!(rows.last().unwrap()["time"], now);
+        assert!(rows.iter().all(|v| v["market_id"] == "market"));
+    }
     #[test]
     fn shows_per_contract_prices_and_total_costs() {
         let row = parse_row("1,Kalshi,BTC,2,0.008000,1.990000,1.998000,0.020000,0.020000,-0.038000,25,SAME_BOOK_DIAGNOSTIC,YES + NO").unwrap();

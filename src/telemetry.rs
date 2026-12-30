@@ -55,7 +55,7 @@ impl ScanAudit {
             done: false,
             value: json!({"schema":1,"kind":"scan",
             "scan_id":format!("{}-{}-{}",crate::now(),std::process::id(),NEXT_ID.fetch_add(1,Ordering::Relaxed)),
-            "started":crate::now(),"revision":revision,"books":[],"slots":[],"decisions":[],"marks":[],"forward":[]}),
+            "started":crate::now(),"revision":revision,"books":[],"slots":[],"decisions":[],"marks":[],"forward":[],"priority":[]}),
         }
     }
     pub fn push(&mut self, key: &str, value: Value) {
@@ -122,9 +122,17 @@ pub fn summarize(scans: &[Value], session: Option<u64>) -> Value {
     let mut by_phase: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut reasons: BTreeMap<String, u64> = BTreeMap::new();
     let mut liquidation = vec![];
+    let mut priority_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut peak: Option<f64> = None;
     let mut drawdown = 0.0f64;
     for scan in scans {
+        for p in scan["priority"].as_array().into_iter().flatten() {
+            if let (Some(action), Some(status)) = (p["action"].as_str(), p["status"].as_str()) {
+                *priority_counts
+                    .entry(format!("{action} {status}"))
+                    .or_default() += 1;
+            }
+        }
         for slot in scan["slots"].as_array().into_iter().flatten() {
             let v = slot["venue"].as_str().unwrap_or("unknown");
             let ok = slot["status"] == "USABLE";
@@ -159,7 +167,7 @@ pub fn summarize(scans: &[Value], session: Option<u64>) -> Value {
     let rates = |map: BTreeMap<String, (u64, u64)>| {
         map.into_iter().map(|(name,(total,usable))|json!({"name":name,"total":total,"usable":usable,"pct":100.0*usable as f64/total as f64})).collect::<Vec<_>>()
     };
-    json!({"scans":scans.len(),"venues":rates(venue),"phases":rates(by_phase),"reasons":reasons,"liquidation":liquidation,
+    json!({"scans":scans.len(),"venues":rates(venue),"phases":rates(by_phase),"reasons":reasons,"liquidation":liquidation,"priority":priority_counts,
           "drawdown_pct":if peak.is_some(){Some(drawdown)}else{None}})
 }
 pub fn recent_summary(session: Option<u64>) -> Value {

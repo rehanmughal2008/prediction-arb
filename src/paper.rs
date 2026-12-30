@@ -557,6 +557,9 @@ impl Ledger {
             .cloned()
             .collect()
     }
+    pub fn remove_mark(&mut self, key: &str) {
+        self.live_marks.remove(key);
+    }
     pub fn clear_marks(&mut self) {
         self.live_marks.clear();
     }

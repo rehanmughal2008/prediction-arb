@@ -2,6 +2,7 @@ mod controls;
 mod dashboard;
 mod markets;
 mod paper;
+mod priority;
 mod telemetry;
 use anyhow::{ensure, Context, Result};
 use markets::{Api, Book, Estimate, Market, Venue, ONE};
@@ -461,8 +462,7 @@ struct Scanner {
     catalog_at: Option<Instant>,
     catalog_status: (String, String),
     pending: Vec<Pending>,
-    entry_candidates: Vec<Pending>,
-    exit_candidates: std::collections::HashMap<String, (u64, u64)>,
+    priority: Vec<priority::Candidate>,
     consecutive_book_gaps: u64,
 }
 impl Scanner {
@@ -475,8 +475,7 @@ impl Scanner {
             catalog_at: None,
             catalog_status: ("Waiting".into(), "Waiting".into()),
             pending: vec![],
-            entry_candidates: vec![],
-            exit_candidates: std::collections::HashMap::new(),
+            priority: vec![],
             consecutive_book_gaps: 0,
         }
     }
@@ -554,9 +553,16 @@ impl Scanner {
         force: bool,
     ) -> Result<()> {
         let mut audit = telemetry::ScanAudit::new(revision);
-        let result = self
+        let mut result = self
             .scan_inner(api, control, revision, budget, live, force, &mut audit)
             .await;
+        if result.is_ok() && !force {
+            let candidates = std::mem::take(&mut self.priority);
+            result = priority::run(api, control, revision, live, candidates, &mut audit).await;
+        }
+        if let Ok(g) = controls::lock_revision(control, revision) {
+            audit_portfolio(&g.ledger, &mut audit);
+        }
         let status = if result.is_ok() { "COMPLETE" } else { "ERROR" };
         let error = result.as_ref().err().map(|e| format!("{e:#}"));
         audit.finish(status, error)?;
@@ -573,7 +579,7 @@ impl Scanner {
         audit: &mut telemetry::ScanAudit,
     ) -> Result<()> {
         let start = Instant::now();
-        let previous_exits = std::mem::take(&mut self.exit_candidates);
+        self.priority.clear();
         let t = now();
         let expired = self
             .kalshi
@@ -763,7 +769,6 @@ impl Scanner {
         } else {
             self.consecutive_book_gaps.saturating_add(1)
         };
-        let previous_entries = std::mem::take(&mut self.entry_candidates);
         // Reuse the exact same current snapshots for forward validation and both route directions.
         for pending in self.pending.drain(..) {
             let still_reviewed = self.pairs.iter().any(|p| {
@@ -890,26 +895,14 @@ impl Scanner {
                         && at.saturating_add(2) < t.window_start + 900
                         && timing(k, p)
                     {
-                        if let Some(first) =
-                            previous_exits.get(&t.key).copied().filter(|(first, net)| {
-                                *first < at
-                                    && at - *first <= 15
-                                    && policy.meets(t.total(), i128::from(*net))
-                            })
-                        {
-                            guard
-                                .ledger
-                                .take_profit_close(&t.key, at, first.0, first.1, k_exit, p_exit)?;
-                            audit.push("marks",json!({"trade_key":t.key,"asset":t.asset,"status":"TAKE_PROFIT_CLOSED","net_micro":current_net,"target_bps":policy.bps}));
-                            latest.push(format!(
-                                "{}: TAKE_PROFIT position closed, modeled net {} USD ({:.2}%)",
-                                t.asset,
-                                money(current_net),
-                                current_net as f64 / t.total() as f64 * 100.0
+                        if !force {
+                            self.priority.push(priority::Candidate::exit(
+                                t.clone(),
+                                policy,
+                                current_net as u64,
+                                k_exit,
+                                p_exit,
                             ));
-                        } else {
-                            self.exit_candidates
-                                .insert(t.key.clone(), (at, current_net as u64));
                         }
                     }
                 }
@@ -976,98 +969,31 @@ impl Scanner {
                                 observed: now(),
                             });
                         }
-                        // A paper fill requires two fresh observations of the same reviewed route
-                        // with the same quantity, not just a single transient profitable quote.
+                        // Only the priority sequence may commit a paper fill.
                         if pair.reviewed && auto_paper_enabled() && secs_left >= cutoff {
                             let key = format!("{}:{}", asset, pair.kalshi.window_start);
                             if guard.ledger.seen(&key) {
                                 decision = "ALREADY_TRADED_WINDOW";
-                            }
-                            if !guard.ledger.seen(&key) {
-                                let available = guard.ledger.cash_by_venue();
-                                if let Some(prior) = previous_entries.iter().find(|x| {
-                                    same_approved_pair(&x.pair, pair)
-                                        && now().saturating_sub(x.observed) <= 15
-                                }) {
-                                    decision = "CONFIRMATION_DEPTH_OR_FUNDS";
-                                    let (y, n, v1, v2) = sides(k, p, pair, prior.reverse);
-                                    let (cap1, cap2) = if prior.reverse {
-                                        (available.1, available.0)
-                                    } else {
-                                        available
-                                    };
-                                    if let Some(fill) = markets::estimate_exact_with_caps(
-                                        y,
-                                        n,
-                                        v1,
-                                        v2,
-                                        pair.kmult,
-                                        available.0 + available.1,
-                                        10_000,
-                                        prior.qty,
-                                        cap1,
-                                        cap2,
-                                    ) {
-                                        decision = if fill.net < 20_000 {
-                                            "CONFIRMATION_BELOW_THRESHOLD"
-                                        } else {
-                                            "CONFIRMATION_REJECTED"
-                                        };
-                                        let fill_reverse = prior.reverse;
-                                        let kalshi_side_yes = !fill_reverse;
-                                        let poly_side_yes = if pair.aligned {
-                                            fill_reverse
-                                        } else {
-                                            !fill_reverse
-                                        };
-                                        if fill.net >= 20_000
-                                            && pair.kalshi.window_end.saturating_sub(now())
-                                                >= cutoff
-                                            && pair.kalshi.active_at(now())
-                                            && pair.poly.active_at(now())
-                                            && timing(k, p)
-                                            && guard.ledger.open(
-                                                key.clone(),
-                                                asset.to_string(),
-                                                direction_label(pair, fill_reverse),
-                                                pair.kalshi.id.clone(),
-                                                pair.poly.id.clone(),
-                                                kalshi_side_yes,
-                                                poly_side_yes,
-                                                pair.kmult,
-                                                now(),
-                                                pair.kalshi.window_end,
-                                                fill,
-                                                fill_reverse,
-                                            )?
-                                        {
-                                            decision = "OPENED";
-                                            latest.push(format!("{asset}: reviewed paper position opened after second quote; estimated net {}",money(fill.net)));
-                                        }
-                                    }
+                            } else if force {
+                                decision = "RESEARCH_ONLY";
+                            } else if let Some((candidate, reverse)) = best_cross(paper_directions(
+                                k,
+                                p,
+                                pair,
+                                guard.ledger.cash_by_venue(),
+                            )) {
+                                if candidate.net >= 20_000 && timing(k, p) {
+                                    decision = "PRIORITY_QUEUED";
+                                    self.priority.push(priority::Candidate::entry(
+                                        pair.clone(),
+                                        reverse,
+                                        candidate,
+                                    ));
+                                } else {
+                                    decision = "ENTRY_BELOW_THRESHOLD_OR_STALE";
                                 }
-                                if !guard.ledger.seen(&key) {
-                                    if let Some((candidate, reverse)) = best_cross(
-                                        paper_directions(k, p, pair, guard.ledger.cash_by_venue()),
-                                    ) {
-                                        if candidate.net >= 20_000 {
-                                            if decision == "WAITING_OR_BELOW_THRESHOLD" {
-                                                decision = "AWAITING_SECOND_QUOTE";
-                                            }
-                                            self.entry_candidates.push(Pending {
-                                                pair: pair.clone(),
-                                                reverse,
-                                                qty: candidate.qty,
-                                                initial: candidate.net,
-                                                observed: now(),
-                                            });
-                                        } else if decision == "WAITING_OR_BELOW_THRESHOLD" {
-                                            decision = "ENTRY_BELOW_THRESHOLD";
-                                        }
-                                    } else if decision == "WAITING_OR_BELOW_THRESHOLD" {
-                                        decision = "ENTRY_DEPTH_OR_VENUE_FUNDS";
-                                    }
-                                }
+                            } else {
+                                decision = "ENTRY_DEPTH_OR_VENUE_FUNDS";
                             }
                         }
                         audit.push("decisions",json!({"asset":asset,"kalshi":pair.kalshi.id,"poly":pair.poly.id,"status":decision,
@@ -1122,30 +1048,6 @@ impl Scanner {
         } else {
             latest.join(" | ")
         };
-        let snap = guard.ledger.snapshot();
-        let open: Vec<_> = snap["trades"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|t| t["closed"].is_null())
-            .collect();
-        let all_marked = guard.ledger.open_trades().iter().all(|t| {
-            audit.value["marks"].as_array().is_some_and(|a| {
-                a.iter()
-                    .any(|m| m["trade_key"] == t.key && m["status"] == "MARKED")
-            })
-        }) && open.iter().all(|t| t["current_net"].as_f64().is_some());
-        let liquidation = if all_marked {
-            snap["balance"].as_f64().map(|v| {
-                v + open
-                    .iter()
-                    .filter_map(|t| t["current_net"].as_f64())
-                    .sum::<f64>()
-            })
-        } else {
-            None
-        };
-        audit.value["portfolio"] = json!({"session_started":snap["history"][0]["time"],"book_usd":snap["balance"],"cash_usd":snap["cash"],"realized_usd":snap["profit"],"open_count":snap["open_count"],"liquidation_usd":liquidation,"all_positions_marked":all_marked});
         audit.value["counts"] = json!({"estimates":found,"failed":failed,"reviewed_pairs":self.pairs.iter().filter(|p|p.reviewed).count()});
         let src = &self.catalog_status;
         set_live(
@@ -1162,6 +1064,32 @@ impl Scanner {
         );
         Ok(())
     }
+}
+fn audit_portfolio(ledger: &paper::Ledger, audit: &mut telemetry::ScanAudit) {
+    let snap = ledger.snapshot();
+    let open: Vec<_> = snap["trades"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["closed"].is_null())
+        .collect();
+    let all_marked = ledger.open_trades().iter().all(|t| {
+        audit.value["marks"].as_array().is_some_and(|a| {
+            a.iter()
+                .any(|m| m["trade_key"] == t.key && m["status"] == "MARKED")
+        })
+    }) && open.iter().all(|t| t["current_net"].as_f64().is_some());
+    let liquidation = if all_marked {
+        snap["balance"].as_f64().map(|v| {
+            v + open
+                .iter()
+                .filter_map(|t| t["current_net"].as_f64())
+                .sum::<f64>()
+        })
+    } else {
+        None
+    };
+    audit.value["portfolio"] = json!({"session_started":snap["history"][0]["time"],"book_usd":snap["balance"],"cash_usd":snap["cash"],"realized_usd":snap["profit"],"open_count":snap["open_count"],"liquidation_usd":liquidation,"all_positions_marked":all_marked});
 }
 async fn settle_batch(api: &Api, controls: &controls::Shared, cursor: &mut usize) -> Result<()> {
     let (revision, mut due) = {
