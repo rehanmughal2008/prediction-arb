@@ -13,7 +13,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 type Live = Arc<Mutex<Value>>;
-const SCAN_INTERVAL_SECS: u64 = 5;
+fn interval_secs(name: &str, default: u64, minimum: u64, maximum: u64) -> u64 {
+    env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(default)
+        .clamp(minimum, maximum)
+}
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -525,6 +531,8 @@ impl Scanner {
                 d["poly_template"] = json!(normalize_rule_template(&pair.poly));
                 if pair.reviewed {
                     d["status"] = json!("APPROVED");
+                } else {
+                    d["review_diagnostic"] = json!(template_review_diagnostic(pair, &templates));
                 }
             }
         }
@@ -907,6 +915,87 @@ impl Scanner {
         Ok(())
     }
 }
+async fn settle_batch(api: &Api, controls: &controls::Shared, cursor: &mut usize) -> Result<()> {
+    let (revision, mut due) = {
+        let c = controls.lock().unwrap();
+        (c.revision, c.ledger.open_due(now()))
+    };
+    if !due.is_empty() {
+        let n = due.len();
+        due.rotate_left(*cursor % n);
+        *cursor = (*cursor + 8) % n;
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for t in due.into_iter().take(8) {
+        let api = api.clone();
+        tasks.spawn(async move {
+            let (k, p) = tokio::join!(
+                api.settlement_diagnostic(Venue::Kalshi, &t.kalshi_id),
+                api.settlement_diagnostic(Venue::Poly, &t.poly_id)
+            );
+            (t, k, p)
+        });
+    }
+    while let Some(task) = tasks.join_next().await {
+        let (t, k, p) = task?;
+        match (k, p) {
+            (Ok(Some(k)), Ok(Some(p))) => {
+                let mut c = controls.lock().unwrap();
+                if c.revision == revision && c.ledger.open_trades().iter().any(|o| o.key == t.key) {
+                    c.ledger.settle_one(&t.key, now(), k, p)?;
+                }
+            }
+            (k, p) => eprintln!(
+                "Settlement pending {} / {} | Kalshi: {:?} | Polymarket: {:?}",
+                t.kalshi_id, t.poly_id, k, p
+            ),
+        }
+    }
+    Ok(())
+}
+fn template_review_diagnostic(pair: &Match, templates: &Value) -> String {
+    let kr = normalize_rule_template(&pair.kalshi);
+    let pr = normalize_rule_template(&pair.poly);
+    let Some(rows) = templates.as_array() else {
+        return "approval file is not an array".into();
+    };
+    let mut notes = vec![];
+    for row in rows.iter().filter(|r| {
+        r["schema_version"] == 3 && r["asset"].as_str() == Some(pair.kalshi.asset.name())
+    }) {
+        let diff = |actual: Option<&str>, expected: Option<&str>| match (actual, expected) {
+            (Some(a), Some(e)) if a == e => "exact".to_string(),
+            (Some(a), Some(e)) => {
+                let i = a.chars().zip(e.chars()).take_while(|(x, y)| x == y).count();
+                format!(
+                    "first difference at character {i}: actual {:?}; stored {:?}",
+                    a.chars()
+                        .skip(i.saturating_sub(12))
+                        .take(70)
+                        .collect::<String>(),
+                    e.chars()
+                        .skip(i.saturating_sub(12))
+                        .take(70)
+                        .collect::<String>()
+                )
+            }
+            _ => "missing normalized or stored rule".to_string(),
+        };
+        notes.push(format!(
+            "Kalshi {}; Polymarket {}; reviewed flag {:?}, alignment {:?}, fee multiplier {:?}",
+            diff(kr.as_deref(), row["kalshi_template"].as_str()),
+            diff(pr.as_deref(), row["poly_template"].as_str()),
+            row["reviewed_binary_payout"],
+            row["poly_long_matches_kalshi_yes"],
+            row["kalshi_fee_multiplier_milli"]
+        ));
+    }
+    if notes.is_empty() {
+        "no schema-3 template for asset".into()
+    } else {
+        notes.join(" | ")
+    }
+}
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -970,7 +1059,7 @@ async fn main() -> Result<()> {
             );
         }
         println!(
-            "{} unverified discovery candidates, {} reviewed pairs",
+            "{} discovery candidates, {} reviewed pairs",
             scanner.discovery.len(),
             scanner.pairs.iter().filter(|p| p.reviewed).count()
         );
@@ -980,7 +1069,22 @@ async fn main() -> Result<()> {
                 d["kalshi_title"], d["poly_title"], d["status"]
             );
         }
+        let templates = read_templates();
+        println!(
+            "Approval templates: {} | {} entries",
+            env::current_dir()?
+                .join("approved-templates.json")
+                .display(),
+            templates.as_array().map_or(0, |v| v.len())
+        );
         for pair in scanner.pairs.iter().take(8) {
+            if !pair.reviewed {
+                println!(
+                    "Review mismatch ({}): {}",
+                    pair.kalshi.asset.name(),
+                    template_review_diagnostic(pair, &templates)
+                );
+            }
             println!(
                 "Safe schema-3 templates ({}): Kalshi={:?} Polymarket={:?}",
                 pair.kalshi.asset.name(),
@@ -1042,8 +1146,9 @@ async fn main() -> Result<()> {
     let live = Arc::new(Mutex::new(
         json!({"status":if history{"History only"}else{"Connecting to public markets"}}),
     ));
+    let scan_secs = interval_secs("PRED_SCAN_SECS", 5, 3, 60);
     if gui {
-        dashboard::start(live.clone(), controls.clone(), 20_000, SCAN_INTERVAL_SECS)?;
+        dashboard::start(live.clone(), controls.clone(), 20_000, scan_secs)?;
     }
     if history {
         tokio::signal::ctrl_c().await?;
@@ -1053,41 +1158,34 @@ async fn main() -> Result<()> {
     let mut scanner = Scanner::new();
     let mut revision = 0;
     let mut settlement_cursor = 0usize;
-    let mut ticker = tokio::time::interval(Duration::from_secs(SCAN_INTERVAL_SECS));
+    let settlement_worker = if once {
+        None
+    } else {
+        let api = api.clone();
+        let controls = controls.clone();
+        Some(tokio::spawn(async move {
+            let mut cursor = 0;
+            let mut timer = tokio::time::interval(Duration::from_secs(interval_secs(
+                "PRED_SETTLEMENT_SECS",
+                30,
+                15,
+                300,
+            )));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                timer.tick().await;
+                if let Err(e) = settle_batch(&api, &controls, &mut cursor).await {
+                    eprintln!("Settlement batch error: {e:#}");
+                }
+            }
+        }))
+    };
+    let mut ticker = tokio::time::interval(Duration::from_secs(scan_secs));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {s=tokio::signal::ctrl_c()=>{s?;break;},_=ticker.tick()=>{}}
-        let (due_revision, mut due) = {
-            let c = controls.lock().unwrap();
-            (c.revision, c.ledger.open_due(now()))
-        };
-        // No assumed payout or timeout fallback. Unresolved positions keep their capital locked.
-        // Limit settlement latency: query a bounded batch concurrently, then scan fresh books.
-        let mut settlement_tasks = tokio::task::JoinSet::new();
-        if !due.is_empty() {
-            let n = due.len();
-            due.rotate_left(settlement_cursor % n);
-            settlement_cursor = (settlement_cursor + 8) % n;
-        }
-        for t in due.into_iter().take(8) {
-            let api = api.clone();
-            settlement_tasks.spawn(async move {
-                let (k, p) = tokio::join!(
-                    api.settled_yes(Venue::Kalshi, &t.kalshi_id),
-                    api.settled_yes(Venue::Poly, &t.poly_id)
-                );
-                (t, k, p)
-            });
-        }
-        while let Some(task) = settlement_tasks.join_next().await {
-            if let Ok((t, Some(k), Some(p))) = task {
-                let mut c = controls.lock().unwrap();
-                if c.revision == due_revision
-                    && c.ledger.open_trades().iter().any(|o| o.key == t.key)
-                {
-                    c.ledger.settle_one(&t.key, now(), k, p)?;
-                }
-            }
+        if once {
+            settle_batch(&api, &controls, &mut settlement_cursor).await?;
         }
         let (r, budget) = {
             let c = controls.lock().unwrap();
@@ -1113,6 +1211,9 @@ async fn main() -> Result<()> {
         if once {
             break;
         }
+    }
+    if let Some(worker) = settlement_worker {
+        worker.abort();
     }
     Ok(())
 }
@@ -1248,6 +1349,35 @@ mod tests {
             normalize_rule_template(&changed),
             normalize_rule_template(&next)
         );
+    }
+    #[test]
+    fn actual_eth_diagnostic_templates_match_shipped_review() {
+        let templates: Value =
+            serde_json::from_str(include_str!("../approved-templates.json")).unwrap();
+        let k = "If the simple average of the sixty seconds of CF Benchmarks' ETHUSDRTI before <END_ET> is at least the simple average of the sixty seconds of CF Benchmarks' ETHUSDRTI before <START_ET>, then the market resolves to Yes.\nNot all cryptocurrency price data is the same. While checking a source like Google or Coinbase may help guide your decision, the price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). At the last minute before expiration, 60 RTI prices are collected. The official and final value is the average of these prices, rounded to the nearest 2 decimal places.\nSeries: KXETH15M; UTC window: <WINDOW>; target (USD micro): <TARGET>";
+        let p = "This market will settle to Up if the Ethereum price at <END_ET> is greater than or equal to the price at <START_ET>. Otherwise, this market will settle to Down. Outcome sourced from CF Benchmarks' Ether-Dollar Real-Time Index (ETHUSD_RTI), available at https://www.cfbenchmarks.com/data/indices/ETHUSD_RTI. The price at the beginning and at the end of the time range is determined the same way: in the last minute before each of those two times, 60 RTI prices are collected. The official value for that time is the simple average of these prices, rounded to the nearest 2 decimal places. Please note that this market is about the price according to CF Benchmarks' ETHUSD_RTI, not according to other sources or spot markets.\nAsset: ETH; UTC window: <WINDOW>; target (USD micro): <TARGET>; index: ETHUSD_RTI; direction: ASSET_PRICE_DIRECTION_UNSPECIFIED; market type: ASSET_PRICE_MARKET_TYPE_UP_DOWN";
+        let start = utc_seconds("2026-12-30T01:30:00Z").unwrap();
+        let make = |venue, rule: &str| Market {
+            venue,
+            asset: markets::Asset::Eth,
+            id: "fixture".into(),
+            title: "ETH".into(),
+            window_start: start,
+            window_end: start + 900,
+            target: Some(100),
+            close: markets::utc_format(start + 900),
+            rules: rule
+                .replace("<END_ET>", "8:45 PM EST on Dec 29, 2026")
+                .replace("<START_ET>", "8:30 PM EST on December 29, 2026")
+                .replace("<WINDOW>", "2026-12-30T01:30:00Z to 2026-12-30T01:45:00Z")
+                .replace("<TARGET>", "Some(100)"),
+        };
+        let kalshi = make(Venue::Kalshi, k);
+        let poly = make(Venue::Poly, p);
+        assert!(approved_by_template(&kalshi, &poly, &templates).is_some());
+        let mut changed = poly.clone();
+        changed.rules = changed.rules.replace("60 RTI prices", "30 RTI prices");
+        assert!(approved_by_template(&kalshi, &changed, &templates).is_none());
     }
     #[test]
     fn shipped_rule_templates_match_rollovers_and_reject_drift() {

@@ -1,5 +1,6 @@
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 pub const ONE: u64 = 1_000_000;
 pub const K: &str = "https://external-api.kalshi.com/trade-api/v2";
@@ -99,6 +100,7 @@ pub struct Book {
 #[derive(Clone)]
 pub struct Api {
     client: reqwest::Client,
+    rate_limit_until: Arc<Mutex<[Instant; 2]>>,
 }
 fn text(v: &Value, keys: &[&str]) -> String {
     keys.iter()
@@ -460,38 +462,88 @@ impl Api {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))
                 .redirect(reqwest::redirect::Policy::none())
-                .user_agent("PredictionArbResearch/2.1")
+                .user_agent("PredictionArbResearch/2.2")
                 .build()?,
+            rate_limit_until: Arc::new(Mutex::new([Instant::now(); 2])),
         })
     }
+    // Metadata is not an executable quote. Validate identity/window and finality separately.
     async fn get(&self, url: &str) -> Result<Value> {
-        let res = self
-            .client
-            .get(url)
-            .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store")
-            .header(reqwest::header::PRAGMA, "no-cache")
-            .send()
-            .await
-            .map_err(|e| e.without_url())
-            .context("public GET connection failed")?;
-        ensure!(
-            res.status().is_success(),
-            "market API HTTP {}",
-            res.status()
-        );
-        ensure!(
-            res.headers().get(reqwest::header::AGE).map_or(true, |h| h
-                .to_str()
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                == Some(0)),
-            "cached HTTP response rejected (Age header)"
-        );
-        Ok(res
-            .json()
-            .await
-            .map_err(|e| e.without_url())
-            .context("invalid public API JSON")?)
+        self.get_optional(url, 120, false)
+            .await?
+            .context("market API HTTP 404 Not Found")
+    }
+    async fn get_optional(&self, url: &str, max_age: u64, quote: bool) -> Result<Option<Value>> {
+        let venue = usize::from(url.starts_with(P));
+        for attempt in 0..2 {
+            {
+                let until = self.rate_limit_until.lock().unwrap()[venue];
+                ensure!(
+                    until <= Instant::now(),
+                    "venue rate-limit cooldown active ({}s remaining)",
+                    until.saturating_duration_since(Instant::now()).as_secs() + 1
+                );
+            }
+            let res = self
+                .client
+                .get(url)
+                .timeout(Duration::from_millis(if quote { 850 } else { 2500 }))
+                .header(reqwest::header::CACHE_CONTROL, "no-cache, no-store")
+                .header(reqwest::header::PRAGMA, "no-cache")
+                .send()
+                .await
+                .map_err(|e| e.without_url());
+            let res = match res {
+                Ok(r) => r,
+                Err(_) if attempt == 0 => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                Err(e) => return Err(e).context("public GET connection failed"),
+            };
+            if res.status() == reqwest::StatusCode::NOT_FOUND {
+                if quote && attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                return Ok(None);
+            }
+            if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                let delay = res
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(30)
+                    .clamp(1, 3600);
+                let mut cooldown = self.rate_limit_until.lock().unwrap();
+                cooldown[venue] = cooldown[venue].max(Instant::now() + Duration::from_secs(delay));
+                anyhow::bail!("market API HTTP 429; venue cooldown {delay}s");
+            }
+            if res.status().is_server_error() && attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            ensure!(
+                res.status().is_success(),
+                "market API HTTP {}",
+                res.status()
+            );
+            if let Err(e) = validate_cache_age(res.headers().get(reqwest::header::AGE), max_age) {
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+                return Err(e);
+            }
+            return Ok(Some(
+                res.json()
+                    .await
+                    .map_err(|e| e.without_url())
+                    .context("invalid public API JSON")?,
+            ));
+        }
+        unreachable!()
     }
     async fn kalshi_series(&self, asset: Asset) -> Result<Vec<Market>> {
         let mut u = reqwest::Url::parse(&format!("{K}/markets"))?;
@@ -616,13 +668,26 @@ impl Api {
         } else {
             format!("{P}/markets/{}/book", market.id)
         };
-        let v = self.get(&url).await?;
+        let v = self
+            .get_optional(&url, if market.venue == Venue::Poly { 2 } else { 0 }, true)
+            .await?
+            .context("market book HTTP 404 (discovered slug has no available book)")?;
         let (yes, no, server_time) = if market.venue == Venue::Kalshi {
             let (y, n) = parse_k(&v)?;
             (y, n, None)
         } else {
             parse_p(&v, &market.id)?
         };
+        if market.venue == Venue::Poly {
+            ensure!(
+                server_time
+                    .as_deref()
+                    .and_then(crate::utc_seconds)
+                    .is_some_and(|t| crate::now().abs_diff(t) <= 10),
+                "Polymarket exchange book timestamp missing or stale: {:?}",
+                server_time
+            );
+        }
         let elapsed = start.elapsed().as_millis() as u64;
         ensure!(elapsed <= 2000, "book request exceeded 2 seconds");
         ensure!(
@@ -645,29 +710,65 @@ impl Api {
             server_time,
         })
     }
-    pub async fn settled_yes(&self, venue: Venue, id: &str) -> Option<bool> {
-        self.settlement_diagnostic(venue, id).await.ok().flatten()
-    }
     pub async fn settlement_diagnostic(&self, venue: Venue, id: &str) -> Result<Option<bool>> {
         ensure!(valid_id(id), "invalid settlement id");
         match venue {
             Venue::Kalshi => {
-                let v = self.get(&format!("{K}/markets/{id}")).await?;
-                Ok(parse_kalshi_settlement(&v, id))
+                let live = self
+                    .get_optional(&format!("{K}/markets/{id}"), 120, false)
+                    .await?;
+                if let Some(v) = live {
+                    return Ok(parse_kalshi_settlement(&v, id));
+                }
+                let historical = self
+                    .get_optional(&format!("{K}/historical/markets/{id}"), 120, false)
+                    .await?;
+                Ok(historical
+                    .as_ref()
+                    .and_then(|v| parse_kalshi_settlement(v, id)))
             }
             Venue::Poly => {
-                // The documented market metadata endpoint is singular /market/slug.
                 let metadata_url = format!("{P}/market/slug/{id}");
                 let price_url = format!("{P}/markets/{id}/settlement");
-                let (metadata, price) = tokio::join!(self.get(&metadata_url), self.get(&price_url));
-                Ok(parse_poly_settlement(
-                    &metadata.context("market metadata lookup")?,
-                    &price.context("market settlement lookup")?,
-                    id,
-                ))
+                let metadata = self
+                    .get_optional(&metadata_url, 120, false)
+                    .await
+                    .context("market metadata lookup")?;
+                let Some(metadata) = metadata else {
+                    anyhow::bail!("market metadata HTTP 404; exact slug unavailable");
+                };
+                ensure!(
+                    metadata.pointer("/market/slug").and_then(Value::as_str) == Some(id),
+                    "settlement metadata identity mismatch"
+                );
+                if metadata.pointer("/market/closed").and_then(Value::as_bool) != Some(true) {
+                    return Ok(None);
+                }
+                let price = self
+                    .get_optional(&price_url, 120, false)
+                    .await
+                    .context("market settlement lookup")?;
+                let Some(price) = price else {
+                    anyhow::bail!("settlement HTTP 404 for closed market; outcome not published or unavailable; retry later");
+                };
+                Ok(parse_poly_settlement(&metadata, &price, id))
             }
         }
     }
+}
+fn validate_cache_age(age: Option<&reqwest::header::HeaderValue>, max_age: u64) -> Result<()> {
+    if let Some(age) = age {
+        let seconds = age
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .context("invalid HTTP Age header")?;
+        ensure!(
+            seconds <= max_age,
+            "HTTP cache Age={seconds}s exceeds {max_age}s limit"
+        );
+    }
+    Ok(())
 }
 fn binary_price(v: &Value) -> Option<bool> {
     // Require an exact decimal 0 or 1. Never round a fractional/cancelled payout.
@@ -1035,6 +1136,19 @@ mod tests {
             parse_poly_settlement(&p, &json!({"slug":"p","settlement":1}), "p"),
             None
         );
+    }
+    #[test]
+    fn cache_age_policy_keeps_metadata_and_rejects_stale_quotes() {
+        use reqwest::header::HeaderValue;
+        let age =
+            |v: &'static str, max| validate_cache_age(Some(&HeaderValue::from_static(v)), max);
+        assert!(validate_cache_age(None, 0).is_ok());
+        assert!(age("30", 120).is_ok());
+        assert!(age("2", 2).is_ok());
+        assert!(age("3", 2).is_err());
+        assert!(age("1", 0).is_err());
+        assert!(age("121", 120).is_err());
+        assert!(age("unknown", 120).is_err());
     }
     #[test]
     fn catalog_keeps_distinct_alternate_polymarket_slugs() {
