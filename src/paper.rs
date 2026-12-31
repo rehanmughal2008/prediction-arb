@@ -16,7 +16,10 @@ const SETTLEMENT_DELAY: u64 = 60;
 const MARK_TTL: u64 = 5;
 pub const DEFAULT_TAKE_PROFIT_BPS: u64 = 300;
 pub const MAX_TAKE_PROFIT_BPS: u64 = 10_000;
-pub const REENTRY_COOLDOWN_SECS: u64 = 60;
+pub const REENTRY_COOLDOWN_SECS: u64 = 25;
+pub const UNWIND_RETRY_COOLDOWN_SECS: u64 = 120;
+pub const MAX_WINDOW_UNWIND_LOCKOUT: usize = 2;
+pub const MAX_CONCURRENT_ARB_TRANCHES: usize = 2;
 pub fn valid_window_key(key: &str, base: &str) -> bool {
     if key == base {
         return true;
@@ -1519,17 +1522,38 @@ impl Ledger {
     pub fn seen(&self, key: &str) -> bool {
         self.state.seen(key)
     }
+    pub fn arb_window_open_qty(&self, asset: &str, window_start: u64) -> u64 {
+        self.state
+            .open
+            .iter()
+            .filter(|t| t.asset == asset && t.window_start == window_start)
+            .map(|t| t.qty)
+            .sum()
+    }
     pub fn next_arb_key(&self, asset: &str, window_start: u64, now: u64) -> Option<String> {
-        if self
+        let mut open_count = 0usize;
+        let mut open_qty = 0u64;
+        let mut latest_open = 0u64;
+        for t in self
             .state
             .open
             .iter()
-            .any(|t| t.asset == asset && t.window_start == window_start)
+            .filter(|t| t.asset == asset && t.window_start == window_start)
         {
+            open_count += 1;
+            open_qty = open_qty.saturating_add(t.qty);
+            latest_open = latest_open.max(t.opened);
+        }
+        if open_count >= MAX_CONCURRENT_ARB_TRANCHES || open_qty >= crate::priority::MAX_ARB_QTY {
             return None;
         }
-        let mut count = 0usize;
-        let mut latest_closed = 0u64;
+        if open_count > 0 && now < latest_open.saturating_add(REENTRY_COOLDOWN_SECS) {
+            return None;
+        }
+        let mut settled_count = 0usize;
+        let mut unwind_count = 0usize;
+        let mut latest_tp_closed = 0u64;
+        let mut latest_unwind_closed = 0u64;
         for s in self
             .state
             .settled
@@ -1538,19 +1562,32 @@ impl Ledger {
         {
             let net = i128::from(s.kalshi_payout) + i128::from(s.poly_payout)
                 - i128::from(s.trade.total());
-            if s.source != "TAKE_PROFIT" || net <= 0 {
+            settled_count += 1;
+            if s.source == "TAKE_PROFIT" && net > 0 {
+                latest_tp_closed = latest_tp_closed.max(s.closed);
+            } else if s.source == "HEDGE_UNWIND" {
+                unwind_count += 1;
+                latest_unwind_closed = latest_unwind_closed.max(s.closed);
+            } else {
                 return None;
             }
-            count += 1;
-            latest_closed = latest_closed.max(s.closed);
         }
-        if count == 0 {
-            return Some(format!("{asset}:{window_start}"));
-        }
-        if now < latest_closed.saturating_add(REENTRY_COOLDOWN_SECS) {
+        if unwind_count >= MAX_WINDOW_UNWIND_LOCKOUT {
             return None;
         }
-        Some(format!("{asset}:{window_start}#{}", count + 1))
+        if latest_tp_closed > 0 && now < latest_tp_closed.saturating_add(REENTRY_COOLDOWN_SECS) {
+            return None;
+        }
+        if latest_unwind_closed > 0
+            && now < latest_unwind_closed.saturating_add(UNWIND_RETRY_COOLDOWN_SECS)
+        {
+            return None;
+        }
+        let total = open_count + settled_count;
+        if total == 0 {
+            return Some(format!("{asset}:{window_start}"));
+        }
+        Some(format!("{asset}:{window_start}#{}", total + 1))
     }
     pub fn open_trades(&self) -> Vec<Trade> {
         self.state.open.clone()
@@ -2772,9 +2809,16 @@ mod tests {
         let mut p = Ledger::load(&r, 100 * ONE, 1).unwrap();
         assert_eq!(p.next_arb_key("BTC", 0, 10), Some("BTC:0".into()));
         assert!(open(&mut p, "BTC:0", "BTC", estimate()).unwrap());
-        // Blocked while open.
-        assert_eq!(p.next_arb_key("BTC", 0, 15), None);
-        // Close via profitable TAKE_PROFIT at t=20.
+        assert_eq!(p.arb_window_open_qty("BTC", 0), 5);
+        // Inside 25s tranche cooldown while open -> blocked.
+        assert_eq!(p.next_arb_key("BTC", 0, 34), None);
+        // After 25s cooldown with open_qty < MAX_ARB_QTY -> 2nd concurrent tranche allowed.
+        assert_eq!(p.next_arb_key("BTC", 0, 35), Some("BTC:0#2".into()));
+        assert!(open(&mut p, "BTC:0#2", "BTC", estimate()).unwrap());
+        assert_eq!(p.arb_window_open_qty("BTC", 0), 10);
+        // 3rd concurrent tranche blocked.
+        assert_eq!(p.next_arb_key("BTC", 0, 100), None);
+        // Close both via profitable TAKE_PROFIT at t=40.
         let k = markets::ExitQuote {
             gross: 2_300_000,
             fee: 20_000,
@@ -2783,14 +2827,16 @@ mod tests {
             gross: 2_300_000,
             fee: 20_000,
         };
-        p.take_profit_close("BTC:0", 20, 15, 200_000, k, poly, 0)
+        p.take_profit_close("BTC:0", 40, 15, 200_000, k, poly, 0)
             .unwrap();
-        // Inside 60s cooldown -> blocked.
-        assert_eq!(p.next_arb_key("BTC", 0, 79), None);
-        // After 60s cooldown -> #2 key granted.
-        assert_eq!(p.next_arb_key("BTC", 0, 80), Some("BTC:0#2".into()));
-        assert!(open(&mut p, "BTC:0#2", "BTC", estimate()).unwrap());
-        // Separate window with HEDGE_UNWIND must stay blocked even after cooldown.
+        p.take_profit_close("BTC:0#2", 40, 15, 200_000, k, poly, 0)
+            .unwrap();
+        // Inside 25s post-TP cooldown -> blocked.
+        assert_eq!(p.next_arb_key("BTC", 0, 64), None);
+        // After 25s cooldown -> #3 key granted.
+        assert_eq!(p.next_arb_key("BTC", 0, 65), Some("BTC:0#3".into()));
+        assert!(open(&mut p, "BTC:0#3", "BTC", estimate()).unwrap());
+        // Separate window with HEDGE_UNWIND allows 1 retry after 120s, then locks after 2nd unwind.
         let unwind_exec = Execution {
             filled: [5, 0],
             left: [0, 0],
@@ -2818,15 +2864,37 @@ mod tests {
                 900,
                 unwind_est,
                 false,
+                unwind_exec.clone(),
+            )
+            .unwrap());
+        // Inside 120s unwind retry cooldown -> blocked.
+        assert_eq!(p.next_arb_key("ETH", 0, 139), None);
+        // After 120s -> 1 retry (#2) granted.
+        assert_eq!(p.next_arb_key("ETH", 0, 140), Some("ETH:0#2".into()));
+        assert!(p
+            .open(
+                "ETH:0#2".into(),
+                "ETH".into(),
+                "Kalshi YES + Polymarket NO".into(),
+                "KXETH-TEST".into(),
+                "cpc-eth-test".into(),
+                true,
+                false,
+                1000,
+                140,
+                900,
+                unwind_est,
+                false,
                 unwind_exec,
             )
             .unwrap());
-        assert_eq!(p.next_arb_key("ETH", 0, 300), None);
+        // After 2nd unwind -> locked for the rest of the window.
+        assert_eq!(p.next_arb_key("ETH", 0, 500), None);
         drop(p);
-        // Replay from disk must accept both BTC:0 and BTC:0#2.
-        let replay = Ledger::load(&r, 100 * ONE, 100).unwrap();
+        // Replay from disk must accept BTC:0, BTC:0#2, BTC:0#3, ETH:0, and ETH:0#2.
+        let replay = Ledger::load(&r, 100 * ONE, 200).unwrap();
         assert_eq!(replay.open_trades().len(), 1);
-        assert_eq!(replay.open_trades()[0].key, "BTC:0#2");
+        assert_eq!(replay.open_trades()[0].key, "BTC:0#3");
         drop(replay);
         fs::remove_file(r.join(FILE)).unwrap();
         fs::remove_dir(r).unwrap();

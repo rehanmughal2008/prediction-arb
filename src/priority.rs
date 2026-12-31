@@ -365,8 +365,13 @@ fn check(
                         .bond_conflict(pair.kalshi.asset.name(), pair.kalshi.window_start),
                 "already traded or active bond"
             );
+            let open_qty = g
+                .ledger
+                .arb_window_open_qty(pair.kalshi.asset.name(), pair.kalshi.window_start);
+            let remaining_cap = MAX_ARB_QTY.saturating_sub(open_qty);
+            ensure!(remaining_cap > 0, "window arb quantity cap reached");
             let safe_max =
-                depth_buffered_max_qty(pair, *reverse, initial.qty.min(MAX_ARB_QTY), k, p);
+                depth_buffered_max_qty(pair, *reverse, initial.qty.min(remaining_cap), k, p);
             let fill = entry_fill(pair, *reverse, safe_max, k, p, g.ledger.arb_entry_cash())?;
             event["qty"] = json!(fill.qty);
             event["estimate"] = entry_details(fill);
@@ -509,6 +514,13 @@ fn execute(
                     && !g.ledger.needs_rebalance()
                     && !g.ledger.bond_conflict(km.asset.name(), km.window_start),
                 "entry no longer eligible"
+            );
+            ensure!(
+                g.ledger
+                    .arb_window_open_qty(km.asset.name(), km.window_start)
+                    .saturating_add(qty)
+                    <= MAX_ARB_QTY,
+                "window arb quantity cap reached"
             );
             entry_key = g
                 .ledger
