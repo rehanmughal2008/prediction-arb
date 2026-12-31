@@ -2,6 +2,7 @@ use super::*;
 use std::collections::HashSet;
 
 pub const MIN_NET: i128 = 100_000;
+pub const MIN_NET_PER_CONTRACT: i128 = 10_000;
 const SLOT: Duration = Duration::from_millis(500);
 const CONFIRM_WAIT: Duration = Duration::from_millis(250);
 const KALSHI_ENTRY_CUSHION_MAX: u64 = 30_000;
@@ -376,7 +377,7 @@ fn check(
             event["qty"] = json!(fill.qty);
             event["estimate"] = entry_details(fill);
             ensure!(
-                fill.net >= MIN_NET,
+                fill.net >= MIN_NET && fill.net >= i128::from(fill.qty) * MIN_NET_PER_CONTRACT,
                 "net below entry threshold after fees/reserve"
             );
             before_deadline(deadline)?;
@@ -436,6 +437,7 @@ struct Order {
     qty: u64,
     signal: [Book; 2],
 }
+#[cfg(test)]
 fn kalshi_entry_cushion(
     signal: &[Book; 2],
     yes: [bool; 2],
@@ -491,6 +493,64 @@ fn kalshi_entry_cushion(
     }
     0
 }
+fn pair_entry_cushions(signal: &[Book; 2], yes: [bool; 2], qty: u64, mult: u64) -> (u64, u64) {
+    if qty == 0 {
+        return (0, 0);
+    }
+    let k_adj = execution::adjust(execution::side(&signal[0], yes[0]));
+    let p_adj = execution::adjust(execution::side(&signal[1], yes[1]));
+    let (Some(k_cap), Some(p_cap)) = (execution::limit(&k_adj, qty), execution::limit(&p_adj, qty))
+    else {
+        return (0, 0);
+    };
+    let Some((k_cost, k_fee)) = markets::single_leg_capped(&k_adj, qty, Venue::Kalshi, mult, k_cap)
+    else {
+        return (0, 0);
+    };
+    let Some((p_cost, p_fee)) = markets::single_leg_capped(&p_adj, qty, Venue::Poly, mult, p_cap)
+    else {
+        return (0, 0);
+    };
+    let buffer = qty * PAIR_RESERVE;
+    let signal_net = i128::from(qty * ONE) - i128::from(k_cost + p_cost + k_fee + p_fee + buffer);
+    if signal_net <= MIN_NET {
+        return (0, 0);
+    }
+    let single_max = (((signal_net - MIN_NET) as u64) / qty).min(KALSHI_ENTRY_CUSHION_MAX);
+    let mut k_cush = single_max.min((ONE - 1).saturating_sub(k_cap));
+    let mut p_cush = single_max.min((ONE - 1).saturating_sub(p_cap));
+    while k_cush > 0 || p_cush > 0 {
+        let k_test = k_cap + k_cush;
+        let p_test = p_cap + p_cush;
+        let k_worst = markets::single_leg_capped(
+            &[markets::Level { price: k_test, qty }],
+            qty,
+            Venue::Kalshi,
+            mult,
+            k_test,
+        );
+        let p_worst = markets::single_leg_capped(
+            &[markets::Level { price: p_test, qty }],
+            qty,
+            Venue::Poly,
+            mult,
+            p_test,
+        );
+        if let (Some((wk_c, wk_f)), Some((wp_c, wp_f))) = (k_worst, p_worst) {
+            let k_only_net =
+                i128::from(qty * ONE) - i128::from(wk_c + wk_f + p_cost + p_fee + buffer);
+            let p_only_net =
+                i128::from(qty * ONE) - i128::from(k_cost + k_fee + wp_c + wp_f + buffer);
+            let both_net = i128::from(qty * ONE) - i128::from(wk_c + wk_f + wp_c + wp_f + buffer);
+            if k_only_net >= MIN_NET && p_only_net >= MIN_NET && both_net >= 0 {
+                return (k_cush, p_cush);
+            }
+        }
+        k_cush = k_cush.saturating_sub(1_000);
+        p_cush = p_cush.saturating_sub(1_000);
+    }
+    (0, 0)
+}
 fn execute(
     order: Order,
     books: &[(Market, Result<Book>)],
@@ -545,6 +605,14 @@ fn execute(
             .map(execution::stressed)
     });
     let cash = g.ledger.cash_by_venue();
+    let cushions = if exit {
+        [0, 0]
+    } else {
+        let (kc, pc) = pair_entry_cushions(&signal, yes, qty, mult);
+        event["kalshi_cap_cushion_micro"] = json!(kc);
+        event["poly_cap_cushion_micro"] = json!(pc);
+        [kc, pc]
+    };
     let mut legs = [execution::Leg::default(); 2];
     for (i, v) in [Venue::Kalshi, Venue::Poly].into_iter().enumerate() {
         let Some(b) = actual[i].as_ref() else {
@@ -555,14 +623,7 @@ fn execute(
         let cap = execution::limit(&adjusted, qty).context("missing limit")?;
         let (cost, fee) = markets::single_leg_capped(&adjusted, qty, v, mult, cap)
             .context("missing submission depth")?;
-        let cushion = if !exit && v == Venue::Kalshi {
-            kalshi_entry_cushion(&signal, yes, qty, mult, cap)
-        } else {
-            0
-        };
-        if !exit && v == Venue::Kalshi {
-            event["kalshi_cap_cushion_micro"] = json!(cushion);
-        }
+        let cushion = cushions[i];
         let effective_cap = cap.saturating_add(cushion).min(ONE - 1);
         let (max_cost, max_fee) = if cushion > 0 {
             markets::single_leg_capped(
@@ -1098,6 +1159,69 @@ mod tests {
             kalshi_entry_cushion(&[k_tight, p_tight], [true, false], 10, 1000, 481_000),
             0
         );
+        drop(shared);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn poly_entry_cushion_allows_small_tick_while_preserving_min_net() {
+        let dir = std::env::temp_dir().join(format!("arb-pcush-{}-{}", std::process::id(), now()));
+        std::fs::create_dir(&dir).unwrap();
+        let start = now() / 900 * 900;
+        let m = |venue, id: &str| Market {
+            venue,
+            asset: markets::Asset::Btc,
+            id: id.into(),
+            title: "test".into(),
+            rules: "test".into(),
+            close: markets::utc_format(start + 900),
+            window_start: start,
+            window_end: start + 900,
+            target: Some(1),
+        };
+        let pair = Match {
+            kalshi: m(Venue::Kalshi, "K3"),
+            poly: m(Venue::Poly, "P3"),
+            aligned: true,
+            kmult: 1000,
+            reviewed: true,
+        };
+        let mk_book = |yes, no, qty| Book {
+            yes: vec![markets::Level { price: yes, qty }],
+            no: vec![markets::Level { price: no, qty }],
+            elapsed: 10,
+            received: Instant::now(),
+            server_time: Some(markets::utc_format(now())),
+        };
+        let k_sig = mk_book(400_000, 600_000, 20);
+        let p_sig = mk_book(470_000, 530_000, 20);
+        let e = entry_fill(&pair, false, 10, &k_sig, &p_sig, (10 * ONE, 10 * ONE)).unwrap();
+        // Polymarket NO moves up +1.0c between submission and fill.
+        let k_fill = k_sig.clone();
+        let p_fill = mk_book(460_000, 540_000, 20);
+        let shared = Arc::new(Mutex::new(
+            controls::Controls::new(&dir, 20 * ONE as u128, true).unwrap(),
+        ));
+        let mut event = json!({});
+        let order = Order {
+            c: Candidate::entry(pair.clone(), false, e),
+            qty: 10,
+            signal: [k_sig, p_sig],
+        };
+        let status = execute(
+            order,
+            &[
+                (pair.kalshi.clone(), Ok(k_fill)),
+                (pair.poly.clone(), Ok(p_fill)),
+            ],
+            &shared,
+            0,
+            &mut event,
+        )
+        .unwrap();
+        assert_eq!(status, "OPENED");
+        assert_eq!(event["filled"], json!([10, 10]));
+        assert!(event["poly_cap_cushion_micro"].as_u64().unwrap() >= 10_000);
+        assert!(event["kalshi_cap_cushion_micro"].as_u64().unwrap() >= 10_000);
         drop(shared);
         std::fs::remove_dir_all(dir).unwrap();
     }

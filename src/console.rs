@@ -388,6 +388,100 @@ pub fn settled(t: &paper::Trade, kalshi_yes: bool, poly_yes: bool) {
         )
     });
 }
+pub fn bond_scan(records: &[Value]) {
+    let mut by_tf: std::collections::BTreeMap<String, std::collections::BTreeMap<&str, &Value>> =
+        std::collections::BTreeMap::new();
+    for rec in records {
+        let Some(asset) = rec["asset"].as_str() else {
+            continue;
+        };
+        let tf = rec["timeframe"].as_str().unwrap_or("5m");
+        let label = if rec["venue"].as_str() == Some("Kalshi") {
+            format!("{tf} K")
+        } else {
+            tf.to_owned()
+        };
+        let entry = by_tf.entry(label).or_default();
+        let stage = rec["stage"].as_u64().unwrap_or(0);
+        let replace = entry
+            .get(asset)
+            .is_none_or(|prev| stage >= prev["stage"].as_u64().unwrap_or(0));
+        if replace {
+            entry.insert(asset, rec);
+        }
+    }
+    if by_tf.is_empty() {
+        return;
+    }
+    const ORDER: [&str; 7] = ["BTC", "ETH", "SOL", "HYPE", "XRP", "DOGE", "ZEC"];
+    emit(|color| {
+        let mut out = String::new();
+        for tf in ["5m", "15m", "15m K", "1h"] {
+            let Some(assets) = by_tf.get(tf) else {
+                continue;
+            };
+            let mut parts = Vec::with_capacity(assets.len());
+            for asset in ORDER
+                .iter()
+                .copied()
+                .filter(|a| assets.contains_key(a))
+                .chain(assets.keys().copied().filter(|a| !ORDER.contains(a)))
+            {
+                let rec = assets[asset];
+                let status = rec["status"].as_str().unwrap_or("");
+                let fav_c = match (rec["yes_ask_micro"].as_u64(), rec["no_ask_micro"].as_u64()) {
+                    (Some(y), Some(n)) => Some(y.max(n) as f64 / 10_000.0),
+                    (Some(y), None) => Some(y as f64 / 10_000.0),
+                    (None, Some(n)) => Some(n as f64 / 10_000.0),
+                    (None, None) => None,
+                };
+                let mv = rec["spot_move_bps"]
+                    .as_i64()
+                    .map(|b| format!("{b:+}bp"))
+                    .unwrap_or_default();
+                let (detail, tone) = match status {
+                    "OPENED" => (format!("OPENED {mv}"), Tone::Green),
+                    "MISSING_OR_STALE_SPOT" => ("no-spot".into(), Tone::Yellow),
+                    "BOOK_REJECTED" | "STALE_OR_LATE" => ("book-err".into(), Tone::Yellow),
+                    "ACTIVE_ARB_TRADE" => ("arb-open".into(), Tone::Cyan),
+                    "VOL_Z_BELOW_THRESHOLD" => (
+                        fav_c.map_or_else(
+                            || format!("low-z {mv}"),
+                            |c| format!("{c:.0}c {mv} low-z"),
+                        ),
+                        Tone::Neutral,
+                    ),
+                    _ => (
+                        fav_c.map_or_else(
+                            || status.to_ascii_lowercase(),
+                            |c| {
+                                if mv.is_empty() {
+                                    format!("{c:.0}c")
+                                } else {
+                                    format!("{c:.0}c {mv}")
+                                }
+                            },
+                        ),
+                        Tone::Neutral,
+                    ),
+                };
+                parts.push(format!(
+                    "{} {}",
+                    safe(asset),
+                    paint(&safe(detail.trim()), tone, color)
+                ));
+            }
+            if !parts.is_empty() {
+                out.push_str(&format!(
+                    "  {}  {}\n",
+                    paint(&format!("[BOND {tf}]"), Tone::Cyan, color),
+                    parts.join(" | ")
+                ));
+            }
+        }
+        out
+    });
+}
 pub fn bond_open(b: &crate::bonding::Bond) {
     let side = if b.side_yes { "YES" } else { "NO" };
     let avg = b.cost as f64 / (b.qty as f64 * ONE as f64) * 100.0;
@@ -402,9 +496,14 @@ pub fn bond_open(b: &crate::bonding::Bond) {
             &[
                 (
                     format!(
-                        "{} | T{} Polymarket US {} {} {side} x{} @ {avg:.1}c",
+                        "{} | T{} {} {} {} {side} x{} @ {avg:.1}c",
                         safe(&b.key),
                         b.tier,
+                        if b.venue == crate::markets::Venue::Kalshi {
+                            "Kalshi"
+                        } else {
+                            "Polymarket US"
+                        },
                         b.timeframe_label(),
                         safe(&b.asset),
                         b.qty
@@ -446,8 +545,13 @@ pub fn bond_settled(st: &crate::bonding::SettledBond) {
             &[
                 (
                     format!(
-                        "{} | Polymarket US {} {} {side} x{}",
+                        "{} | {} {} {} {side} x{}",
                         safe(&b.key),
+                        if b.venue == crate::markets::Venue::Kalshi {
+                            "Kalshi"
+                        } else {
+                            "Polymarket US"
+                        },
                         b.timeframe_label(),
                         safe(&b.asset),
                         b.qty

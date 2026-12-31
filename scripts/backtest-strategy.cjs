@@ -153,13 +153,13 @@ function walkBondBook(levels, budgetMicro, maxPriceMicro) {
 }
 
 function bondTierSpec(secsLeft, asset) {
-  // Current 2-Tier E policy
+  // Current 2-Tier E policy (matches src/bonding.rs)
   if (secsLeft >= 10 && secsLeft <= 60) {
-    return { tier: 2, minPrice: 900_000, maxPrice: 970_000, minMoveBps: 8 };
+    return { tier: 2, minPrice: 850_000, maxPrice: 970_000, minMoveBps: 8 };
   }
   if (secsLeft > 60 && secsLeft <= 120) {
-    const minMoveBps = asset === 'HYPE' ? 25 : 15;
-    return { tier: 1, minPrice: 940_000, maxPrice: 970_000, minMoveBps };
+    const minMoveBps = asset === 'HYPE' ? 29 : asset === 'BTC' ? 15 : 12;
+    return { tier: 1, minPrice: 850_000, maxPrice: 930_000, minMoveBps };
   }
   return null;
 }

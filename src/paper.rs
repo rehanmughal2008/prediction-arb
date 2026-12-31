@@ -752,8 +752,24 @@ struct State {
     run_secs: u64,
 }
 impl State {
+    fn bonds_locked_by_venue(&self) -> (u64, u64) {
+        let k: u64 = self
+            .bonds_open
+            .iter()
+            .filter(|b| b.venue == Venue::Kalshi)
+            .map(Bond::total)
+            .sum();
+        let p: u64 = self
+            .bonds_open
+            .iter()
+            .filter(|b| b.venue == Venue::Poly)
+            .map(Bond::total)
+            .sum();
+        (k, p)
+    }
     fn bonds_locked(&self) -> u64 {
-        self.bonds_open.iter().map(Bond::total).sum()
+        let (k, p) = self.bonds_locked_by_venue();
+        k + p
     }
     fn leads_locked_by_venue(&self) -> (u64, u64) {
         let k: u64 = self
@@ -782,9 +798,9 @@ impl State {
     }
     fn venue_locked(&self) -> (u64, u64) {
         let (kl, pl) = self.leads_locked_by_venue();
-        let k_locked: u64 = self.open.iter().map(|t| t.basis(0)).sum::<u64>() + kl;
-        let p_locked: u64 =
-            self.open.iter().map(|t| t.basis(1)).sum::<u64>() + self.bonds_locked() + pl;
+        let (kb, pb) = self.bonds_locked_by_venue();
+        let k_locked: u64 = self.open.iter().map(|t| t.basis(0)).sum::<u64>() + kb + kl;
+        let p_locked: u64 = self.open.iter().map(|t| t.basis(1)).sum::<u64>() + pb + pl;
         (k_locked, p_locked)
     }
     fn locked(&self) -> u64 {
@@ -1192,13 +1208,25 @@ impl State {
                     );
                 }
                 let total = bond.total();
-                let locked = self.bonds_locked();
-                let avail = self.bond_policy.available_budget(self.poly_cash, locked);
-                ensure!(
-                    total <= self.poly_cash && total <= avail,
-                    "bonding allocation cap exceeded"
-                );
-                self.poly_cash -= total;
+                let (kb, pb) = self.bonds_locked_by_venue();
+                match bond.venue {
+                    Venue::Kalshi => {
+                        let avail = self.bond_policy.available_budget(self.kalshi_cash, kb);
+                        ensure!(
+                            total <= self.kalshi_cash && total <= avail,
+                            "Kalshi bonding allocation cap exceeded"
+                        );
+                        self.kalshi_cash -= total;
+                    }
+                    Venue::Poly => {
+                        let avail = self.bond_policy.available_budget(self.poly_cash, pb);
+                        ensure!(
+                            total <= self.poly_cash && total <= avail,
+                            "bonding allocation cap exceeded"
+                        );
+                        self.poly_cash -= total;
+                    }
+                }
                 self.bonds_open.push(bond.clone());
                 self.history.push((bond.opened, self.equity()));
             }
@@ -1218,10 +1246,20 @@ impl State {
                 } else {
                     0
                 };
-                self.poly_cash = self
-                    .poly_cash
-                    .checked_add(payout)
-                    .context("Polymarket cash overflow")?;
+                match bond.venue {
+                    Venue::Kalshi => {
+                        self.kalshi_cash = self
+                            .kalshi_cash
+                            .checked_add(payout)
+                            .context("Kalshi cash overflow")?;
+                    }
+                    Venue::Poly => {
+                        self.poly_cash = self
+                            .poly_cash
+                            .checked_add(payout)
+                            .context("Polymarket cash overflow")?;
+                    }
+                }
                 self.bonds_settled.push(SettledBond {
                     bond,
                     closed: *time,
@@ -1742,8 +1780,8 @@ impl Ledger {
             .iter()
             .any(|t| t.asset == asset && t.window_start == window_start)
     }
-    pub fn bonds_locked(&self) -> u64 {
-        self.state.bonds_locked()
+    pub fn bonds_locked_by_venue(&self) -> (u64, u64) {
+        self.state.bonds_locked_by_venue()
     }
     pub fn open_bond(&mut self, bond: Bond) -> Result<()> {
         self.commit(Event::BondOpen { bond })
@@ -1980,6 +2018,11 @@ impl Ledger {
         let usd = |x: u64| x as f64 / ONE as f64;
         let usdi = |x: i128| x as f64 / ONE as f64;
         let bond_route = |b: &Bond| {
+            let venue = if b.venue == Venue::Kalshi {
+                "Kalshi"
+            } else {
+                "Polymarket"
+            };
             let side = if b.side_yes { "YES" } else { "NO" };
             let tf = b.timeframe_label();
             let avg_cents = b.cost as f64 / (b.qty as f64 * ONE as f64) * 100.0;
@@ -1988,7 +2031,7 @@ impl Ledger {
                 .map(|m| format!(", move {:+.2}%", m as f64 / 100.0))
                 .unwrap_or_default();
             format!(
-                "Polymarket {tf} {side} @ {avg_cents:.1}c ({}s left{mv})",
+                "{venue} {tf} {side} @ {avg_cents:.1}c ({}s left{mv})",
                 b.secs_left
             )
         };
@@ -2040,7 +2083,14 @@ impl Ledger {
             .collect();
         settled.extend(s.bonds_settled.iter().map(|st| {
             let b = &st.bond;
-            let src = if b.is_15m() { "POLY_15M_BOND" } else { "POLY_5M_BOND" };
+            let prefix = if b.venue == Venue::Kalshi { "KALSHI" } else { "POLY" };
+            let src = if b.is_1h() {
+                format!("{prefix}_1H_BOND")
+            } else if b.is_15m() {
+                format!("{prefix}_15M_BOND")
+            } else {
+                format!("{prefix}_5M_BOND")
+            };
             json!({"strategy":"bond","asset":b.asset,"route":bond_route(b),"opened":b.opened,"matures":b.matures,"closed":st.closed,"qty":b.qty,"cost":usd(b.cost),"fees":usd(b.fee),"reserve":0.0,"payout":usd(st.payout),"net":usdi(st.net()),"current_net":Value::Null,"settlement_source":src,"return_pct":usdi(st.net())/usd(b.total())*100.0,"won":st.won()})
         }));
         settled.extend(s.leads_settled.iter().map(|st| {
@@ -2695,7 +2745,7 @@ mod tests {
         p.open_bond(b1.clone()).unwrap();
         // Kalshi cash untouched ($50), Polymarket cash reduced by $9.51, equity unchanged ($100)
         assert_eq!(p.cash_by_venue(), (50 * ONE, 40_490_000));
-        assert_eq!(p.bonds_locked(), 9_510_000);
+        assert_eq!(p.bonds_locked_by_venue(), (0, 9_510_000));
         assert_eq!(p.equity(), 100 * ONE);
         // Second bond of $5 would exceed $12.50 (25% of $50) cap -> rejected to protect arb cash
         let b2 = Bond {
@@ -2713,7 +2763,7 @@ mod tests {
         assert!(settled.won());
         assert_eq!(p.cash_by_venue(), (50 * ONE, 50_490_000));
         assert_eq!(p.equity(), 100_490_000);
-        assert_eq!(p.bonds_locked(), 0);
+        assert_eq!(p.bonds_locked_by_venue(), (0, 0));
         drop(p);
         // Replay from disk preserves main balance and bonding stats
         let p = Ledger::load(&r, 99 * ONE, start + 400).unwrap();

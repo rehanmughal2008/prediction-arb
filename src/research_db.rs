@@ -107,6 +107,7 @@ fn open_db(path: &Path) -> Result<Connection> {
 #[derive(Clone, Debug)]
 pub struct ObservedMarketRow {
     pub market_id: String,
+    pub venue: String,
     pub asset: String,
     pub timeframe: String,
     pub window_start: u64,
@@ -128,11 +129,12 @@ pub fn record_observed_markets(path: &Path, rows: &[ObservedMarketRow]) -> Resul
     {
         let mut stmt = tx.prepare(
             "INSERT OR IGNORE INTO observed_markets (market_id, venue, asset, timeframe, window_start, window_end, target_usd)
-             VALUES (?1, 'Polymarket US', ?2, ?3, ?4, ?5, ?6)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
         for r in rows {
             stmt.execute(params![
                 r.market_id,
+                r.venue,
                 r.asset,
                 r.timeframe,
                 r.window_start as i64,
@@ -158,7 +160,7 @@ pub fn due_observed_markets(
     let max_window_end = at.saturating_sub(settle_delay) as i64;
     let min_window_end = at.saturating_sub(7 * 86_400) as i64;
     let mut stmt = conn.prepare(
-        "SELECT market_id, asset, timeframe, window_start, window_end, target_usd
+        "SELECT market_id, venue, asset, timeframe, window_start, window_end, target_usd
          FROM observed_markets
          WHERE outcome_yes IS NULL
            AND window_end <= ?1
@@ -170,11 +172,12 @@ pub fn due_observed_markets(
         .query_map(params![max_window_end, min_window_end, limit as i64], |r| {
             Ok(ObservedMarketRow {
                 market_id: r.get(0)?,
-                asset: r.get(1)?,
-                timeframe: r.get(2)?,
-                window_start: r.get::<_, i64>(3)?.max(0) as u64,
-                window_end: r.get::<_, i64>(4)?.max(0) as u64,
-                target_usd: r.get(5)?,
+                venue: r.get(1)?,
+                asset: r.get(2)?,
+                timeframe: r.get(3)?,
+                window_start: r.get::<_, i64>(4)?.max(0) as u64,
+                window_end: r.get::<_, i64>(5)?.max(0) as u64,
+                target_usd: r.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

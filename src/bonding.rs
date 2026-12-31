@@ -1,9 +1,11 @@
 use crate::markets::{self, Book, Market, Venue, ONE};
 use anyhow::{ensure, Result};
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 pub const WINDOW_SECS: u64 = 300;
 pub const WINDOW_SECS_15M: u64 = 900;
+pub const WINDOW_SECS_1H: u64 = 3600;
 pub const DEFAULT_WINDOW_SECS: u64 = 60;
 pub const DEFAULT_MAX_POLY_ALLOC_PCT: u64 = 25;
 pub const DEFAULT_MIN_MOVE_BPS: u64 = 8;
@@ -11,16 +13,23 @@ pub const DEFAULT_EARLY_TIER_ENABLED: bool = true;
 pub const EARLY_TIER_WINDOW_SECS: u64 = 120;
 pub const EARLY_TIER_MIN_PRICE: u64 = 850_000;
 pub const EARLY_TIER_MAX_PRICE: u64 = 930_000;
+pub const DEFAULT_MIN_Z_SCORE: f64 = 1.5;
 pub const SETTLEMENT_DELAY: u64 = 60;
 const MIN_NET: i128 = 10_000;
 const MIN_SECS_FLOOR: u64 = 5;
+const VOL_FLOOR_BPS_PER_MIN: f64 = 1.5;
+const VOL_SAMPLE_GAP_SECS: u64 = 15;
+const VOL_WINDOW_SECS: u64 = 900;
+const VOL_MIN_INTERVALS: usize = 5;
 
 pub fn supported_window_secs(duration: u64) -> bool {
-    duration == WINDOW_SECS || duration == WINDOW_SECS_15M
+    matches!(duration, WINDOW_SECS | WINDOW_SECS_15M | WINDOW_SECS_1H)
 }
 
 pub fn bond_window_secs(key: &str) -> u64 {
-    if key.starts_with("P15M:") {
+    if key.starts_with("P1H:") || key.starts_with("K1H:") {
+        WINDOW_SECS_1H
+    } else if key.starts_with("P15M:") || key.starts_with("K15M:") {
         WINDOW_SECS_15M
     } else {
         WINDOW_SECS
@@ -34,6 +43,63 @@ pub fn early_tier_min_move_bps(asset: markets::Asset) -> u64 {
         markets::Asset::Eth => 12,
         markets::Asset::Sol => 12,
         markets::Asset::Hype => 29,
+        markets::Asset::Xrp => 15,
+        markets::Asset::Doge => 20,
+        markets::Asset::Zec => 25,
+    }
+}
+
+/// Zero-lookahead rolling 15-minute realized 1-minute volatility tracker (bps / sqrt(min)).
+#[derive(Default)]
+pub struct SpotVolTracker {
+    samples: HashMap<markets::Asset, VecDeque<(u64, f64)>>,
+}
+
+impl SpotVolTracker {
+    pub fn record(&mut self, asset: markets::Asset, ts_secs: u64, price: f64) {
+        if !price.is_finite() || price <= 0.0 {
+            return;
+        }
+        let q = self.samples.entry(asset).or_default();
+        if q.back()
+            .is_none_or(|&(last_ts, _)| ts_secs.saturating_sub(last_ts) >= VOL_SAMPLE_GAP_SECS)
+        {
+            q.push_back((ts_secs, price));
+        }
+        while q.len() > 2 && ts_secs.saturating_sub(q[0].0) > VOL_WINDOW_SECS + 300 {
+            q.pop_front();
+        }
+    }
+
+    pub fn sigma_1m_bps(&self, asset: markets::Asset) -> Option<f64> {
+        let q = self.samples.get(&asset)?;
+        let &(latest_ts, _) = q.back()?;
+        let mut sum_var_per_min = 0.0f64;
+        let mut n = 0usize;
+        for i in 1..q.len() {
+            let (t0, p0) = q[i - 1];
+            let (t1, p1) = q[i];
+            let dt = t1.saturating_sub(t0);
+            if (VOL_SAMPLE_GAP_SECS..=120).contains(&dt)
+                && latest_ts.saturating_sub(t1) <= VOL_WINDOW_SECS
+                && p0 > 0.0
+                && p1 > 0.0
+            {
+                let ret_bps = (p1 / p0).ln() * 10_000.0;
+                if ret_bps.is_finite() {
+                    sum_var_per_min += ret_bps * ret_bps * (60.0 / dt as f64);
+                    n += 1;
+                }
+            }
+        }
+        if n < VOL_MIN_INTERVALS {
+            return None;
+        }
+        Some(
+            (sum_var_per_min / n as f64)
+                .sqrt()
+                .max(VOL_FLOOR_BPS_PER_MIN),
+        )
     }
 }
 
@@ -57,7 +123,8 @@ pub struct BondPolicy {
     pub max_poly_alloc_pct: u64,
     pub min_move_bps: u64,
     /// Enable 2-Tier E early window (120s..window_secs+1) capped at 85c-93c with
-    /// per-asset minimum move thresholds (BTC 15 / ETH 12 / SOL 12 / HYPE 29 bps).
+    /// per-asset minimum move thresholds (BTC 15 / ETH 12 / SOL 12 / HYPE 29 bps)
+    /// plus a volatility-adjusted Z >= 1.5 guard when realized vol is available.
     pub early_tier_enabled: bool,
 }
 
@@ -66,7 +133,7 @@ impl Default for BondPolicy {
         Self {
             enabled: true,
             window_secs: DEFAULT_WINDOW_SECS,
-            min_price: 900_000,
+            min_price: 850_000,
             max_price: 970_000,
             max_poly_alloc_pct: DEFAULT_MAX_POLY_ALLOC_PCT,
             min_move_bps: DEFAULT_MIN_MOVE_BPS,
@@ -167,11 +234,14 @@ impl Bond {
     pub fn is_15m(&self) -> bool {
         self.window_secs() == WINDOW_SECS_15M
     }
+    pub fn is_1h(&self) -> bool {
+        self.window_secs() == WINDOW_SECS_1H
+    }
     pub fn timeframe_label(&self) -> &'static str {
-        if self.is_15m() {
-            "15m"
-        } else {
-            "5m"
+        match self.window_secs() {
+            WINDOW_SECS_1H => "1h",
+            WINDOW_SECS_15M => "15m",
+            _ => "5m",
         }
     }
     pub fn total(&self) -> u64 {
@@ -185,15 +255,21 @@ impl Bond {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.venue == Venue::Poly,
-            "bonding is restricted to Polymarket US 5-minute and 15-minute markets"
+            matches!(self.venue, Venue::Poly | Venue::Kalshi),
+            "bonding is restricted to Polymarket US and Kalshi markets"
         );
         let dur = self.window_secs();
-        let prefix = if dur == WINDOW_SECS_15M {
-            "P15M"
+        let v = if self.venue == Venue::Kalshi {
+            'K'
         } else {
-            "P5M"
+            'P'
         };
+        let span = match dur {
+            WINDOW_SECS_1H => "1H",
+            WINDOW_SECS_15M => "15M",
+            _ => "5M",
+        };
+        let prefix = format!("{v}{span}");
         ensure!(
             markets::Asset::from_name(&self.asset).is_some()
                 && self.key == format!("{prefix}:{}:{}", self.asset, self.window_start),
@@ -238,12 +314,17 @@ impl SettledBond {
 }
 
 pub fn bond_key(market: &Market) -> String {
-    let prefix = if market.window_end.saturating_sub(market.window_start) == WINDOW_SECS_15M {
-        "P15M"
+    let v = if market.venue == Venue::Kalshi {
+        'K'
     } else {
-        "P5M"
+        'P'
     };
-    format!("{prefix}:{}:{}", market.asset.name(), market.window_start)
+    let span = match market.window_end.saturating_sub(market.window_start) {
+        WINDOW_SECS_1H => "1H",
+        WINDOW_SECS_15M => "15M",
+        _ => "5M",
+    };
+    format!("{v}{span}:{}:{}", market.asset.name(), market.window_start)
 }
 
 pub fn spot_move_bps(market: &Market, spot_usd: Option<f64>) -> Option<i64> {
@@ -273,6 +354,7 @@ pub fn find_candidate(
     evaluate_candidate(market, book, poly_cash, bonds_locked, policy, now, spot_usd).ok()
 }
 
+#[allow(dead_code)]
 pub fn evaluate_candidate(
     market: &Market,
     book: &Book,
@@ -282,11 +364,34 @@ pub fn evaluate_candidate(
     now: u64,
     spot_usd: Option<f64>,
 ) -> std::result::Result<Bond, &'static str> {
+    evaluate_candidate_with_vol(
+        market,
+        book,
+        poly_cash,
+        bonds_locked,
+        policy,
+        now,
+        spot_usd,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_candidate_with_vol(
+    market: &Market,
+    book: &Book,
+    poly_cash: u64,
+    bonds_locked: u64,
+    policy: BondPolicy,
+    now: u64,
+    spot_usd: Option<f64>,
+    sigma_1m_bps: Option<f64>,
+) -> std::result::Result<Bond, &'static str> {
     if !policy.enabled {
         return Err("BOND_DISABLED");
     }
     let duration = market.window_end.saturating_sub(market.window_start);
-    if market.venue != Venue::Poly || !supported_window_secs(duration) {
+    if !matches!(market.venue, Venue::Poly | Venue::Kalshi) || !supported_window_secs(duration) {
         return Err("INVALID_MARKET");
     }
     if book.received.elapsed() > Duration::from_secs(1) {
@@ -330,11 +435,22 @@ pub fn evaluate_candidate(
                 }
                 continue;
             }
+            if let Some(sigma) = sigma_1m_bps.filter(|s| s.is_finite() && *s > 0.0) {
+                let denom = sigma.max(VOL_FLOOR_BPS_PER_MIN) * (secs_left as f64 / 60.0).sqrt();
+                let z = (m.unsigned_abs() as f64) / denom;
+                if z < DEFAULT_MIN_Z_SCORE {
+                    if reject_rank < 3 {
+                        reject_rank = 3;
+                        reject_reason = "VOL_Z_BELOW_THRESHOLD";
+                    }
+                    continue;
+                }
+            }
         }
         let mut best_fill: Option<(u64, u64, u64)> = None;
         for q in 1..=100u64 {
             let Some((cost, fee)) =
-                markets::single_leg_capped(levels, q, Venue::Poly, 1000, spec.max_price)
+                markets::single_leg_capped(levels, q, market.venue, 1000, spec.max_price)
             else {
                 break;
             };
@@ -352,7 +468,7 @@ pub fn evaluate_candidate(
         if let Some((qty, cost, fee)) = best_fill {
             let candidate = Bond {
                 key: bond_key(market),
-                venue: Venue::Poly,
+                venue: market.venue,
                 asset: market.asset.name().to_owned(),
                 market_id: market.id.clone(),
                 side_yes,
@@ -417,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_poly_5m_bond_in_final_window_and_rejects_kalshi_or_15m() {
+    fn finds_poly_and_kalshi_bonds_in_final_window_and_rejects_unsupported_durations() {
         let start = 1_798_581_600;
         let m = sample_poly_5m(start);
         let policy = BondPolicy::default(); // 2-Tier E: 120s-61s (85-93c) + 60s-5s (90-97c, 8 bps)
@@ -446,20 +562,28 @@ mod tests {
         assert_eq!(cand.spot_move_bps, Some(35));
         assert!(cand.est_net() >= MIN_NET);
 
-        // Rejects Kalshi and unsupported durations (e.g. 1h), while accepting Polymarket 15m
-        let mut kalshi = m.clone();
-        kalshi.venue = Venue::Kalshi;
-        assert!(find_candidate(
-            &kalshi,
+        // Accepts Kalshi 15m and Polymarket 15m, while rejecting unsupported durations (e.g. 30m)
+        let start_15m = 1_798_581_600; // divisible by 900
+        let mut kalshi_15m = m.clone();
+        kalshi_15m.venue = Venue::Kalshi;
+        kalshi_15m.id = "KXBTC15M-26DEC30-TEST".into();
+        kalshi_15m.window_start = start_15m;
+        kalshi_15m.window_end = start_15m + WINDOW_SECS_15M;
+        let k_cand = find_candidate(
+            &kalshi_15m,
             &b,
             50 * ONE,
             0,
             policy,
-            start + 270,
-            Some(100_350.0)
+            start_15m + 870,
+            Some(100_350.0),
         )
-        .is_none());
-        let start_15m = 1_798_581_600; // divisible by 900
+        .unwrap();
+        assert_eq!(k_cand.venue, Venue::Kalshi);
+        assert!(k_cand.is_15m());
+        assert_eq!(k_cand.key, format!("K15M:BTC:{start_15m}"));
+        assert!(k_cand.validate().is_ok());
+
         let mut m15 = m.clone();
         m15.id = "cpc-btc-updown-15m-test".into();
         m15.window_start = start_15m;
@@ -481,10 +605,10 @@ mod tests {
             start_15m + WINDOW_SECS_15M + SETTLEMENT_DELAY
         );
         assert!(cand15.validate().is_ok());
-        let mut m60 = m.clone();
-        m60.window_end = start + 3600;
+        let mut m30 = m.clone();
+        m30.window_end = start + 1800;
         assert!(
-            find_candidate(&m60, &b, 50 * ONE, 0, policy, start + 3570, Some(100_350.0)).is_none()
+            find_candidate(&m30, &b, 50 * ONE, 0, policy, start + 1770, Some(100_350.0)).is_none()
         );
     }
 
@@ -630,7 +754,35 @@ mod tests {
         .unwrap();
         assert_eq!(eth_t1.tier, 1);
 
-        // HYPE at 100s left: 20 bps rejected, 29 bps accepted as Tier 1; 8 bps accepted in Tier 2 (30s left)
+        // Tier 2 (30s left) accepts 85c at 8 bps and rejects 84c
+        let t2_85_book = sample_book(850_000, 150_000);
+        let t2_84_book = sample_book(840_000, 160_000);
+        let btc_t2_85 = find_candidate(
+            &btc,
+            &t2_85_book,
+            50 * ONE,
+            0,
+            policy,
+            start + 270,
+            Some(100_080.0),
+        )
+        .unwrap();
+        assert_eq!(btc_t2_85.tier, 2);
+        assert_eq!(
+            evaluate_candidate(
+                &btc,
+                &t2_84_book,
+                50 * ONE,
+                0,
+                policy,
+                start + 270,
+                Some(100_080.0)
+            )
+            .unwrap_err(),
+            "PRICE_OUT_OF_BAND"
+        );
+
+        // HYPE at 100s left: 25 bps rejected, 29 bps accepted as Tier 1; 8 bps accepted in Tier 2 (30s left)
         let mut hype = sample_poly_5m(start);
         hype.asset = Asset::Hype;
         hype.id = "cpchype-hype-updown-5m-test".into();
@@ -642,7 +794,7 @@ mod tests {
                 0,
                 policy,
                 start + 200,
-                Some(100_200.0)
+                Some(100_250.0)
             )
             .unwrap_err(),
             "MOVE_BELOW_THRESHOLD"
@@ -688,5 +840,91 @@ mod tests {
             .unwrap_err(),
             "OUTSIDE_WINDOW"
         );
+    }
+
+    #[test]
+    fn vol_z_guard_blocks_high_vol_spikes_and_allows_calm_entries() {
+        let start = 1_798_581_600;
+        let btc = sample_poly_5m(start);
+        let policy = BondPolicy::default();
+        let early_book = sample_book(920_000, 80_000);
+
+        // 15 bps at 100s left: under calm vol (6 bps/min -> z = 1.94 >= 1.5) accepted,
+        // under high vol (12 bps/min -> z = 0.97 < 1.5) rejected.
+        assert!(evaluate_candidate_with_vol(
+            &btc,
+            &early_book,
+            50 * ONE,
+            0,
+            policy,
+            start + 200,
+            Some(100_150.0),
+            Some(6.0),
+        )
+        .is_ok());
+        assert_eq!(
+            evaluate_candidate_with_vol(
+                &btc,
+                &early_book,
+                50 * ONE,
+                0,
+                policy,
+                start + 200,
+                Some(100_150.0),
+                Some(12.0),
+            )
+            .unwrap_err(),
+            "VOL_Z_BELOW_THRESHOLD"
+        );
+
+        // SpotVolTracker computes positive realized volatility after 5+ spaced intervals
+        let mut tracker = SpotVolTracker::default();
+        for i in 0..7u64 {
+            let px = 100_000.0 * (1.0 + if i % 2 == 0 { 0.0005 } else { -0.0005 });
+            tracker.record(Asset::Btc, start + i * 20, px);
+        }
+        let sigma = tracker.sigma_1m_bps(Asset::Btc).unwrap();
+        assert!(sigma > 5.0 && sigma < 30.0);
+    }
+
+    #[test]
+    fn supports_1h_bonding_and_expanded_crypto_assets() {
+        let start = 1_798_581_600; // aligned to 3600s
+        let mut m = sample_poly_5m(start);
+        m.asset = Asset::Xrp;
+        m.id = "xrp-updown-1h-2026-12-29-1900z".into();
+        m.window_end = start + WINDOW_SECS_1H;
+        let policy = BondPolicy::default();
+        let book = sample_book(920_000, 80_000);
+        // 90s before 1h close, XRP needs >= 15 bps in Tier 1
+        assert_eq!(
+            evaluate_candidate(
+                &m,
+                &book,
+                50 * ONE,
+                0,
+                policy,
+                start + 3510,
+                Some(100_140.0)
+            )
+            .unwrap_err(),
+            "MOVE_BELOW_THRESHOLD"
+        );
+        let cand = evaluate_candidate(
+            &m,
+            &book,
+            50 * ONE,
+            0,
+            policy,
+            start + 3510,
+            Some(100_160.0),
+        )
+        .unwrap();
+        assert!(cand.is_1h());
+        assert_eq!(cand.timeframe_label(), "1h");
+        assert_eq!(cand.key, format!("P1H:XRP:{start}"));
+        assert!(cand.validate().is_ok());
+        assert_eq!(early_tier_min_move_bps(Asset::Doge), 20);
+        assert_eq!(early_tier_min_move_bps(Asset::Zec), 25);
     }
 }

@@ -25,14 +25,14 @@ fn read_request(stream: &mut TcpStream) -> Result<(String, String)> {
             anyhow::bail!("incomplete request");
         }
         bytes.extend_from_slice(&buf[..n]);
-        anyhow::ensure!(bytes.len() <= 8192, "request too large");
+        anyhow::ensure!(bytes.len() <= 32768, "request too large");
         if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
             let head = std::str::from_utf8(&bytes[..end])?;
             let length = header(head, "Content-Length")
                 .map(|s| s.parse::<usize>())
                 .transpose()?
                 .unwrap_or(0);
-            anyhow::ensure!(length <= 1024, "body too large");
+            anyhow::ensure!(length <= 16384, "body too large");
             if bytes.len() >= end + 4 + length {
                 return Ok((
                     head.to_owned(),
@@ -295,10 +295,65 @@ fn process_memory_bytes() -> Option<u64> {
         .ok()?
         .checked_mul(1024)
 }
+fn apply_ws_keys(body: &str, ws: &Arc<crate::ws::WsHub>) -> Result<Value> {
+    let value: Value = serde_json::from_str(body)?;
+    let venue = value
+        .get("venue")
+        .and_then(Value::as_str)
+        .context("missing venue")?;
+    let action = value
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("save");
+    match (venue, action) {
+        ("kalshi", "save") => {
+            let api_key = value
+                .get("api_key")
+                .and_then(Value::as_str)
+                .context("missing Kalshi API key ID")?;
+            let pem = value
+                .get("private_key_pem")
+                .and_then(Value::as_str)
+                .context("missing Kalshi private key PEM")?;
+            ws.set_kalshi_keys(api_key, pem)?;
+            Ok(
+                json!({"ok":true,"ws":ws.status_summary(),"message":"Kalshi WebSocket key saved — connecting live"}),
+            )
+        }
+        ("kalshi", "clear") => {
+            ws.clear_kalshi_keys()?;
+            Ok(
+                json!({"ok":true,"ws":ws.status_summary(),"message":"Kalshi WebSocket key removed — using REST fallback"}),
+            )
+        }
+        ("poly", "save") => {
+            let api_key = value
+                .get("api_key")
+                .and_then(Value::as_str)
+                .context("missing Polymarket US API key ID")?;
+            let secret = value
+                .get("api_secret")
+                .and_then(Value::as_str)
+                .context("missing Polymarket US secret key")?;
+            ws.set_poly_keys(api_key, secret)?;
+            Ok(
+                json!({"ok":true,"ws":ws.status_summary(),"message":"Polymarket US WebSocket key saved — connecting live"}),
+            )
+        }
+        ("poly", "clear") => {
+            ws.clear_poly_keys()?;
+            Ok(
+                json!({"ok":true,"ws":ws.status_summary(),"message":"Polymarket US WebSocket key removed — using REST fallback"}),
+            )
+        }
+        _ => anyhow::bail!("Unsupported WebSocket key action"),
+    }
+}
 fn serve(
     mut stream: TcpStream,
     live: &Arc<Mutex<Value>>,
     controls: &crate::controls::Shared,
+    ws: &Arc<crate::ws::WsHub>,
     threshold: u128,
     interval: u64,
     cache: &Mutex<ResearchCache>,
@@ -344,7 +399,7 @@ fn serve(
                         .map(|e| format!("{e:#}"));
                     (cache.snapshot(), error)
                 };
-                ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","scanner_running":scanner_running,"paper_balance":paper_balance as f64/1_000_000.0,"revision":revision,"threshold":threshold as f64/1_000_000.0,"interval":state["polling"]["interval_secs"].as_u64().unwrap_or(interval),"live":state,"rows":data["rows"],"prices":data["prices"],"forward":data["forward"],"paper":paper,"bonding":bonding,"storage_error":storage_error,"process_memory_bytes":process_memory_bytes(),"active_log_bytes":crate::controls::LOGS.iter().filter_map(|p| fs::metadata(p).ok().map(|m|m.len())).sum::<u64>(),"dashboard_ms":request_started.elapsed().as_millis(),"telemetry":crate::telemetry::recent_summary(paper["history"][0]["time"].as_u64())}).to_string())
+                ("200 OK","application/json",json!({"mode":"NO LIVE TRADING","scanner_running":scanner_running,"paper_balance":paper_balance as f64/1_000_000.0,"revision":revision,"threshold":threshold as f64/1_000_000.0,"interval":state["polling"]["interval_secs"].as_u64().unwrap_or(interval),"live":state,"ws":ws.status_summary(),"rows":data["rows"],"prices":data["prices"],"forward":data["forward"],"paper":paper,"bonding":bonding,"storage_error":storage_error,"process_memory_bytes":process_memory_bytes(),"active_log_bytes":crate::controls::LOGS.iter().filter_map(|p| fs::metadata(p).ok().map(|m|m.len())).sum::<u64>(),"dashboard_ms":request_started.elapsed().as_millis(),"telemetry":crate::telemetry::recent_summary(paper["history"][0]["time"].as_u64())}).to_string())
             }
             _ if path.starts_with("GET /api/paper-history?") => {
                 if let Some((page, filters)) = paper_history_query(path) {
@@ -362,6 +417,20 @@ fn serve(
                         "application/json",
                         json!({"error":"Invalid history request"}).to_string(),
                     )
+                }
+            }
+            "POST /api/ws-keys HTTP/1.1" => {
+                if !authorized_action(&head) {
+                    ("403 Forbidden","application/json",json!({"ok":false,"message":"Only the local dashboard can change settings"}).to_string())
+                } else {
+                    match apply_ws_keys(&body, ws) {
+                        Ok(v) => ("200 OK", "application/json", v.to_string()),
+                        Err(e) => (
+                            "400 Bad Request",
+                            "application/json",
+                            json!({"ok":false,"message":e.to_string()}).to_string(),
+                        ),
+                    }
                 }
             }
             "POST /api/balance HTTP/1.1"
@@ -394,6 +463,7 @@ fn serve(
 pub fn start(
     live: Arc<Mutex<Value>>,
     controls: crate::controls::Shared,
+    ws: Arc<crate::ws::WsHub>,
     threshold: u128,
     interval: u64,
 ) -> Result<()> {
@@ -404,9 +474,10 @@ pub fn start(
     let receiver = Arc::new(Mutex::new(receiver));
     let cache = Arc::new(Mutex::new(ResearchCache::default()));
     for _ in 0..4 {
-        let (live, controls, receiver, cache) = (
+        let (live, controls, ws, receiver, cache) = (
             live.clone(),
             controls.clone(),
+            ws.clone(),
             receiver.clone(),
             cache.clone(),
         );
@@ -415,7 +486,7 @@ pub fn start(
                 Ok(s) => s,
                 Err(_) => break,
             };
-            let _ = serve(stream, &live, &controls, threshold, interval, &cache);
+            let _ = serve(stream, &live, &controls, &ws, threshold, interval, &cache);
         });
     }
     std::thread::spawn(move || {
@@ -447,13 +518,14 @@ mod tests {
             crate::controls::Controls::new(&root, 10_000_000, true).unwrap(),
         ));
         let live = Arc::new(Mutex::new(json!({"status":"fixture"})));
+        let ws = crate::ws::WsHub::start();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let worker = std::thread::spawn(move || {
             let cache = Mutex::new(ResearchCache::default());
             for _ in 0..2 {
                 let (stream, _) = listener.accept().unwrap();
-                serve(stream, &live, &controls, 20_000, 5, &cache).unwrap();
+                serve(stream, &live, &controls, &ws, 20_000, 5, &cache).unwrap();
             }
         });
         for (path, expected) in [

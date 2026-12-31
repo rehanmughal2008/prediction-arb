@@ -225,9 +225,13 @@ canvas{display:block;width:100%;height:235px;border-radius:var(--radius-sm);back
 .dot{width:9px;height:9px;border-radius:50%;display:inline-block}
 .paper-graph-controls{display:flex;align-items:center;justify-content:space-between;gap:10px 16px;flex-wrap:wrap;margin:0 0 12px}
 .paper-graph-controls .paper-range-group{display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px}
-.paper-range-btn{height:30px;padding:0 12px;font-size:var(--text-sm);font-weight:500;border-radius:var(--radius-sm);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text-secondary);cursor:pointer;transition:background-color 160ms var(--ease-out),border-color 160ms var(--ease-out),color 160ms var(--ease-out)}
+.paper-range-btn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;font-size:var(--text-sm);font-weight:500;border-radius:var(--radius-sm);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text-secondary);cursor:pointer;font-variant-numeric:tabular-nums;transition:background-color 160ms var(--ease-out),border-color 160ms var(--ease-out),color 160ms var(--ease-out)}
 .paper-range-btn:hover{border-color:rgba(255,255,255,0.3);color:var(--text-primary)}
 .paper-range-btn[aria-pressed="true"]{background:var(--accent-surface);border-color:var(--accent-border);color:var(--text-primary)}
+.paper-range-delta{font-size:0.78rem;font-weight:600;color:var(--text-muted)}
+.paper-range-delta:empty{display:none}
+.paper-range-delta.pos{color:var(--positive)}
+.paper-range-delta.neg{color:var(--negative)}
 .paper-note{margin-top:14px}
 
 /* Telemetry lists */
@@ -257,6 +261,12 @@ canvas{display:block;width:100%;height:235px;border-radius:var(--radius-sm);back
 .candidate-heading .small{white-space:normal;font-weight:600;color:var(--text-secondary)}
 pre{font-family:var(--font-mono);font-size:var(--text-sm);white-space:pre-wrap;overflow-wrap:anywhere;color:var(--text-secondary);background:var(--bg-canvas);border:1px solid var(--border-subtle);border-radius:var(--radius-sm);padding:12px 14px;margin:10px 0;line-height:1.5}
 textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height:145px;background:var(--bg-canvas);color:var(--text-secondary);border:1px solid var(--border-strong);padding:10px 12px;border-radius:var(--radius-sm);margin:6px 0 12px;line-height:1.45}
+.ws-key-drawer{margin-top:10px;padding-top:10px;border-top:1px solid var(--border-subtle)}
+.ws-key-drawer summary{cursor:pointer;font-size:var(--text-sm);font-weight:600;color:var(--text-secondary);user-select:none}
+.ws-key-group{display:flex;flex-direction:column;gap:6px;margin-top:10px;padding:10px;background:var(--bg-surface-subtle);border:1px solid var(--border-subtle);border-radius:var(--radius-sm)}
+.ws-key-group input,.ws-key-group textarea{width:100%;box-sizing:border-box;margin:0}
+.ws-key-textarea{height:84px;font-size:11px;padding:7px}
+.ws-key-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:2px}
 
 /* Tooltip */
 #full-title-tooltip{position:fixed;z-index:9999;max-width:min(620px,calc(100vw - 24px));padding:11px 14px;border:1px solid var(--border-strong);border-radius:var(--radius-sm);background:#070a0f;color:var(--text-primary);box-shadow:0 12px 32px rgba(0,0,0,0.65);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.5;pointer-events:none;font-size:var(--text-sm)}
@@ -433,6 +443,56 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
           <p id="priority-status" class="small">Awaiting opportunity</p>
         </div>
       </section>
+
+      <section class="panel">
+        <h2>WebSocket feeds</h2>
+        <div class="strategy-list">
+          <div class="strategy-row">
+            <div class="strategy-info">
+              <span class="strategy-name">Coinbase Spot</span>
+              <span id="ws-coinbase-state" class="small">Connecting…</span>
+            </div>
+            <span class="small">Free · No key</span>
+          </div>
+          <div class="strategy-row">
+            <div class="strategy-info">
+              <span class="strategy-name">Kalshi Book</span>
+              <span id="ws-kalshi-state" class="small">REST fallback</span>
+            </div>
+            <span id="ws-kalshi-hint" class="small"></span>
+          </div>
+          <div class="strategy-row">
+            <div class="strategy-info">
+              <span class="strategy-name">Polymarket US Book</span>
+              <span id="ws-poly-state" class="small">REST fallback</span>
+            </div>
+            <span id="ws-poly-hint" class="small"></span>
+          </div>
+        </div>
+        <details id="ws-keys-drawer" class="ws-key-drawer">
+          <summary>Manage API keys (local only)</summary>
+          <p class="small" style="margin:6px 0 0">Stored locally in gitignored <code>ws-keys.json</code>. Read-only orderbook streaming; paper trading only.</p>
+          <div class="ws-key-group">
+            <strong class="small">Kalshi WebSocket (Ed25519 or RSA PEM)</strong>
+            <input id="ws-kalshi-id" type="text" autocomplete="off" placeholder="Kalshi API Key ID (UUID)">
+            <textarea id="ws-kalshi-pem" class="ws-key-textarea" autocomplete="off" spellcheck="false" placeholder="Paste full -----BEGIN PRIVATE KEY----- ... -----END PRIVATE KEY----- block"></textarea>
+            <div class="ws-key-actions">
+              <button type="button" id="ws-kalshi-save">Save &amp; Connect</button>
+              <button type="button" id="ws-kalshi-clear" class="danger">Remove key</button>
+            </div>
+          </div>
+          <div class="ws-key-group">
+            <strong class="small">Polymarket US WebSocket</strong>
+            <input id="ws-poly-id" type="text" autocomplete="off" placeholder="Polymarket US Key ID">
+            <input id="ws-poly-secret" type="password" autocomplete="off" placeholder="Polymarket US Secret Key (base64)">
+            <div class="ws-key-actions">
+              <button type="button" id="ws-poly-save">Save &amp; Connect</button>
+              <button type="button" id="ws-poly-clear" class="danger">Remove key</button>
+            </div>
+          </div>
+          <p id="ws-keys-message" class="small status-msg" role="status"></p>
+        </details>
+      </section>
     </aside>
 
     <div class="dashboard-content" role="region" aria-label="Research and paper portfolio" tabindex="0">
@@ -564,14 +624,14 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
           <div class="paper-graph-controls">
             <span class="small muted">Timeframe</span>
             <div class="paper-range-group" id="paper-chart-range" role="group" aria-label="Balance and profit chart timeframe">
-              <button type="button" class="paper-range-btn" data-chart-range="5m" aria-pressed="false">5M</button>
-              <button type="button" class="paper-range-btn" data-chart-range="30m" aria-pressed="false">30M</button>
-              <button type="button" class="paper-range-btn" data-chart-range="1h" aria-pressed="false">1H</button>
-              <button type="button" class="paper-range-btn" data-chart-range="12h" aria-pressed="false">12H</button>
-              <button type="button" class="paper-range-btn" data-chart-range="1d" aria-pressed="false">1D</button>
-              <button type="button" class="paper-range-btn" data-chart-range="1w" aria-pressed="false">1W</button>
-              <button type="button" class="paper-range-btn" data-chart-range="1mo" aria-pressed="false">1M</button>
-              <button type="button" class="paper-range-btn" data-chart-range="all" aria-pressed="true">All</button>
+              <button type="button" class="paper-range-btn" data-chart-range="5m" aria-pressed="false"><span>5M</span><span class="paper-range-delta" data-range-delta="5m"></span></button>
+              <button type="button" class="paper-range-btn" data-chart-range="30m" aria-pressed="false"><span>30M</span><span class="paper-range-delta" data-range-delta="30m"></span></button>
+              <button type="button" class="paper-range-btn" data-chart-range="1h" aria-pressed="false"><span>1H</span><span class="paper-range-delta" data-range-delta="1h"></span></button>
+              <button type="button" class="paper-range-btn" data-chart-range="12h" aria-pressed="false"><span>12H</span><span class="paper-range-delta" data-range-delta="12h"></span></button>
+              <button type="button" class="paper-range-btn" data-chart-range="1d" aria-pressed="false"><span>1D</span><span class="paper-range-delta" data-range-delta="1d"></span></button>
+              <button type="button" class="paper-range-btn" data-chart-range="1w" aria-pressed="false"><span>1W</span><span class="paper-range-delta" data-range-delta="1w"></span></button>
+              <button type="button" class="paper-range-btn" data-chart-range="1mo" aria-pressed="false"><span>1M</span><span class="paper-range-delta" data-range-delta="1mo"></span></button>
+              <button type="button" class="paper-range-btn" data-chart-range="all" aria-pressed="true"><span>All</span><span class="paper-range-delta" data-range-delta="all"></span></button>
             </div>
           </div>
           <div class="paper-graphs">
@@ -870,8 +930,32 @@ function paperGraph(id,history,key,format,color,range){
   ctx.fillStyle=color;ctx.beginPath();ctx.arc(X(data.at(-1).time),Y(last[key]),4,0,Math.PI*2);ctx.fill();
   ctx.fillStyle=chartText;ctx.fillText(formatChartAxisTime(loT,span),75,h-10);ctx.textAlign='right';ctx.fillText(formatChartAxisTime(hiT,span),w-15,h-10);ctx.textAlign='left';
 }
+function paperRangeReturnPct(history,range,nowSecs){
+  const filtered=filterPaperHistory(history,range,nowSecs);
+  if(!filtered.length)return null;
+  if(range==='all'){
+    const last=filtered.at(-1);
+    if(Number.isFinite(last?.return_pct))return last.return_pct;
+  }
+  const start=filtered[0]?.balance,end=filtered.at(-1)?.balance;
+  if(!Number.isFinite(start)||!Number.isFinite(end)||start<=0)return null;
+  return((end-start)/start)*100;
+}
+function updatePaperRangeDeltas(history,nowSecs){
+  document.querySelectorAll('[data-range-delta]').forEach(el=>{
+    const val=paperRangeReturnPct(history,el.dataset.rangeDelta,nowSecs);
+    el.classList.remove('pos','neg');
+    if(!Number.isFinite(val)){el.textContent='';return}
+    const rounded=Math.abs(val)<0.005?0:val;
+    el.textContent=(rounded>0?'+':'')+rounded.toFixed(2)+'%';
+    if(rounded>0)el.classList.add('pos');
+    else if(rounded<0)el.classList.add('neg');
+  });
+}
 function renderPaperCharts(p){
   const history=p?.history||[];
+  const nowSecs=Math.floor(Date.now()/1000);
+  updatePaperRangeDeltas(history,nowSecs);
   paperGraph('paper-balance-chart',history,'balance',usd,'#4ade9a',paperChartRange);
   paperGraph('paper-return-chart',history,'return_pct',pct,'#60a5fa',paperChartRange);
 }
@@ -1120,6 +1204,7 @@ function render(s){
   $('storage-health').textContent=s.storage_error?'Research storage: '+s.storage_error:'Research log cache healthy · Active research logs: '+((s.active_log_bytes||0)/1048576).toFixed(2)+' MB · Process RAM: '+(s.process_memory_bytes==null?'unavailable':(s.process_memory_bytes/1048576).toFixed(1)+' MB')+' · Dashboard prep: '+(s.dashboard_ms??'—')+' ms';
   renderPaper(s.paper);
   renderBonding(s.bonding,s.revision);
+  renderWs(s.ws);
   priceChart(s.prices);
   current=s;
   const rows=s.rows||[],l=s.live||{},reviewed=rows.filter(x=>x.venue==='Cross-venue'&&x.status!=='UNVERIFIED_MATCH');
@@ -1242,6 +1327,37 @@ $('tp-save').onclick=async()=>{
   try{const r=await fetch('/api/take-profit',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('tp-enabled').checked,percent:$('tp-percent').value})});const x=await r.json();$('tp-message').textContent=x.message;if(x.ok){tpEditing=false;await update()}}
   catch(e){$('tp-message').textContent='Could not save exit settings: '+e.message}finally{b.disabled=false}
 };
+function wsLabel(st,err){
+  if(st==='connected')return {text:'Connected (WS)',cls:'small positive'};
+  if(st==='connecting')return {text:'Connecting…',cls:'small warn'};
+  if(st==='auth_error')return {text:'Auth error'+(err?': '+err:''),cls:'small negative'};
+  if(st==='disabled')return {text:'Disabled',cls:'small'};
+  return {text:'REST fallback',cls:'small'};
+}
+function renderWs(w){
+  if(!w)return;
+  const cb=wsLabel(w.coinbase_ws);$('ws-coinbase-state').textContent=cb.text;$('ws-coinbase-state').className=cb.cls;
+  const k=wsLabel(w.kalshi_ws,w.kalshi_error);$('ws-kalshi-state').textContent=k.text;$('ws-kalshi-state').className=k.cls;
+  $('ws-kalshi-hint').textContent=w.kalshi_configured?(w.kalshi_key_hint||'Key saved'):'No key';
+  $('ws-kalshi-clear').disabled=!w.kalshi_configured;
+  const p=wsLabel(w.poly_ws,w.poly_error);$('ws-poly-state').textContent=p.text;$('ws-poly-state').className=p.cls;
+  $('ws-poly-hint').textContent=w.poly_configured?(w.poly_key_hint||'Key saved'):'No key';
+  $('ws-poly-clear').disabled=!w.poly_configured;
+}
+async function postWsKeys(payload,btn,clearIds){
+  btn.disabled=true;$('ws-keys-message').textContent='Saving…';
+  try{
+    const r=await fetch('/api/ws-keys',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify(payload)});
+    const x=await r.json();
+    $('ws-keys-message').textContent=x.message||(x.ok?'Updated':'Failed');
+    if(x.ok){(clearIds||[]).forEach(id=>$(id).value='');if(x.ws)renderWs(x.ws);await update()}
+  }catch(e){$('ws-keys-message').textContent='Could not update keys: '+e.message}
+  finally{btn.disabled=false}
+}
+$('ws-kalshi-save').onclick=()=>postWsKeys({venue:'kalshi',action:'save',api_key:$('ws-kalshi-id').value,private_key_pem:$('ws-kalshi-pem').value},$('ws-kalshi-save'),['ws-kalshi-id','ws-kalshi-pem']);
+$('ws-kalshi-clear').onclick=()=>{if(confirm('Remove saved Kalshi WebSocket key and switch back to REST fallback?'))postWsKeys({venue:'kalshi',action:'clear'},$('ws-kalshi-clear'),['ws-kalshi-id','ws-kalshi-pem'])};
+$('ws-poly-save').onclick=()=>postWsKeys({venue:'poly',action:'save',api_key:$('ws-poly-id').value,api_secret:$('ws-poly-secret').value},$('ws-poly-save'),['ws-poly-id','ws-poly-secret']);
+$('ws-poly-clear').onclick=()=>{if(confirm('Remove saved Polymarket US WebSocket key and switch back to REST fallback?'))postWsKeys({venue:'poly',action:'clear'},$('ws-poly-clear'),['ws-poly-id','ws-poly-secret'])};
 $('paper-chart-range').addEventListener('click',e=>{const btn=e.target.closest('[data-chart-range]');if(!btn)return;paperChartRange=btn.dataset.chartRange;document.querySelectorAll('[data-chart-range]').forEach(el=>el.setAttribute('aria-pressed',String(el===btn)));renderPaperCharts(current?.paper)});
 $('paper-filters').addEventListener('change',()=>{resetPaperHistoryPage();renderPaperTrades(current?.paper)});
 $('paper-filter-clear').onclick=()=>{document.querySelectorAll('[data-paper-filter]').forEach(input=>input.checked=false);resetPaperHistoryPage();renderPaperTrades(current?.paper)};
