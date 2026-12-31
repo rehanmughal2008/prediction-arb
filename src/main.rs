@@ -812,6 +812,7 @@ impl Scanner {
             ));
         }
         audit.value["api_usage"] = api.metrics();
+        audit.value["ws"] = api.ws_status();
         if let Ok(mut state) = live.lock() {
             state["api_usage"] = audit.value["api_usage"].clone();
         }

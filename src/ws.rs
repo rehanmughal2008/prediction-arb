@@ -916,19 +916,19 @@ fn sign_poly_ws(secret_b64: &str, ts_ms: u128, path: &str) -> Result<String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(sig))
 }
 
-fn apply_poly_ws_message(books: &mut HashMap<String, Book>, v: &Value) {
+fn apply_poly_ws_message(books: &mut HashMap<String, Book>, v: &Value) -> bool {
     let payload = if v.get("marketData").is_some() {
         v.clone()
     } else if v.get("marketSlug").is_some() {
         json!({ "marketData": v })
     } else {
-        return;
+        return false;
     };
     let Some(slug) = payload
         .pointer("/marketData/marketSlug")
         .and_then(Value::as_str)
     else {
-        return;
+        return false;
     };
     if let Ok((yes, no, server_time)) = crate::markets::parse_p(&payload, slug) {
         let server_time = server_time.or_else(|| Some(crate::markets::utc_format(crate::now())));
@@ -942,7 +942,9 @@ fn apply_poly_ws_message(books: &mut HashMap<String, Book>, v: &Value) {
                 server_time,
             },
         );
+        return true;
     }
+    false
 }
 
 fn poly_subscribe_cmd(req_seq: u64, slugs: &[String]) -> Value {
@@ -1009,10 +1011,11 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                 backoff = Duration::from_secs(1);
                 let mut subscribed: HashSet<String> = HashSet::new();
                 let mut last_rx = Instant::now();
+                let mut last_data_rx = Instant::now();
                 {
                     let mut g = state.lock().unwrap();
                     g.poly_connected = true;
-                    g.poly_last_rx = Some(last_rx);
+                    g.poly_last_rx = Some(last_data_rx);
                     g.poly_error = None;
                 }
 
@@ -1058,6 +1061,7 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                         }
                     }
                     if !pending.is_empty() {
+                        let was_empty = subscribed.is_empty();
                         let cmd = poly_subscribe_cmd(req_seq, &pending);
                         req_seq += 1;
                         if let Err(e) = ws.send(Message::Text(cmd.to_string())).await {
@@ -1066,6 +1070,10 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                         }
                         for s in pending {
                             subscribed.insert(s);
+                        }
+                        if was_empty {
+                            last_data_rx = Instant::now();
+                            state.lock().unwrap().poly_last_rx = Some(last_data_rx);
                         }
                     }
 
@@ -1082,6 +1090,11 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                                 let _ = ws.close(None).await;
                                 break;
                             }
+                            if !subscribed.is_empty() && last_data_rx.elapsed() > Duration::from_secs(45) {
+                                disconnect_reason = Some("data stall (no marketData frames > 45s)".to_owned());
+                                let _ = ws.close(None).await;
+                                break;
+                            }
                             if let Err(e) = ws.send(Message::Ping(Vec::new())).await {
                                 disconnect_reason = Some(format!("ping failed: {e}"));
                                 break;
@@ -1092,21 +1105,21 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                                 Some(Ok(Message::Text(txt))) => {
                                     last_rx = Instant::now();
                                     let mut g = state.lock().unwrap();
-                                    g.poly_last_rx = Some(last_rx);
                                     if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                                         if let Some(err_txt) = v.get("error").filter(|e| !e.is_null()) {
                                             g.poly_error = Some(err_txt.to_string());
                                         }
-                                        apply_poly_ws_message(&mut g.poly_books, &v);
+                                        if apply_poly_ws_message(&mut g.poly_books, &v) {
+                                            last_data_rx = last_rx;
+                                            g.poly_last_rx = Some(last_data_rx);
+                                        }
                                     }
                                 }
                                 Some(Ok(Message::Pong(_))) => {
                                     last_rx = Instant::now();
-                                    state.lock().unwrap().poly_last_rx = Some(last_rx);
                                 }
                                 Some(Ok(Message::Ping(p))) => {
                                     last_rx = Instant::now();
-                                    state.lock().unwrap().poly_last_rx = Some(last_rx);
                                     if let Err(e) = ws.send(Message::Pong(p)).await {
                                         disconnect_reason = Some(format!("pong failed: {e}"));
                                         break;

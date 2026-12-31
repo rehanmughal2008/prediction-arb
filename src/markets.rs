@@ -652,6 +652,16 @@ impl Api {
     pub fn sigma_1m_bps(&self, asset: Asset) -> Option<f64> {
         self.ws.sigma_1m_bps(asset)
     }
+    pub fn ws_status(&self) -> Value {
+        let s = self.ws.status_summary();
+        json!({
+            "coinbase_ws": s["coinbase_ws"],
+            "kalshi_ws": s["kalshi_ws"],
+            "kalshi_error": s["kalshi_error"],
+            "poly_ws": s["poly_ws"],
+            "poly_error": s["poly_error"],
+        })
+    }
     pub fn metrics(&self) -> Value {
         let cooldown = *self.rate_limit_until.lock().unwrap();
         let mut metrics = self.metrics.lock().unwrap();

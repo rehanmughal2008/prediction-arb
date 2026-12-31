@@ -226,6 +226,28 @@ impl Trade {
         };
         paid * self.exec.left[i] / self.exec.filled[i].max(1)
     }
+    fn locked_basis(&self) -> u64 {
+        let raw = self.basis(0) + self.basis(1);
+        if self.impaired() {
+            let recovered = self.exec.proceeds[0].saturating_add(self.exec.proceeds[1]);
+            raw.min(self.total().saturating_sub(recovered))
+        } else {
+            raw
+        }
+    }
+    fn venue_locked_basis(&self) -> (u64, u64) {
+        let (b0, b1) = (self.basis(0), self.basis(1));
+        if !self.impaired() {
+            return (b0, b1);
+        }
+        let target = self.locked_basis();
+        let raw = b0 + b1;
+        if raw == 0 || target >= raw {
+            return (b0, b1);
+        }
+        let k = (u128::from(b0) * u128::from(target) / u128::from(raw)) as u64;
+        (k, target.saturating_sub(k))
+    }
     fn kalshi_total(&self) -> u64 {
         self.kalshi_cost + self.kalshi_fee + self.kalshi_reserve
     }
@@ -791,17 +813,16 @@ impl State {
         k + p
     }
     fn arb_locked(&self) -> u64 {
-        self.open
-            .iter()
-            .map(|t| t.basis(0) + t.basis(1))
-            .sum::<u64>()
+        self.open.iter().map(Trade::locked_basis).sum::<u64>()
     }
     fn venue_locked(&self) -> (u64, u64) {
         let (kl, pl) = self.leads_locked_by_venue();
         let (kb, pb) = self.bonds_locked_by_venue();
-        let k_locked: u64 = self.open.iter().map(|t| t.basis(0)).sum::<u64>() + kb + kl;
-        let p_locked: u64 = self.open.iter().map(|t| t.basis(1)).sum::<u64>() + pb + pl;
-        (k_locked, p_locked)
+        let (ka, pa) = self.open.iter().fold((0u64, 0u64), |(ak, ap), t| {
+            let (tk, tp) = t.venue_locked_basis();
+            (ak + tk, ap + tp)
+        });
+        (ka + kb + kl, pa + pb + pl)
     }
     fn locked(&self) -> u64 {
         self.arb_locked() + self.bonds_locked() + self.leads_locked()
@@ -2263,9 +2284,10 @@ impl Ledger {
         } else {
             Some(wins as f64 / s.bonds_settled.len() as f64 * 100.0)
         };
+        let (_, poly_locked) = s.bonds_locked_by_venue();
         let locked = s.bonds_locked();
-        let cap = s.bond_policy.poly_cap(s.poly_cash, locked);
-        let available = s.bond_policy.available_budget(s.poly_cash, locked);
+        let cap = s.bond_policy.poly_cap(s.poly_cash, poly_locked);
+        let available = s.bond_policy.available_budget(s.poly_cash, poly_locked);
         let arb_reserve = s.poly_cash.saturating_sub(available);
         let pending = s
             .bonds_open
@@ -2278,7 +2300,7 @@ impl Ledger {
             let tf = b.timeframe_label();
             rows.push(json!({
                 "key": b.key,
-                "venue": format!("Polymarket US {tf}"),
+                "venue": format!("{} {tf}", b.venue.name()),
                 "timeframe": tf,
                 "asset": b.asset,
                 "market_id": b.market_id,
@@ -2305,7 +2327,7 @@ impl Ledger {
             let tf = b.timeframe_label();
             rows.push(json!({
                 "key": b.key,
-                "venue": format!("Polymarket US {tf}"),
+                "venue": format!("{} {tf}", b.venue.name()),
                 "timeframe": tf,
                 "asset": b.asset,
                 "market_id": b.market_id,
@@ -2620,6 +2642,32 @@ mod tests {
         p.settle_one("BTC:0", 960, true, true).unwrap();
         assert_eq!(p.cash_by_venue(), (6_325_000, 2_925_000));
         assert_eq!(p.equity(), 9_250_000);
+        drop(p);
+        fs::remove_dir_all(r).unwrap();
+    }
+    #[test]
+    fn partial_exit_does_not_inflate_equity_or_history() {
+        let r = root();
+        let mut p = Ledger::load(&r, 10 * ONE, 1).unwrap();
+        open(&mut p, "BTC:0", "BTC", estimate()).unwrap();
+        let total = p.state.open[0].total();
+        // Winning Poly leg sells for $3.50 (above its ~$2.075 basis, below total ~$4.15)
+        // while Kalshi leg fails to sell: equity must NOT inflate above starting $10.
+        let mut x = Execution::full(5);
+        x.left = [5, 0];
+        x.proceeds = [0, 3_500_000];
+        x.fees = [0, 20_000];
+        p.reduce("BTC:0", 20, x).unwrap();
+        assert_eq!(p.equity(), 10 * ONE);
+        assert_eq!(p.state.history.last().unwrap().1, 10 * ONE);
+        // Verify replay produces identical non-inflated equity and history.
+        drop(p);
+        let mut p = Ledger::load(&r, 10 * ONE, 1).unwrap();
+        assert_eq!(p.equity(), 10 * ONE);
+        assert_eq!(p.state.history.last().unwrap().1, 10 * ONE);
+        // When remaining Kalshi leg settles at $0, equity drops cleanly by unrecovered basis.
+        p.settle_one("BTC:0", 960, false, true).unwrap();
+        assert_eq!(p.equity(), 10 * ONE - total + 3_500_000);
         drop(p);
         fs::remove_dir_all(r).unwrap();
     }
