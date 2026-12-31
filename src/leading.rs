@@ -15,8 +15,26 @@ pub const SETTLEMENT_DELAY: u64 = 60;
 pub const CONFIRM_DELAY: Duration = Duration::from_millis(250);
 /// Minimum Take-Profit floor (15.0%) for unhedged Leading trades to avoid negative-skew scalping.
 pub const MIN_TP_BPS: u64 = 1500;
+/// Minimum Take-Profit floor (25.0%) for higher-volatility HYPE Leading breakouts.
+pub const HYPE_MIN_TP_BPS: u64 = 2500;
 /// Stop-Loss threshold (-25.0% of committed capital) for open Leading trades.
 pub const STOP_LOSS_BPS: u64 = 2500;
+/// Wider Stop-Loss threshold (-45.0%) for smaller-size HYPE Leading trades to avoid spread whipsaws.
+pub const HYPE_STOP_LOSS_BPS: u64 = 4500;
+pub fn min_tp_bps(asset: &str) -> u64 {
+    if asset == "HYPE" {
+        HYPE_MIN_TP_BPS
+    } else {
+        MIN_TP_BPS
+    }
+}
+pub fn stop_loss_bps(asset: &str) -> u64 {
+    if asset == "HYPE" {
+        HYPE_STOP_LOSS_BPS
+    } else {
+        STOP_LOSS_BPS
+    }
+}
 /// Maximum downward price drop per contract (2.0c) allowed during the fill delay before aborting as a falling knife.
 pub const MAX_DROP_PER_CONTRACT_MICRO: i64 = 20_000;
 
@@ -61,6 +79,19 @@ impl Default for LeadPolicy {
 }
 
 impl LeadPolicy {
+    pub fn for_asset(self, asset: markets::Asset) -> Self {
+        if asset == markets::Asset::Hype {
+            Self {
+                min_gap_micro: self.min_gap_micro.max(60_000),
+                min_spot_impulse_bps: self.min_spot_impulse_bps.max(20),
+                min_price: self.min_price.max(400_000),
+                max_trade_usd: self.max_trade_usd.min(2 * ONE),
+                ..self
+            }
+        } else {
+            self
+        }
+    }
     pub fn trade_budget(self, venue_cash: u64) -> u64 {
         let pct_cap = venue_cash.saturating_mul(self.max_venue_pct) / 100;
         pct_cap.min(self.max_trade_usd).min(venue_cash)
@@ -524,5 +555,24 @@ mod tests {
             .unwrap_err(),
             "NO_LEAD_SIGNAL"
         );
+    }
+    #[test]
+    fn hype_policy_tightens_breakout_filters_caps_size_and_widens_tp_sl() {
+        let base = LeadPolicy::default();
+        let hype = base.for_asset(markets::Asset::Hype);
+        let btc = base.for_asset(markets::Asset::Btc);
+        assert_eq!(hype.min_gap_micro, 60_000);
+        assert_eq!(hype.min_spot_impulse_bps, 20);
+        assert_eq!(hype.min_price, 400_000);
+        assert_eq!(hype.max_trade_usd, 2 * ONE);
+        assert_eq!(hype.trade_budget(50 * ONE), 2 * ONE);
+        assert_eq!(min_tp_bps("HYPE"), 2500);
+        assert_eq!(stop_loss_bps("HYPE"), 4500);
+        assert_eq!(btc.min_gap_micro, 40_000);
+        assert_eq!(btc.min_spot_impulse_bps, 12);
+        assert_eq!(btc.min_price, 200_000);
+        assert_eq!(btc.max_trade_usd, 5 * ONE);
+        assert_eq!(min_tp_bps("BTC"), 1500);
+        assert_eq!(stop_loss_bps("BTC"), 2500);
     }
 }

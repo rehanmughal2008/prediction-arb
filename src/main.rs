@@ -1218,11 +1218,11 @@ impl Scanner {
                     let raw_policy = guard.ledger.take_profit_policy();
                     let lead_tp_policy = paper::TakeProfitPolicy {
                         enabled: raw_policy.enabled,
-                        bps: raw_policy.bps.max(leading::MIN_TP_BPS),
+                        bps: raw_policy.bps.max(leading::min_tp_bps(&l.asset)),
                     };
                     let rebalancing = guard.ledger.needs_rebalance();
-                    let stop_threshold =
-                        -(i128::from(l.total()) * i128::from(leading::STOP_LOSS_BPS) / 10_000);
+                    let sl_bps = leading::stop_loss_bps(&l.asset);
+                    let stop_threshold = -(i128::from(l.total()) * i128::from(sl_bps) / 10_000);
                     let hit_stop = current_net <= stop_threshold;
                     let hit_tp = lead_tp_policy.meets(l.total(), current_net)
                         || (rebalancing && current_net > 0);
@@ -1427,33 +1427,35 @@ impl Scanner {
                     continue;
                 };
                 let current_net = exit.net() - i128::from(l.total());
-                let stop_threshold =
-                    -(i128::from(l.total()) * i128::from(leading::STOP_LOSS_BPS) / 10_000);
+                let sl_bps = leading::stop_loss_bps(&l.asset);
+                let stop_threshold = -(i128::from(l.total()) * i128::from(sl_bps) / 10_000);
                 let sl_recovered_during_delay = is_stop && current_net > stop_threshold;
-                // Once a stop-loss IOC sell is submitted before the delay, a real order
-                // still executes at the post-delay bid even if price recovers during latency.
                 let still_valid = if is_stop {
-                    exit.net() >= 0
+                    exit.net() >= 0 && !sl_recovered_during_delay
                 } else {
                     exit.net() >= 0
                         && (policy.meets(l.total(), current_net)
                             || (rebalancing && current_net > 0))
                 };
                 if !still_valid {
-                    audit.push("leads", json!({"key": l.key, "status": if is_stop { "SL_NEGATIVE_PROCEEDS" } else { "TP_BELOW_TARGET" }, "net_micro": current_net}));
+                    let status = if is_stop {
+                        if sl_recovered_during_delay {
+                            "SL_RECOVERED"
+                        } else {
+                            "SL_NEGATIVE_PROCEEDS"
+                        }
+                    } else {
+                        "TP_BELOW_TARGET"
+                    };
+                    audit.push("leads", json!({"key": l.key, "asset": l.asset, "status": status, "net_micro": current_net}));
                     continue;
                 }
                 let Ok(mut g) = controls::lock_revision(control, revision) else {
                     continue;
                 };
                 let res = if is_stop {
-                    g.ledger.stop_loss_lead(
-                        &l.key,
-                        now(),
-                        exit.gross,
-                        exit.fee,
-                        leading::STOP_LOSS_BPS,
-                    )
+                    g.ledger
+                        .stop_loss_lead(&l.key, now(), exit.gross, exit.fee, sl_bps)
                 } else {
                     g.ledger
                         .take_profit_lead(&l.key, now(), exit.gross, exit.fee, policy.bps)
@@ -1472,7 +1474,7 @@ impl Scanner {
                             "exit_fee_micro": exit.fee,
                             "net_micro": settled.net(),
                             "return_pct": ret_pct,
-                            "target_pct": if is_stop { -(leading::STOP_LOSS_BPS as f64 / 100.0) } else { policy.bps as f64 / 100.0 },
+                            "target_pct": if is_stop { -(sl_bps as f64 / 100.0) } else { policy.bps as f64 / 100.0 },
                             "sl_recovered_during_delay": sl_recovered_during_delay,
                         }),
                     );
@@ -2113,6 +2115,7 @@ impl Scanner {
             let ks = execution::stressed(kb);
             let ps = execution::stressed(pb);
             let impulse = impulses.get(&pair.kalshi.asset).copied();
+            let asset_policy = policy.for_asset(pair.kalshi.asset);
             match leading::evaluate_pair(
                 &pair.kalshi,
                 &pair.poly,
@@ -2121,7 +2124,7 @@ impl Scanner {
                 &ks,
                 &ps,
                 cash,
-                policy,
+                asset_policy,
                 now(),
                 impulse,
             ) {
@@ -2202,7 +2205,9 @@ impl Scanner {
             } else {
                 p_cash
             };
-            let budget = policy.trade_budget(venue_cash);
+            let budget = policy
+                .for_asset(sig.lag_market.asset)
+                .trade_budget(venue_cash);
             let fill = execution::sweep(
                 levels,
                 sig.lag_market.venue,
