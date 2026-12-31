@@ -392,7 +392,7 @@ fn source_fresh(s: &str) -> bool {
     source_fresh_within(s, 10_000)
 }
 fn arb_source_fresh(s: &str) -> bool {
-    source_fresh_within(s, 2_000)
+    source_fresh_within(s, 4_000)
 }
 fn fresh_book(b: &Book, venue: Venue) -> bool {
     b.elapsed <= 1000
