@@ -1074,7 +1074,7 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                                 g.poly_books.remove(s);
                             }
                         }
-                        if subscribed.len() > 64 {
+                        if subscribed.len() > 20 {
                             disconnect_reason =
                                 Some("recycling socket to clear stale subscriptions".to_owned());
                             let _ = ws.close(None).await;
@@ -1125,16 +1125,30 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                             match msg {
                                 Some(Ok(Message::Text(txt))) => {
                                     last_rx = Instant::now();
-                                    let mut g = state.lock().unwrap();
-                                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                                        if let Some(err_txt) = v.get("error").filter(|e| !e.is_null()) {
-                                            g.poly_error = Some(err_txt.to_string());
+                                    let mut hit_sub_cap = false;
+                                    {
+                                        let mut g = state.lock().unwrap();
+                                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                            if let Some(err_txt) = v.get("error").filter(|e| !e.is_null()) {
+                                                let err_s = err_txt.to_string();
+                                                if err_s.to_ascii_lowercase().contains("max subscriptions") {
+                                                    hit_sub_cap = true;
+                                                }
+                                                g.poly_error = Some(err_s);
+                                            }
+                                            if apply_poly_ws_message(&mut g.poly_books, &v) {
+                                                last_data_rx = last_rx;
+                                                g.poly_last_rx = Some(last_data_rx);
+                                                g.poly_error = None;
+                                            }
                                         }
-                                        if apply_poly_ws_message(&mut g.poly_books, &v) {
-                                            last_data_rx = last_rx;
-                                            g.poly_last_rx = Some(last_data_rx);
-                                            g.poly_error = None;
-                                        }
+                                    }
+                                    if hit_sub_cap {
+                                        disconnect_reason = Some(
+                                            "max subscriptions reached; recycling socket".to_owned(),
+                                        );
+                                        let _ = ws.close(None).await;
+                                        break;
                                     }
                                 }
                                 Some(Ok(Message::Pong(_))) => {
