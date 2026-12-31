@@ -2792,6 +2792,12 @@ mod tests {
             fees: [20_000, 0],
             slip: 0,
         };
+        let unwind_est = Estimate {
+            no_cost: 0,
+            no_fee: 0,
+            fees: 50_000,
+            ..estimate()
+        };
         assert!(p
             .open(
                 "ETH:0".into(),
@@ -2804,7 +2810,7 @@ mod tests {
                 1000,
                 20,
                 900,
-                estimate(),
+                unwind_est,
                 false,
                 unwind_exec,
             )
