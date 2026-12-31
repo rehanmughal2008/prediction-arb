@@ -412,7 +412,7 @@ fn check(
             let ok_profit = if *rebalance_exit {
                 net > 0
             } else {
-                policy.meets(trade.total(), net)
+                trade.meets_arb_tp(*policy, net)
             };
             ensure!(
                 ke.net() >= 0 && pe.net() >= 0 && ok_profit,
@@ -658,7 +658,7 @@ fn execute(
                 && (if *rebalance_exit {
                     net > 0
                 } else {
-                    policy.meets(trade.total(), net)
+                    trade.meets_arb_tp(*policy, net)
                 })
             {
                 event["estimate"] = exit_details(trade, k, p);

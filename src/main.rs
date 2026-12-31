@@ -1166,7 +1166,7 @@ impl Scanner {
                         && timing(k, p)
                         && !force
                     {
-                        if policy.meets(t.total(), current_net) {
+                        if t.meets_arb_tp(policy, current_net) {
                             self.priority.push(priority::Candidate::exit(
                                 t.clone(),
                                 policy,

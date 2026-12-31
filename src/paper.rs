@@ -235,6 +235,12 @@ impl Trade {
     pub fn payout(&self) -> u64 {
         self.qty * ONE
     }
+    pub fn estimated_settlement_net(&self) -> i128 {
+        i128::from(self.payout()) - i128::from(self.total())
+    }
+    pub fn meets_arb_tp(&self, policy: TakeProfitPolicy, net: i128) -> bool {
+        policy.meets(self.total(), net) && net >= self.estimated_settlement_net()
+    }
     fn cost(&self) -> u64 {
         self.kalshi_cost + self.poly_cost
     }
@@ -2822,6 +2828,28 @@ mod tests {
         assert_eq!(replay.open_trades().len(), 1);
         assert_eq!(replay.open_trades()[0].key, "BTC:0#2");
         drop(replay);
+        fs::remove_file(r.join(FILE)).unwrap();
+        fs::remove_dir(r).unwrap();
+    }
+    #[test]
+    fn arb_tp_never_closes_below_estimated_settlement_net() {
+        let r = root();
+        let mut p = Ledger::load(&r, 100 * ONE, 1).unwrap();
+        assert!(open(&mut p, "BTC:0", "BTC", estimate()).unwrap());
+        let t = p.open_trades().pop().unwrap();
+        // total = $4.15, payout = $5.00 -> estimated_settlement_net = +$0.85 (20.48%)
+        assert_eq!(t.estimated_settlement_net(), 850_000);
+        let policy = TakeProfitPolicy {
+            enabled: true,
+            bps: 350,
+        };
+        // +$0.40 clears 3.5% policy but is below +$0.85 settlement net -> hold
+        assert!(policy.meets(t.total(), 400_000));
+        assert!(!t.meets_arb_tp(policy, 400_000));
+        // +$0.85 and +$0.95 match/beat settlement net -> take profit
+        assert!(t.meets_arb_tp(policy, 850_000));
+        assert!(t.meets_arb_tp(policy, 950_000));
+        drop(p);
         fs::remove_file(r.join(FILE)).unwrap();
         fs::remove_dir(r).unwrap();
     }
