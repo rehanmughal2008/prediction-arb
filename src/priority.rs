@@ -1,10 +1,17 @@
 use super::*;
 use std::collections::HashSet;
 
-const MIN_NET: i128 = 20_000;
+pub const MIN_NET: i128 = 100_000;
 const SLOT: Duration = Duration::from_millis(500);
 const CONFIRM_WAIT: Duration = Duration::from_millis(250);
 const KALSHI_ENTRY_CUSHION_MAX: u64 = 15_000;
+pub const MAX_ARB_VENUE_SPREAD_MICRO: u64 = 40_000;
+pub fn tight_arb_spread(b: &Book) -> bool {
+    let (Some(y), Some(n)) = (b.yes.first(), b.no.first()) else {
+        return false;
+    };
+    y.price.saturating_add(n.price).saturating_sub(ONE) <= MAX_ARB_VENUE_SPREAD_MICRO
+}
 
 #[derive(Clone)]
 pub enum Candidate {
@@ -312,6 +319,7 @@ fn check(
     event["kalshi_timestamp"] = json!(k.server_time);
     event["poly_timestamp"] = json!(p.server_time);
     ensure!(timing(k, p), "quote freshness or inter-venue skew rejected");
+    let spread_ok = tight_arb_spread(k) && tight_arb_spread(p);
     let (k, p) = (&execution::stressed(k), &execution::stressed(p));
     before_deadline(deadline)?;
     let mut g = controls::lock_revision(control, revision)?;
@@ -324,6 +332,11 @@ fn check(
         } => {
             ensure!(auto_paper_enabled(), "automatic paper entry disabled");
             ensure!(g.ledger.arb_enabled(), "15m arbitrage strategy paused");
+            ensure!(
+                pair.kalshi.asset != markets::Asset::Hype,
+                "HYPE excluded from 15m arb"
+            );
+            ensure!(spread_ok, "venue bid-ask spread too wide for safe hedge");
             ensure!(
                 !g.ledger.needs_rebalance(),
                 "rebalance in progress; new entries paused"
@@ -1068,5 +1081,29 @@ mod tests {
         );
         drop(shared);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn tight_arb_spread_rejects_wide_or_one_sided_books() {
+        let mk = |yes, no| Book {
+            yes: yes
+                .into_iter()
+                .map(|price| markets::Level { price, qty: 10 })
+                .collect(),
+            no: no
+                .into_iter()
+                .map(|price| markets::Level { price, qty: 10 })
+                .collect(),
+            elapsed: 10,
+            received: Instant::now(),
+            server_time: None,
+        };
+        // 2c spread (51c + 51c = $1.02) -> allowed
+        assert!(tight_arb_spread(&mk(vec![510_000], vec![510_000])));
+        // 4c spread (52c + 52c = $1.04) -> allowed at boundary
+        assert!(tight_arb_spread(&mk(vec![520_000], vec![520_000])));
+        // 8c spread (54c + 54c = $1.08, HYPE-like) -> rejected
+        assert!(!tight_arb_spread(&mk(vec![540_000], vec![540_000])));
+        // One-sided book -> rejected
+        assert!(!tight_arb_spread(&mk(vec![500_000], vec![])));
     }
 }

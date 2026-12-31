@@ -1326,7 +1326,9 @@ impl Scanner {
                             && !rebalancing
                             && secs_left >= cutoff
                         {
-                            if guard
+                            if pair.kalshi.asset == markets::Asset::Hype {
+                                decision = "ASSET_EXCLUDED_FROM_ARB";
+                            } else if guard
                                 .ledger
                                 .next_arb_key(asset, pair.kalshi.window_start, now())
                                 .is_none()
@@ -1334,13 +1336,17 @@ impl Scanner {
                                 decision = "ALREADY_TRADED_WINDOW";
                             } else if force {
                                 decision = "RESEARCH_ONLY";
+                            } else if !priority::tight_arb_spread(k)
+                                || !priority::tight_arb_spread(p)
+                            {
+                                decision = "SPREAD_TOO_WIDE";
                             } else if let Some((candidate, reverse)) = best_cross(paper_directions(
                                 k,
                                 p,
                                 pair,
                                 guard.ledger.arb_entry_cash(),
                             )) {
-                                if candidate.net >= 20_000 && timing(k, p) {
+                                if candidate.net >= priority::MIN_NET && timing(k, p) {
                                     decision = "PRIORITY_QUEUED";
                                     self.priority.push(priority::Candidate::entry(
                                         pair.clone(),
