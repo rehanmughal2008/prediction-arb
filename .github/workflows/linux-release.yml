@@ -23,16 +23,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          retry() {
+            local n=1
+            until "$@"; do
+              if [ "$n" -ge 4 ]; then
+                return 1
+              fi
+              echo "Attempt $n failed; retrying in $((n * 5))s..."
+              sleep $((n * 5))
+              n=$((n + 1))
+            done
+          }
           if ! gh release view chromebook-latest >/dev/null 2>&1; then
             gh release create chromebook-latest \
               --title "Chromebook latest build" \
               --notes "Automated x86_64 Linux release for Chromebook collector." \
-              --latest=false
+              --latest=false || retry gh release view chromebook-latest >/dev/null 2>&1
           fi
-          gh release upload chromebook-latest \
+          retry gh release upload chromebook-latest \
             prediction-arb-linux-x86_64 \
             prediction-arb-linux-x86_64.sha256 \
             build-commit.txt \
             --clobber
-          gh release edit chromebook-latest \
+          retry gh release edit chromebook-latest \
             --notes "Built from commit ${GITHUB_SHA}"
