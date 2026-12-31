@@ -150,35 +150,70 @@ test('incomplete marks never become portfolio P&L, including bonds',()=>{
  assert.ok(['-','—'].includes(run([b])));
 });
 
-test('chart timeframe filter slices hour, day, week, and all with carry-forward anchor', () => {
+test('chart timeframe filter slices 5m, 30m, 1h, 12h, 1d, 1w, 1mo, and all with carry-forward anchor', () => {
   const code = html.match(/const PAPER_CHART_RANGES=[\s\S]*?(?=function formatChartAxisTime\()/);
   assert.ok(code, 'filterPaperHistory helper exists');
   const ctx = vm.createContext({});
   vm.runInContext(code[0], ctx);
-  const now = 1_000_000;
+  const now = 5_000_000;
   const pts = [
-    { time: now - 700_000, balance: 50, return_pct: 0 },
+    { time: now - 3_000_000, balance: 50, return_pct: 0 },
+    { time: now - 700_000, balance: 52, return_pct: 4 },
     { time: now - 200_000, balance: 55, return_pct: 10 },
+    { time: now - 50_000, balance: 58, return_pct: 16 },
     { time: now - 10_000, balance: 60, return_pct: 20 },
+    { time: now - 2_000, balance: 61, return_pct: 22 },
     { time: now - 600, balance: 62, return_pct: 24 },
+    { time: now - 120, balance: 63, return_pct: 26 },
   ];
-  assert.equal(ctx.filterPaperHistory(pts, 'all', now).length, 4);
-  const hour = Array.from(ctx.filterPaperHistory(pts, 'hour', now));
-  assert.deepEqual(hour.map(p => [p.time, p.balance]), [
+  assert.equal(ctx.filterPaperHistory(pts, 'all', now).length, 8);
+  assert.deepEqual(Array.from(ctx.filterPaperHistory(pts, '5m', now)).map(p => [p.time, p.balance]), [
+    [now - 300, 62],
+    [now - 120, 63],
+  ]);
+  assert.deepEqual(Array.from(ctx.filterPaperHistory(pts, '30m', now)).map(p => [p.time, p.balance]), [
+    [now - 1800, 61],
+    [now - 600, 62],
+    [now - 120, 63],
+  ]);
+  assert.deepEqual(Array.from(ctx.filterPaperHistory(pts, '1h', now)).map(p => [p.time, p.balance]), [
     [now - 3600, 60],
+    [now - 2000, 61],
     [now - 600, 62],
+    [now - 120, 63],
   ]);
-  const day = Array.from(ctx.filterPaperHistory(pts, 'day', now));
-  assert.deepEqual(day.map(p => [p.time, p.balance]), [
+  assert.deepEqual(Array.from(ctx.filterPaperHistory(pts, '12h', now)).map(p => [p.time, p.balance]), [
+    [now - 43200, 58],
+    [now - 10000, 60],
+    [now - 2000, 61],
+    [now - 600, 62],
+    [now - 120, 63],
+  ]);
+  assert.deepEqual(Array.from(ctx.filterPaperHistory(pts, '1d', now)).map(p => [p.time, p.balance]), [
     [now - 86400, 55],
-    [now - 10_000, 60],
+    [now - 50000, 58],
+    [now - 10000, 60],
+    [now - 2000, 61],
     [now - 600, 62],
+    [now - 120, 63],
   ]);
-  const week = Array.from(ctx.filterPaperHistory(pts, 'week', now));
-  assert.deepEqual(week.map(p => [p.time, p.balance]), [
-    [now - 604800, 50],
-    [now - 200_000, 55],
-    [now - 10_000, 60],
+  assert.deepEqual(Array.from(ctx.filterPaperHistory(pts, '1w', now)).map(p => [p.time, p.balance]), [
+    [now - 604800, 52],
+    [now - 200000, 55],
+    [now - 50000, 58],
+    [now - 10000, 60],
+    [now - 2000, 61],
     [now - 600, 62],
+    [now - 120, 63],
+  ]);
+  assert.deepEqual(Array.from(ctx.filterPaperHistory(pts, '1mo', now)).map(p => [p.time, p.balance]), [
+    [now - 2592000, 50],
+    [now - 700000, 52],
+    [now - 200000, 55],
+    [now - 50000, 58],
+    [now - 10000, 60],
+    [now - 2000, 61],
+    [now - 600, 62],
+    [now - 120, 63],
   ]);
 });
