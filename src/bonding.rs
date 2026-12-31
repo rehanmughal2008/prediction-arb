@@ -7,7 +7,7 @@ pub const WINDOW_SECS: u64 = 300;
 pub const WINDOW_SECS_15M: u64 = 900;
 pub const WINDOW_SECS_1H: u64 = 3600;
 pub const DEFAULT_WINDOW_SECS: u64 = 60;
-pub const DEFAULT_MAX_POLY_ALLOC_PCT: u64 = 25;
+pub const DEFAULT_MAX_POLY_ALLOC_PCT: u64 = 10;
 pub const DEFAULT_MIN_MOVE_BPS: u64 = 8;
 pub const DEFAULT_EARLY_TIER_ENABLED: bool = true;
 pub const EARLY_TIER_WINDOW_SECS: u64 = 120;
@@ -372,7 +372,7 @@ pub fn evaluate_candidate(
         policy,
         now,
         spot_usd,
-        None,
+        Some(VOL_FLOOR_BPS_PER_MIN),
     )
 }
 
@@ -435,16 +435,21 @@ pub fn evaluate_candidate_with_vol(
                 }
                 continue;
             }
-            if let Some(sigma) = sigma_1m_bps.filter(|s| s.is_finite() && *s > 0.0) {
-                let denom = sigma.max(VOL_FLOOR_BPS_PER_MIN) * (secs_left as f64 / 60.0).sqrt();
-                let z = (m.unsigned_abs() as f64) / denom;
-                if z < DEFAULT_MIN_Z_SCORE {
-                    if reject_rank < 3 {
-                        reject_rank = 3;
-                        reject_reason = "VOL_Z_BELOW_THRESHOLD";
-                    }
-                    continue;
+            let Some(sigma) = sigma_1m_bps.filter(|s| s.is_finite() && *s > 0.0) else {
+                if reject_rank < 3 {
+                    reject_rank = 3;
+                    reject_reason = "VOL_WARMUP_REQUIRED";
                 }
+                continue;
+            };
+            let denom = sigma.max(VOL_FLOOR_BPS_PER_MIN) * (secs_left as f64 / 60.0).sqrt();
+            let z = (m.unsigned_abs() as f64) / denom;
+            if z < DEFAULT_MIN_Z_SCORE {
+                if reject_rank < 3 {
+                    reject_rank = 3;
+                    reject_reason = "VOL_Z_BELOW_THRESHOLD";
+                }
+                continue;
             }
         }
         let mut best_fill: Option<(u64, u64, u64)> = None;
@@ -553,12 +558,12 @@ mod tests {
         assert!(
             find_candidate(&m, &b, 50 * ONE, 0, policy, start + 297, Some(100_350.0)).is_none()
         );
-        // Inside final 60s (30s left -> Tier 2) with $50 PM cash -> 25% cap = $12.50 -> buys 13 @ 95c
+        // Inside final 60s (30s left -> Tier 2) with $50 PM cash -> 10% cap = $5.00 -> buys 5 @ 95c
         let cand =
             find_candidate(&m, &b, 50 * ONE, 0, policy, start + 270, Some(100_350.0)).unwrap();
         assert!(cand.side_yes);
         assert_eq!(cand.tier, 2);
-        assert!(cand.total() <= 12_500_000);
+        assert!(cand.total() <= 5_000_000);
         assert_eq!(cand.spot_move_bps, Some(35));
         assert!(cand.est_net() >= MIN_NET);
 
@@ -875,6 +880,21 @@ mod tests {
             )
             .unwrap_err(),
             "VOL_Z_BELOW_THRESHOLD"
+        );
+        // Fail closed when volatility tracker has not warmed up yet
+        assert_eq!(
+            evaluate_candidate_with_vol(
+                &btc,
+                &early_book,
+                50 * ONE,
+                0,
+                policy,
+                start + 200,
+                Some(100_150.0),
+                None,
+            )
+            .unwrap_err(),
+            "VOL_WARMUP_REQUIRED"
         );
 
         // SpotVolTracker computes positive realized volatility after 5+ spaced intervals

@@ -408,6 +408,17 @@ pub(crate) fn spot_fresh_duration(asset: markets::Asset) -> Duration {
 pub(crate) fn spot_source_fresh(asset: markets::Asset, s: &str) -> bool {
     source_fresh_within(s, spot_fresh_duration(asset).as_millis())
 }
+fn bond_spot_fresh_duration(asset: markets::Asset) -> Duration {
+    match asset {
+        markets::Asset::Btc | markets::Asset::Eth | markets::Asset::Sol => Duration::from_secs(3),
+        markets::Asset::Hype | markets::Asset::Doge | markets::Asset::Xrp | markets::Asset::Zec => {
+            Duration::from_secs(5)
+        }
+    }
+}
+fn bond_spot_source_fresh(asset: markets::Asset, s: &str) -> bool {
+    source_fresh_within(s, bond_spot_fresh_duration(asset).as_millis())
+}
 fn fresh_book(b: &Book, venue: Venue) -> bool {
     let check = if b.elapsed == 0 {
         ws_book_source_fresh
@@ -1910,8 +1921,8 @@ impl Scanner {
                     let spot = spots
                         .get(&market.asset)
                         .filter(|(_, stamp, received)| {
-                            spot_source_fresh(market.asset, stamp)
-                                && received.elapsed() <= spot_fresh_duration(market.asset)
+                            bond_spot_source_fresh(market.asset, stamp)
+                                && received.elapsed() <= bond_spot_fresh_duration(market.asset)
                         })
                         .map(|x| x.0);
                     let target_usd = market
