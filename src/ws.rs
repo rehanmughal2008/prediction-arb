@@ -757,6 +757,20 @@ fn apply_kalshi_ws_message(books: &mut HashMap<String, KalshiLadder>, v: &Value)
     }
 }
 
+fn check_kalshi_seq(seq_by_sid: &mut HashMap<u64, u64>, v: &Value) -> Result<(), (u64, u64, u64)> {
+    if let (Some(sid), Some(seq)) = (
+        v.get("sid").and_then(|x| x.as_u64()),
+        v.get("seq").and_then(|x| x.as_u64()),
+    ) {
+        if let Some(prev) = seq_by_sid.insert(sid, seq) {
+            if seq != prev.saturating_add(1) {
+                return Err((sid, prev, seq));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn short_ws_err(err: &impl std::fmt::Display) -> String {
     let s = err.to_string();
     if s.len() > 100 {
@@ -812,6 +826,7 @@ async fn run_kalshi_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
             Ok((mut ws, _)) => {
                 backoff = Duration::from_secs(1);
                 let mut subscribed: HashSet<String> = HashSet::new();
+                let mut seq_by_sid: HashMap<u64, u64> = HashMap::new();
                 {
                     let mut g = state.lock().unwrap();
                     g.kalshi_connected = true;
@@ -863,7 +878,19 @@ async fn run_kalshi_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                             match msg {
                                 Some(Ok(Message::Text(txt))) => {
                                     if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                        if let Err((sid, prev, got)) = check_kalshi_seq(&mut seq_by_sid, &v) {
+                                            {
+                                                let mut g = state.lock().unwrap();
+                                                g.kalshi_books.clear();
+                                                g.kalshi_error = Some(format!(
+                                                    "seq gap sid={sid} ({prev}->{got}); reconnecting"
+                                                ));
+                                            }
+                                            let _ = ws.close(None).await;
+                                            break;
+                                        }
                                         let mut g = state.lock().unwrap();
+                                        g.kalshi_error = None;
                                         apply_kalshi_ws_message(&mut g.kalshi_books, &v);
                                     }
                                 }
@@ -957,15 +984,8 @@ fn poly_subscribe_cmd(req_seq: u64, slugs: &[String]) -> Value {
     })
 }
 
-fn poly_unsubscribe_cmd(req_seq: u64, slugs: &[String]) -> Value {
-    json!({
-        "unsubscribe": {
-            "requestId": format!("unsub-{req_seq}"),
-            "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA",
-            "marketSlugs": slugs,
-        }
-    })
-}
+// Note: Polymarket US WS rejects `marketSlugs` unsubscribe frames with `invalid_message`.
+// Stale slugs are pruned from local `poly_books` and the socket is recycled if > 64 slugs accumulate.
 
 async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
     let mut backoff = Duration::from_secs(1);
@@ -1048,16 +1068,17 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                         break;
                     }
                     if !stale.is_empty() {
-                        let cmd = poly_unsubscribe_cmd(req_seq, &stale);
-                        req_seq += 1;
-                        if let Err(e) = ws.send(Message::Text(cmd.to_string())).await {
-                            disconnect_reason = Some(format!("unsub send: {e}"));
-                            break;
+                        {
+                            let mut g = state.lock().unwrap();
+                            for s in &stale {
+                                g.poly_books.remove(s);
+                            }
                         }
-                        let mut g = state.lock().unwrap();
-                        for s in stale {
-                            subscribed.remove(&s);
-                            g.poly_books.remove(&s);
+                        if subscribed.len() > 64 {
+                            disconnect_reason =
+                                Some("recycling socket to clear stale subscriptions".to_owned());
+                            let _ = ws.close(None).await;
+                            break;
                         }
                     }
                     if !pending.is_empty() {
@@ -1112,6 +1133,7 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                                         if apply_poly_ws_message(&mut g.poly_books, &v) {
                                             last_data_rx = last_rx;
                                             g.poly_last_rx = Some(last_data_rx);
+                                            g.poly_error = None;
                                         }
                                     }
                                 }
@@ -1237,6 +1259,27 @@ mod tests {
         });
         apply_kalshi_ws_message(&mut books, &snap);
         assert!(books.get("KXBTC15M-CROSSED").unwrap().to_book().is_none());
+    }
+
+    #[test]
+    fn detects_kalshi_ws_sequence_gap() {
+        let mut seqs = HashMap::new();
+        assert_eq!(
+            check_kalshi_seq(&mut seqs, &json!({"sid": 1, "seq": 1})),
+            Ok(())
+        );
+        assert_eq!(
+            check_kalshi_seq(&mut seqs, &json!({"sid": 1, "seq": 2})),
+            Ok(())
+        );
+        assert_eq!(
+            check_kalshi_seq(&mut seqs, &json!({"sid": 1, "seq": 4})),
+            Err((1, 2, 4))
+        );
+        assert_eq!(
+            check_kalshi_seq(&mut seqs, &json!({"sid": 2, "seq": 10})),
+            Ok(())
+        );
     }
 
     #[test]

@@ -240,6 +240,7 @@ impl Book {
 struct RequestMetrics {
     total: u64,
     success: u64,
+    not_found: u64,
     failed: u64,
     limited: u64,
     retries: u64,
@@ -247,6 +248,7 @@ struct RequestMetrics {
     duration_ms: u64,
     peak_ms: u64,
     last_success: Option<u64>,
+    last_http_status: Option<u16>,
     recent: std::collections::VecDeque<Instant>,
 }
 struct Attempt<'a> {
@@ -254,6 +256,8 @@ struct Attempt<'a> {
     venue: usize,
     started: Instant,
     ok: bool,
+    not_found: bool,
+    status_code: Option<u16>,
 }
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
@@ -262,9 +266,14 @@ impl Drop for Attempt<'_> {
             let elapsed = self.started.elapsed().as_millis() as u64;
             m.duration_ms = m.duration_ms.saturating_add(elapsed);
             m.peak_ms = m.peak_ms.max(elapsed);
+            if let Some(code) = self.status_code {
+                m.last_http_status = Some(code);
+            }
             if self.ok {
                 m.success += 1;
                 m.last_success = Some(crate::now());
+            } else if self.not_found {
+                m.not_found += 1;
             } else {
                 m.failed += 1;
             }
@@ -668,8 +677,8 @@ impl Api {
         json!([Venue::Kalshi,Venue::Poly].iter().enumerate().map(|(i,v)| {
             let m=&mut metrics[i];
             m.recent.retain(|t| t.elapsed() < Duration::from_secs(60));
-            let completed=m.success+m.failed;
-            json!({"venue":v.name(),"total":m.total,"per_minute":m.recent.len(),"success":m.success,"failed":m.failed,"rate_limited":m.limited,"retries":m.retries,"cache_rejected":m.cache_rejected,"average_ms":m.duration_ms.checked_div(completed),"peak_ms":m.peak_ms,"last_success":m.last_success,"cooldown_secs":cooldown[i].saturating_duration_since(Instant::now()).as_secs()})
+            let completed=m.success+m.not_found+m.failed;
+            json!({"venue":v.name(),"total":m.total,"per_minute":m.recent.len(),"success":m.success,"not_found":m.not_found,"failed":m.failed,"last_http_status":m.last_http_status,"rate_limited":m.limited,"retries":m.retries,"cache_rejected":m.cache_rejected,"average_ms":m.duration_ms.checked_div(completed),"peak_ms":m.peak_ms,"last_success":m.last_success,"cooldown_secs":cooldown[i].saturating_duration_since(Instant::now()).as_secs()})
         }).collect::<Vec<_>>())
     }
     // Metadata is not an executable quote. Validate identity/window and finality separately.
@@ -705,6 +714,8 @@ impl Api {
                 venue,
                 started: Instant::now(),
                 ok: false,
+                not_found: false,
+                status_code: None,
             };
             let res = self
                 .client
@@ -726,7 +737,9 @@ impl Api {
                 }
                 Err(e) => return Err(e).context("public GET connection failed"),
             };
+            audit.status_code = Some(res.status().as_u16());
             if res.status() == reqwest::StatusCode::NOT_FOUND {
+                audit.not_found = true;
                 if quote && attempt == 0 {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;

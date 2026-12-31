@@ -24,3 +24,6 @@
 /scripts/.backtest-bonds-cache.json
 /scripts/.backtest-bonds-cache.json.tmp
 /ws-keys.json
+/claude-log-digest.md
+/claude-logs.zip
+/claude-db.zip
