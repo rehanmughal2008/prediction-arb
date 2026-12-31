@@ -342,9 +342,10 @@ fn check(
                     && pair.kalshi.window_end.saturating_sub(now()) >= min_secs_before_close(),
                 "entry window expired or too close to close"
             );
-            let key = c.key();
             ensure!(
-                !g.ledger.seen(&key)
+                g.ledger
+                    .next_arb_key(pair.kalshi.asset.name(), pair.kalshi.window_start, now())
+                    .is_some()
                     && !g
                         .ledger
                         .bond_conflict(pair.kalshi.asset.name(), pair.kalshi.window_start),
@@ -485,15 +486,19 @@ fn execute(
         km.active_at(time) && pm.active_at(time),
         "expired before fill"
     );
+    let mut entry_key = String::new();
     let (yes, mult, exit) = match &c {
         Candidate::Entry { pair, reverse, .. } => {
             ensure!(
                 g.ledger.arb_enabled()
                     && !g.ledger.needs_rebalance()
-                    && !g.ledger.seen(&c.key())
                     && !g.ledger.bond_conflict(km.asset.name(), km.window_start),
                 "entry no longer eligible"
             );
+            entry_key = g
+                .ledger
+                .next_arb_key(km.asset.name(), km.window_start, time)
+                .context("entry no longer eligible")?;
             (
                 [!*reverse, if pair.aligned { *reverse } else { !*reverse }],
                 pair.kmult,
@@ -597,9 +602,10 @@ fn execute(
             if filled == [qty; 2] {
                 event["estimate"] = entry_details(fill);
             }
+            event["trade_key"] = json!(entry_key);
             ensure!(
                 g.ledger.open(
-                    c.key(),
+                    entry_key,
                     km.asset.name().into(),
                     direction_label(pair, *reverse),
                     km.id,

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 pub const WINDOW_SECS_15M: u64 = 900;
 pub const SETTLEMENT_DELAY: u64 = 60;
-pub const CONFIRM_DELAY: Duration = Duration::from_millis(500);
+pub const CONFIRM_DELAY: Duration = Duration::from_millis(250);
 /// Minimum Take-Profit floor (15.0%) for unhedged Leading trades to avoid negative-skew scalping.
 pub const MIN_TP_BPS: u64 = 1500;
 /// Stop-Loss threshold (-25.0% of committed capital) for open Leading trades.
@@ -106,7 +106,10 @@ impl LeadTrade {
         };
         ensure!(
             markets::Asset::from_name(&self.asset).is_some()
-                && self.key == format!("LEAD:{vtag}:{}:{}", self.asset, self.window_start),
+                && crate::paper::valid_window_key(
+                    &self.key,
+                    &format!("LEAD:{vtag}:{}:{}", self.asset, self.window_start),
+                ),
             "invalid lead trade key"
         );
         ensure!(

@@ -16,6 +16,16 @@ const SETTLEMENT_DELAY: u64 = 60;
 const MARK_TTL: u64 = 5;
 pub const DEFAULT_TAKE_PROFIT_BPS: u64 = 300;
 pub const MAX_TAKE_PROFIT_BPS: u64 = 10_000;
+pub const REENTRY_COOLDOWN_SECS: u64 = 60;
+pub fn valid_window_key(key: &str, base: &str) -> bool {
+    if key == base {
+        return true;
+    }
+    key.strip_prefix(base)
+        .and_then(|rest| rest.strip_prefix('#'))
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_some_and(|n| (2..=100).contains(&n))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TakeProfitPolicy {
@@ -237,7 +247,7 @@ impl Trade {
     fn validate(&self) -> Result<()> {
         ensure!(
             markets::Asset::from_name(&self.asset).is_some()
-                && self.key == format!("{}:{}", self.asset, self.window_start),
+                && valid_window_key(&self.key, &format!("{}:{}", self.asset, self.window_start)),
             "invalid asset/window key"
         );
         ensure!(
@@ -1503,6 +1513,39 @@ impl Ledger {
     pub fn seen(&self, key: &str) -> bool {
         self.state.seen(key)
     }
+    pub fn next_arb_key(&self, asset: &str, window_start: u64, now: u64) -> Option<String> {
+        if self
+            .state
+            .open
+            .iter()
+            .any(|t| t.asset == asset && t.window_start == window_start)
+        {
+            return None;
+        }
+        let mut count = 0usize;
+        let mut latest_closed = 0u64;
+        for s in self
+            .state
+            .settled
+            .iter()
+            .filter(|s| s.trade.asset == asset && s.trade.window_start == window_start)
+        {
+            let net = i128::from(s.kalshi_payout) + i128::from(s.poly_payout)
+                - i128::from(s.trade.total());
+            if s.source != "TAKE_PROFIT" || net <= 0 {
+                return None;
+            }
+            count += 1;
+            latest_closed = latest_closed.max(s.closed);
+        }
+        if count == 0 {
+            return Some(format!("{asset}:{window_start}"));
+        }
+        if now < latest_closed.saturating_add(REENTRY_COOLDOWN_SECS) {
+            return None;
+        }
+        Some(format!("{asset}:{window_start}#{}", count + 1))
+    }
     pub fn open_trades(&self) -> Vec<Trade> {
         self.state.open.clone()
     }
@@ -1683,9 +1726,11 @@ impl Ledger {
         })?;
         Ok(self.state.bonds_settled.last().cloned())
     }
+    #[allow(dead_code)]
     pub fn seen_lead(&self, key: &str) -> bool {
         self.state.seen_lead(key)
     }
+    #[allow(dead_code)]
     pub fn has_lead_for_window(&self, asset: &str, window_start: u64) -> bool {
         self.state
             .leads_open
@@ -1696,6 +1741,48 @@ impl Ledger {
                 .leads_settled
                 .iter()
                 .any(|s| s.trade.asset == asset && s.trade.window_start == window_start)
+    }
+    pub fn can_enter_lead_window(&self, asset: &str, window_start: u64, now: u64) -> bool {
+        self.next_lead_key(Venue::Poly, asset, window_start, now)
+            .is_some()
+    }
+    pub fn next_lead_key(
+        &self,
+        venue: Venue,
+        asset: &str,
+        window_start: u64,
+        now: u64,
+    ) -> Option<String> {
+        if self
+            .state
+            .leads_open
+            .iter()
+            .any(|l| l.asset == asset && l.window_start == window_start)
+        {
+            return None;
+        }
+        let mut count = 0usize;
+        let mut latest_closed = 0u64;
+        for s in self
+            .state
+            .leads_settled
+            .iter()
+            .filter(|s| s.trade.asset == asset && s.trade.window_start == window_start)
+        {
+            if s.source != "TAKE_PROFIT" || s.net() <= 0 {
+                return None;
+            }
+            count += 1;
+            latest_closed = latest_closed.max(s.closed);
+        }
+        let base = crate::leading::lead_key(venue, asset, window_start);
+        if count == 0 {
+            return Some(base);
+        }
+        if now < latest_closed.saturating_add(REENTRY_COOLDOWN_SECS) {
+            return None;
+        }
+        Some(format!("{base}#{}", count + 1))
     }
     pub fn open_lead(&mut self, trade: LeadTrade) -> Result<()> {
         self.commit(Event::LeadOpen { trade })
@@ -2670,6 +2757,65 @@ mod tests {
         assert_eq!(RebalanceRail::Ach.fee_micro(25 * ONE, true), 0);
         assert_eq!(RebalanceRail::Card.fee_micro(25 * ONE, true), 500_000);
         drop(p);
+        fs::remove_file(r.join(FILE)).unwrap();
+        fs::remove_dir(r).unwrap();
+    }
+    #[test]
+    fn reentry_allowed_after_profitable_take_profit_cooldown_and_blocked_after_unwind() {
+        let r = root();
+        let mut p = Ledger::load(&r, 100 * ONE, 1).unwrap();
+        assert_eq!(p.next_arb_key("BTC", 0, 10), Some("BTC:0".into()));
+        assert!(open(&mut p, "BTC:0", "BTC", estimate()).unwrap());
+        // Blocked while open.
+        assert_eq!(p.next_arb_key("BTC", 0, 15), None);
+        // Close via profitable TAKE_PROFIT at t=20.
+        let k = markets::ExitQuote {
+            gross: 2_300_000,
+            fee: 20_000,
+        };
+        let poly = markets::ExitQuote {
+            gross: 2_300_000,
+            fee: 20_000,
+        };
+        p.take_profit_close("BTC:0", 20, 15, 200_000, k, poly, 0)
+            .unwrap();
+        // Inside 60s cooldown -> blocked.
+        assert_eq!(p.next_arb_key("BTC", 0, 79), None);
+        // After 60s cooldown -> #2 key granted.
+        assert_eq!(p.next_arb_key("BTC", 0, 80), Some("BTC:0#2".into()));
+        assert!(open(&mut p, "BTC:0#2", "BTC", estimate()).unwrap());
+        // Separate window with HEDGE_UNWIND must stay blocked even after cooldown.
+        let unwind_exec = Execution {
+            filled: [5, 0],
+            left: [0, 0],
+            proceeds: [1_900_000, 0],
+            fees: [20_000, 0],
+            slip: 0,
+        };
+        assert!(p
+            .open(
+                "ETH:0".into(),
+                "ETH".into(),
+                "Kalshi YES + Polymarket NO".into(),
+                "KXETH-TEST".into(),
+                "cpc-eth-test".into(),
+                true,
+                false,
+                1000,
+                20,
+                900,
+                estimate(),
+                false,
+                unwind_exec,
+            )
+            .unwrap());
+        assert_eq!(p.next_arb_key("ETH", 0, 300), None);
+        drop(p);
+        // Replay from disk must accept both BTC:0 and BTC:0#2.
+        let replay = Ledger::load(&r, 100 * ONE, 100).unwrap();
+        assert_eq!(replay.open_trades().len(), 1);
+        assert_eq!(replay.open_trades()[0].key, "BTC:0#2");
+        drop(replay);
         fs::remove_file(r.join(FILE)).unwrap();
         fs::remove_dir(r).unwrap();
     }

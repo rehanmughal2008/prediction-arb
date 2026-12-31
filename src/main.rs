@@ -638,7 +638,8 @@ struct Scanner {
     pending: Vec<Pending>,
     priority: Vec<priority::Candidate>,
     consecutive_book_gaps: u64,
-    last_spots: std::collections::HashMap<markets::Asset, (f64, Instant)>,
+    last_spots:
+        std::collections::HashMap<markets::Asset, std::collections::VecDeque<(f64, Instant)>>,
 }
 impl Scanner {
     fn new() -> Self {
@@ -1325,8 +1326,11 @@ impl Scanner {
                             && !rebalancing
                             && secs_left >= cutoff
                         {
-                            let key = format!("{}:{}", asset, pair.kalshi.window_start);
-                            if guard.ledger.seen(&key) {
+                            if guard
+                                .ledger
+                                .next_arb_key(asset, pair.kalshi.window_start, now())
+                                .is_none()
+                            {
                                 decision = "ALREADY_TRADED_WINDOW";
                             } else if force {
                                 decision = "RESEARCH_ONLY";
@@ -1981,9 +1985,34 @@ impl Scanner {
             requested = next;
         }
     }
+    fn record_spot_impulse(
+        history: &mut std::collections::VecDeque<(f64, Instant)>,
+        price: f64,
+        received: Instant,
+    ) -> Option<i64> {
+        const SPOT_IMPULSE_WINDOW: Duration = Duration::from_secs(10);
+        while history
+            .front()
+            .is_some_and(|&(_, at)| received.saturating_duration_since(at) > SPOT_IMPULSE_WINDOW)
+        {
+            history.pop_front();
+        }
+        let impulse = history.front().and_then(|&(prev_price, _)| {
+            (prev_price > 0.0)
+                .then(|| ((price - prev_price) / prev_price * 10_000.0).round() as i64)
+        });
+        history.push_back((price, received));
+        while history.len() > 16 {
+            history.pop_front();
+        }
+        impulse
+    }
     async fn scan_leading(
         pairs: &[Match],
-        last_spots: &mut std::collections::HashMap<markets::Asset, (f64, Instant)>,
+        last_spots: &mut std::collections::HashMap<
+            markets::Asset,
+            std::collections::VecDeque<(f64, Instant)>,
+        >,
         api: &Api,
         control: &controls::Shared,
         revision: u64,
@@ -2017,9 +2046,11 @@ impl Scanner {
                         && !g
                             .ledger
                             .bond_conflict(pair.kalshi.asset.name(), pair.kalshi.window_start)
-                        && !g
-                            .ledger
-                            .has_lead_for_window(pair.kalshi.asset.name(), pair.kalshi.window_start)
+                        && g.ledger.can_enter_lead_window(
+                            pair.kalshi.asset.name(),
+                            pair.kalshi.window_start,
+                            at,
+                        )
                 })
                 .cloned()
                 .collect();
@@ -2032,13 +2063,10 @@ impl Scanner {
         let mut impulses = std::collections::HashMap::<markets::Asset, i64>::new();
         for (&asset, &(price, ref stamp, received)) in &spots {
             if source_fresh(stamp) && received.elapsed() <= Duration::from_secs(1) {
-                if let Some(&(prev_price, prev_at)) = last_spots.get(&asset) {
-                    if prev_at.elapsed() <= Duration::from_secs(15) && prev_price > 0.0 {
-                        let bps = ((price - prev_price) / prev_price * 10_000.0).round() as i64;
-                        impulses.insert(asset, bps);
-                    }
+                let history = last_spots.entry(asset).or_default();
+                if let Some(bps) = Self::record_spot_impulse(history, price, received) {
+                    impulses.insert(asset, bps);
                 }
-                last_spots.insert(asset, (price, received));
             }
         }
         let mut book_tasks = tokio::task::JoinSet::new();
@@ -2148,16 +2176,20 @@ impl Scanner {
             };
             if guard.ledger.needs_rebalance()
                 || !guard.ledger.lead_enabled()
-                || guard.ledger.seen_lead(&sig.key)
                 || guard
                     .ledger
                     .bond_conflict(sig.lag_market.asset.name(), sig.lag_market.window_start)
-                || guard
-                    .ledger
-                    .has_lead_for_window(sig.lag_market.asset.name(), sig.lag_market.window_start)
             {
                 continue;
             }
+            let Some(lead_key) = guard.ledger.next_lead_key(
+                sig.lag_market.venue,
+                sig.lag_market.asset.name(),
+                sig.lag_market.window_start,
+                now(),
+            ) else {
+                continue;
+            };
             let (k_cash, p_cash) = guard.ledger.cash_by_venue();
             let venue_cash = if sig.lag_market.venue == Venue::Kalshi {
                 k_cash
@@ -2192,7 +2224,7 @@ impl Scanner {
             let opened = now();
             let secs_left = sig.lag_market.window_end.saturating_sub(opened);
             let trade = leading::LeadTrade {
-                key: sig.key.clone(),
+                key: lead_key,
                 venue: sig.lag_market.venue,
                 lead_source: sig.lead_source.clone(),
                 asset: sig.lag_market.asset.name().into(),
