@@ -1084,7 +1084,7 @@ mod tests {
     }
     #[test]
     fn tight_arb_spread_rejects_wide_or_one_sided_books() {
-        let mk = |yes, no| Book {
+        let mk = |yes: Vec<u64>, no: Vec<u64>| Book {
             yes: yes
                 .into_iter()
                 .map(|price| markets::Level { price, qty: 10 })
