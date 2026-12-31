@@ -1468,6 +1468,8 @@ impl Scanner {
                 };
                 let current_net = exit.net() - i128::from(l.total());
                 let sl_bps = leading::stop_loss_bps(&l.asset);
+                let stop_threshold = -(i128::from(l.total()) * i128::from(sl_bps) / 10_000);
+                let sl_recovered_during_delay = is_stop && current_net > stop_threshold;
                 let still_valid = if is_stop {
                     // Once a stop-loss is triggered and sent, it executes at the post-delay live bid
                     // rather than getting a free look-ahead cancel if price ticks back during delay.
