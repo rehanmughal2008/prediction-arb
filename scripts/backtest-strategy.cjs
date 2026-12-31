@@ -213,18 +213,25 @@ function main() {
   const actualStartTs = events.length ? events[0].ts : cutoffTs;
   const spanHours = (maxTs - actualStartTs) / 3600;
 
-  // Index Stage 2 submissions & Stage 3 exits/marks for Arb replay
+  // Index Stage 2 submissions & final cross-venue settlements for Arb replay
   const stage2ByKey = new Map(); // trade_key -> latest stage 2 event
-  const arbExitMarks = new Map(); // trade_key -> max recorded exit net_micro (for Arb TP floor check)
+  const settlementByKey = new Map(); // trade_key -> { kalshiYes, polyYes }
   for (const { o } of events) {
     if (o.kind === 'priority_stage' && o.action === 'ENTRY' && o.stage === 2 && o.status === 'SUBMITTED') {
       stage2ByKey.set(o.trade_key, o);
     }
-    if (o.kind === 'priority_stage' && o.action === 'EXIT' && o.stage === 3 && o.status === 'TAKE_PROFIT_CLOSED' && o.estimate) {
-      const prev = arbExitMarks.get(o.trade_key);
-      if (!prev || o.estimate.net_micro > prev.net_micro) {
-        arbExitMarks.set(o.trade_key, o.estimate);
-      }
+    if (
+      o.kind === 'settlement_check' &&
+      o.trade_key &&
+      o.kalshi_result?.status === 'FINAL' &&
+      o.poly_result?.status === 'FINAL' &&
+      typeof o.kalshi_result.yes === 'boolean' &&
+      typeof o.poly_result.yes === 'boolean'
+    ) {
+      settlementByKey.set(o.trade_key, {
+        kalshiYes: o.kalshi_result.yes,
+        polyYes: o.poly_result.yes,
+      });
     }
   }
 
@@ -251,7 +258,7 @@ function main() {
 
   // Strategy accumulators
   const arb = {
-    stage3: { trades: 0, wins: 0, losses: 0, unwinds: 0, savedByCushion: 0, blockedHype: 0, blockedSpread: 0, blockedMinNet: 0, qtyCapped: 0, tpBoosts: 0, tpFloorBlocked: 0, netMicro: 0, oldNetMicro: 0, feesMicro: 0 },
+    stage3: { trades: 0, wins: 0, losses: 0, unwinds: 0, diverged: 0, savedByCushion: 0, blockedHype: 0, blockedSpread: 0, blockedMinNet: 0, qtyCapped: 0, tpBoosts: 0, tpFloorBlocked: 0, netMicro: 0, oldNetMicro: 0, feesMicro: 0 },
     preStage3: { trades: 0, blockedHype: 0, blockedMinNet: 0, qtyCapped: 0, netMicro: 0, oldNetMicro: 0 },
   };
   const bond = {
@@ -352,22 +359,23 @@ function main() {
             continue;
           }
           const fees = Math.round(((o.estimate.yes_fee_micro || 0) + (o.estimate.no_fee_micro || 0)) * scale);
+          // Current Rule 5: Hold hedged 15m arb pairs to settlement (no early Arb TP).
+          // Cross-check logged venue settlements so oracle divergences are scored accurately.
           let realizedNet = estNet;
-
-          // Current Rule 5: Arb TP settlement-net floor
-          const tpRec = arbExitMarks.get(o.trade_key);
-          if (tpRec) {
-            const tpNet = Math.round((tpRec.net_micro || 0) * scale);
-            if (tpNet >= estNet) {
-              realizedNet = tpNet;
-              arb.stage3.tpBoosts++;
-            } else {
-              arb.stage3.tpFloorBlocked++;
-            }
+          const settled = settlementByKey.get(o.trade_key);
+          if (settled && settled.kalshiYes !== settled.polyYes) {
+            const polySideYes = String(o.route || '').startsWith('Polymarket YES');
+            const kalshiSideYes = !polySideYes;
+            const legsWon = (kalshiSideYes === settled.kalshiYes ? 1 : 0) + (polySideYes === settled.polyYes ? 1 : 0);
+            const payout = legsWon * cappedQty * ONE;
+            const committed = cappedQty * ONE - estNet;
+            realizedNet = payout - committed;
+            arb.stage3.diverged++;
           }
 
           arb.stage3.trades++;
-          arb.stage3.wins++;
+          if (realizedNet > 0) arb.stage3.wins++;
+          else arb.stage3.losses++;
           arb.stage3.netMicro += realizedNet;
           arb.stage3.feesMicro += fees;
           updateEquity(realizedNet, 'both');
@@ -494,11 +502,7 @@ function main() {
             }
           }
 
-          // Check SL bounce recovery abort (SL_RECOVERED)
-          if (l.status === 'STOP_LOSS' && l.sl_recovered_during_delay === true) {
-            lead.slRecovered++;
-            continue;
-          }
+          // Stop-losses execute at post-delay live bid (no free look-ahead abort on bounce).
 
           // Apply $2.00 HYPE max trade cap if historical entry exceeded $2
           let scale = 1.0;

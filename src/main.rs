@@ -392,7 +392,7 @@ fn source_fresh(s: &str) -> bool {
     source_fresh_within(s, 15_000)
 }
 pub(crate) fn ws_book_source_fresh(s: &str) -> bool {
-    source_fresh_within(s, 45_000)
+    source_fresh_within(s, 15_000)
 }
 fn arb_source_fresh(s: &str) -> bool {
     source_fresh_within(s, 2_500)
@@ -1191,8 +1191,8 @@ impl Scanner {
                     let current_net = k_exit.net() + p_exit.net() - i128::from(t.total());
                     guard.ledger.update_mark(t.key.clone(), current_net);
                     audit.push("marks",json!({"trade_key":t.key,"asset":t.asset,"status":"MARKED","seconds_remaining":t.window_start.saturating_add(900).saturating_sub(now()),"net_micro":current_net,"committed_micro":t.total(),"return_pct":current_net as f64/t.total() as f64*100.0,"kalshi_gross":k_exit.gross,"kalshi_exit_fee":k_exit.fee,"poly_gross":p_exit.gross,"poly_exit_fee":p_exit.fee}));
-                    // Hold hedged 15m arb pairs to guaranteed settlement: avoids double exit fees
-                    // and asymmetric partial-exit leg risk (Lead/Lag single-leg TP/SL stays active).
+                    // Hold hedged 15m arb pairs to settlement: avoids double exit fees and asymmetric
+                    // partial-exit leg risk (subject to cross-venue oracle divergence; Lead/Lag TP/SL stays active).
                     const ARB_EARLY_EXIT_ENABLED: bool = false;
                     let policy = guard.ledger.take_profit_policy();
                     let rebalancing = guard.ledger.needs_rebalance();
@@ -1468,10 +1468,10 @@ impl Scanner {
                 };
                 let current_net = exit.net() - i128::from(l.total());
                 let sl_bps = leading::stop_loss_bps(&l.asset);
-                let stop_threshold = -(i128::from(l.total()) * i128::from(sl_bps) / 10_000);
-                let sl_recovered_during_delay = is_stop && current_net > stop_threshold;
                 let still_valid = if is_stop {
-                    exit.net() >= 0 && !sl_recovered_during_delay
+                    // Once a stop-loss is triggered and sent, it executes at the post-delay live bid
+                    // rather than getting a free look-ahead cancel if price ticks back during delay.
+                    exit.net() >= 0
                 } else {
                     exit.net() >= 0
                         && (policy.meets(l.total(), current_net)
@@ -1479,11 +1479,7 @@ impl Scanner {
                 };
                 if !still_valid {
                     let status = if is_stop {
-                        if sl_recovered_during_delay {
-                            "SL_RECOVERED"
-                        } else {
-                            "SL_NEGATIVE_PROCEEDS"
-                        }
+                        "SL_NEGATIVE_PROCEEDS"
                     } else {
                         "TP_BELOW_TARGET"
                     };

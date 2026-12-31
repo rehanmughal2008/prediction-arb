@@ -403,7 +403,7 @@ impl WsHub {
                         .get(id)
                         .cloned()
                         .filter(|b| {
-                            b.received.elapsed() <= Duration::from_secs(45)
+                            b.received.elapsed() <= Duration::from_secs(15)
                                 && b.server_time
                                     .as_deref()
                                     .is_some_and(crate::ws_book_source_fresh)
