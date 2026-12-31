@@ -2827,9 +2827,9 @@ mod tests {
             gross: 2_300_000,
             fee: 20_000,
         };
-        p.take_profit_close("BTC:0", 40, 15, 200_000, k, poly, 0)
+        p.take_profit_close("BTC:0", 40, 38, 200_000, k, poly, 0)
             .unwrap();
-        p.take_profit_close("BTC:0#2", 40, 15, 200_000, k, poly, 0)
+        p.take_profit_close("BTC:0#2", 40, 38, 200_000, k, poly, 0)
             .unwrap();
         // Inside 25s post-TP cooldown -> blocked.
         assert_eq!(p.next_arb_key("BTC", 0, 64), None);
