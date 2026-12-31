@@ -14,7 +14,7 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".into());
     let dirty = Command::new("git")
-        .args(["status", "--porcelain"])
+        .args(["status", "--porcelain", "-uno"])
         .output()
         .ok()
         .filter(|o| o.status.success())
