@@ -412,7 +412,7 @@ fn bond_spot_fresh_duration(asset: markets::Asset) -> Duration {
     match asset {
         markets::Asset::Btc | markets::Asset::Eth | markets::Asset::Sol => Duration::from_secs(3),
         markets::Asset::Hype | markets::Asset::Doge | markets::Asset::Xrp | markets::Asset::Zec => {
-            Duration::from_secs(5)
+            Duration::from_secs(8)
         }
     }
 }
