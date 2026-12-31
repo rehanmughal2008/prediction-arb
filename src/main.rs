@@ -2957,6 +2957,11 @@ async fn main() -> Result<()> {
         );
         return Ok(());
     }
+    let remote_flag = args.iter().any(|a| a == "--remote");
+    let args: Vec<String> = args.into_iter().filter(|a| a != "--remote").collect();
+    if remote_flag {
+        env::set_var("PRED_REMOTE_ACCESS", "1");
+    }
     let gui = args.is_empty() || args == ["--dashboard"] || args == ["--dashboard-only"];
     let history = args == ["--dashboard-only"];
     let once = args == ["--once"];

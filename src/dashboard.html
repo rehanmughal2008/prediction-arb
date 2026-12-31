@@ -317,7 +317,7 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
       <h1>Prediction Arb</h1>
       <p class="header-meta">BTC, ETH, SOL, HYPE · 15m UTC · Kalshi × Polymarket US</p>
     </div>
-    <div class="header-mode">Paper trading</div>
+    <div class="header-mode" id="header-mode">Paper trading</div>
   </header>
 
   <div class="dashboard-layout">
@@ -492,6 +492,28 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
           </div>
           <p id="ws-keys-message" class="small status-msg" role="status"></p>
         </details>
+      </section>
+
+      <section class="panel" id="remote-panel">
+        <h2>Remote phone access</h2>
+        <div class="strategy-list">
+          <div class="strategy-row">
+            <div class="strategy-info">
+              <span class="strategy-name">Cloudflare Tunnel</span>
+              <span id="remote-state" class="small">Off</span>
+            </div>
+            <button type="button" id="remote-toggle" class="strategy-btn">Start</button>
+          </div>
+        </div>
+        <div class="controls" style="margin-top:10px">
+          <label class="check-field"><input id="remote-controls" type="checkbox"> Allow phone controls</label>
+          <input id="remote-url" type="text" readonly placeholder="Click Start to generate phone link" style="display:none;font-family:var(--font-mono);font-size:0.8rem">
+          <div style="display:flex;gap:8px;width:100%">
+            <button type="button" id="remote-copy" class="secondary" style="display:none;flex:1">Copy link</button>
+            <button type="button" id="remote-rotate" class="secondary" style="display:none;flex:1">Rotate</button>
+          </div>
+        </div>
+        <p id="remote-message" class="small status-msg" role="status" style="margin-top:8px"></p>
       </section>
     </aside>
 
@@ -1205,6 +1227,7 @@ function render(s){
   renderPaper(s.paper);
   renderBonding(s.bonding,s.revision);
   renderWs(s.ws);
+  renderRemote(s.remote);
   priceChart(s.prices);
   current=s;
   const rows=s.rows||[],l=s.live||{},reviewed=rows.filter(x=>x.venue==='Cross-venue'&&x.status!=='UNVERIFIED_MATCH');
@@ -1241,7 +1264,7 @@ function render(s){
   }
   chart(rows)
 }
-let updating=false,pendingUpdate=false; async function update(){if(updating){pendingUpdate=true;return}updating=true;try{do{pendingUpdate=false;const r=await fetch('/api/state',{cache:'no-store'});if(!r.ok)throw Error('Dashboard unavailable');render(await r.json())}while(pendingUpdate)}catch(e){$('status').textContent='Dashboard disconnected'}finally{updating=false}}
+let updating=false,pendingUpdate=false; async function update(){if(updating){pendingUpdate=true;return}updating=true;try{do{pendingUpdate=false;const r=await fetch('/api/state',{cache:'no-store'});if(r.status===401){location.reload();return}if(!r.ok)throw Error('Dashboard unavailable');render(await r.json())}while(pendingUpdate)}catch(e){$('status').textContent='Dashboard disconnected'}finally{updating=false}}
 async function action(path,body){try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify(body)});const x=await r.json();$('message').textContent=x.message;if(x.ok){editing=false;lastRevision=null;await update()}}catch(e){$('message').textContent='Action failed: '+e.message}}
 $('amount').addEventListener('input',()=>editing=true);$('apply').onclick=()=>{if(confirm('Start a new paper simulation? Current virtual positions and performance will reset; the previous journal remains saved.'))action('/api/balance',{balance:$('amount').value,confirm_reset:true})};$('clear').onclick=()=>{if(confirm('Archive the current SQLite research database and telemetry logs? Your paper portfolio, journals and older research logs remain unchanged.'))action('/api/clear',{confirm_archive:true})};$('price-asset').onchange=()=>{if(current)priceChart(current.prices||[])};$('pair-filter').onchange=()=>{hideTooltip();if(current)renderResearchRows(current.rows||[])};$('tp-percent').addEventListener('input',()=>tpEditing=true);$('tp-enabled').addEventListener('change',()=>tpEditing=true);
 function renderBonding(b,rev){
@@ -1358,6 +1381,43 @@ $('ws-kalshi-save').onclick=()=>postWsKeys({venue:'kalshi',action:'save',api_key
 $('ws-kalshi-clear').onclick=()=>{if(confirm('Remove saved Kalshi WebSocket key and switch back to REST fallback?'))postWsKeys({venue:'kalshi',action:'clear'},$('ws-kalshi-clear'),['ws-kalshi-id','ws-kalshi-pem'])};
 $('ws-poly-save').onclick=()=>postWsKeys({venue:'poly',action:'save',api_key:$('ws-poly-id').value,api_secret:$('ws-poly-secret').value},$('ws-poly-save'),['ws-poly-id','ws-poly-secret']);
 $('ws-poly-clear').onclick=()=>{if(confirm('Remove saved Polymarket US WebSocket key and switch back to REST fallback?'))postWsKeys({venue:'poly',action:'clear'},$('ws-poly-clear'),['ws-poly-id','ws-poly-secret'])};
+function renderRemote(rm){
+  if(!rm)return;
+  const modeEl=$('header-mode');
+  if(rm.is_remote){
+    $('remote-panel').style.display='none';
+    $('ws-keys-drawer').style.display='none';
+    if(modeEl)modeEl.textContent=rm.allow_controls?'Paper trading · Remote (Controls on)':'Paper trading · Remote (Read-only)';
+    return;
+  }
+  if(modeEl)modeEl.textContent=rm.enabled?'Paper trading · Remote live':'Paper trading';
+  $('remote-state').textContent=rm.status||(rm.enabled?'Live':'Off');
+  $('remote-state').className='small'+(rm.status&&rm.status.startsWith('Live')?' positive':rm.error?' negative':'');
+  $('remote-toggle').textContent=rm.enabled?'Stop':'Start';
+  $('remote-toggle').className='strategy-btn'+(rm.enabled?' danger':'');
+  $('remote-controls').checked=!!rm.allow_controls;
+  const hasUrl=!!rm.phone_url;
+  $('remote-url').style.display=hasUrl?'block':'none';
+  $('remote-copy').style.display=hasUrl?'block':'none';
+  $('remote-rotate').style.display=rm.enabled?'block':'none';
+  if(hasUrl&&$('remote-url').value!==rm.phone_url)$('remote-url').value=rm.phone_url;
+  if(rm.error&&!$('remote-message').textContent)$('remote-message').textContent=rm.error;
+}
+async function postRemote(payload,btn){
+  if(btn)btn.disabled=true;
+  try{
+    const r=await fetch('/api/remote',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify(payload)});
+    const x=await r.json();
+    $('remote-message').textContent=x.message||(x.ok?'Updated':'Failed');
+    if(x.remote)renderRemote(x.remote);
+    await update();
+  }catch(e){$('remote-message').textContent='Remote access error: '+e.message}
+  finally{if(btn)btn.disabled=false}
+}
+$('remote-toggle').onclick=()=>postRemote({action:current?.remote?.enabled?'stop':'start',allow_controls:$('remote-controls').checked},$('remote-toggle'));
+$('remote-rotate').onclick=()=>postRemote({action:'rotate',allow_controls:$('remote-controls').checked},$('remote-rotate'));
+$('remote-controls').onchange=()=>postRemote({action:'controls',allow_controls:$('remote-controls').checked});
+$('remote-copy').onclick=async()=>{const u=$('remote-url').value;if(!u)return;try{await navigator.clipboard.writeText(u);$('remote-message').textContent='Phone link copied — open it on your phone'}catch{$('remote-url').select();document.execCommand('copy');$('remote-message').textContent='Phone link copied'}};
 $('paper-chart-range').addEventListener('click',e=>{const btn=e.target.closest('[data-chart-range]');if(!btn)return;paperChartRange=btn.dataset.chartRange;document.querySelectorAll('[data-chart-range]').forEach(el=>el.setAttribute('aria-pressed',String(el===btn)));renderPaperCharts(current?.paper)});
 $('paper-filters').addEventListener('change',()=>{resetPaperHistoryPage();renderPaperTrades(current?.paper)});
 $('paper-filter-clear').onclick=()=>{document.querySelectorAll('[data-paper-filter]').forEach(input=>input.checked=false);resetPaperHistoryPage();renderPaperTrades(current?.paper)};
