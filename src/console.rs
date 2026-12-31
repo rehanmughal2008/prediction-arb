@@ -332,33 +332,8 @@ pub fn priority(event: &Value) {
             } else {
                 sign_tone(n)
             };
-            let emoji = if status == "OPENED" {
-                "🔵"
-            } else if n > 0.0 {
-                "🟢"
-            } else if n < 0.0 {
-                "🔴"
-            } else {
-                "⚪"
-            };
-            crate::notify::send(format!(
-                "{emoji} {label}\n{} | {} pairs\nRoute: {}\n{profit_label}: {}",
-                safe(key),
-                qty,
-                safe(event["route"].as_str().unwrap_or("?")),
-                net.map_or("unavailable".into(), amount)
-            ));
             trade_box(&format!("{}  {label}", timestamp()), &rows, box_tone, color)
         } else {
-            if matches!(status, "HEDGE_UNWIND" | "PARTIAL_ENTRY") {
-                crate::notify::send(format!(
-                    "⚠️ {action} {status}\n{} | {} pairs | stage {} | {} ms",
-                    safe(key),
-                    qty,
-                    event["stage"].as_u64().unwrap_or_default(),
-                    elapsed
-                ));
-            }
             let tone = if status == "REJECTED" {
                 Tone::Yellow
             } else {
@@ -394,21 +369,6 @@ pub fn settled(t: &paper::Trade, kalshi_yes: bool, poly_yes: bool) {
     };
     let net = (i128::from(k) + i128::from(p) - i128::from(t.total())) as f64 / ONE as f64;
     let tone = sign_tone(net);
-    let emoji = if net > 0.0 {
-        "🟢"
-    } else if net < 0.0 {
-        "🔴"
-    } else {
-        "⚪"
-    };
-    crate::notify::send(format!(
-        "{emoji} ARB SETTLED\n{} | {} pairs | {}\nP/L: {}\nPayout: ${:.2}",
-        safe(&t.key),
-        t.qty,
-        safe(&t.route),
-        amount(net),
-        (k + p) as f64 / ONE as f64
-    ));
     emit(|color| {
         trade_box(
             &format!("{}  PAPER SETTLED", timestamp()),
@@ -436,16 +396,6 @@ pub fn bond_open(b: &crate::bonding::Bond) {
         .spot_move_bps
         .map(|m| format!("{:+.2}%", m as f64 / 100.0))
         .unwrap_or_else(|| "n/a".into());
-    crate::notify::send(format!(
-        "🔵 BOND OPENED (T{})\nPM {} {} {side} x{} @ {avg:.1}c\n{}s left | Move: {mv}\nEst. profit if won: {}\nCommitted: ${:.2}",
-        b.tier,
-        b.timeframe_label(),
-        safe(&b.asset),
-        b.qty,
-        b.secs_left,
-        amount(est),
-        b.total() as f64 / ONE as f64
-    ));
     emit(|color| {
         trade_box(
             &format!("{}  PAPER BOND OPENED", timestamp()),
@@ -490,22 +440,6 @@ pub fn bond_settled(st: &crate::bonding::SettledBond) {
     let net = st.net() as f64 / ONE as f64;
     let tone = sign_tone(net);
     let tag = if st.won() { "WIN" } else { "LOSS" };
-    let emoji = if net > 0.0 {
-        "🟢"
-    } else if net < 0.0 {
-        "🔴"
-    } else {
-        "⚪"
-    };
-    crate::notify::send(format!(
-        "{emoji} BOND SETTLED ({tag})\nPM {} {} {side} x{}\nP/L: {}\nPayout: ${:.2} | Committed: ${:.2}",
-        b.timeframe_label(),
-        safe(&b.asset),
-        b.qty,
-        amount(net),
-        st.payout as f64 / ONE as f64,
-        b.total() as f64 / ONE as f64
-    ));
     emit(|color| {
         trade_box(
             &format!("{}  PAPER BOND SETTLED ({tag})", timestamp()),
@@ -545,15 +479,6 @@ pub fn lead_open(l: &crate::leading::LeadTrade) {
     let avg = l.cost as f64 / (l.qty as f64 * ONE as f64) * 100.0;
     let gap_c = l.lead_gap_micro as f64 / 10_000.0;
     let est = l.est_net() as f64 / ONE as f64;
-    crate::notify::send(format!(
-        "🔵 LEAD OPENED\n{} -> {vname} {} {side} x{} @ {avg:.1}c\n+{gap_c:.1}c lag | {}s left\nEst. profit if won: {}\nCommitted: ${:.2}",
-        safe(&l.lead_source),
-        safe(&l.asset),
-        l.qty,
-        l.secs_left,
-        amount(est),
-        l.total() as f64 / ONE as f64
-    ));
     emit(|color| {
         trade_box(
             &format!("{}  PAPER LEAD OPENED", timestamp()),
@@ -612,21 +537,6 @@ pub fn lead_closed(st: &crate::leading::SettledLead) {
         _ if st.won() => "PAPER LEAD SETTLED (WIN)",
         _ => "PAPER LEAD SETTLED (LOSS)",
     };
-    let emoji = if net > 0.0 {
-        "🟢"
-    } else if net < 0.0 {
-        "🔴"
-    } else {
-        "⚪"
-    };
-    crate::notify::send(format!(
-        "{emoji} {title}\n{vname} {} {side} x{}\nP/L: {} ({ret_pct:+.2}%)\nPayout: ${:.2} | Committed: ${:.2}",
-        safe(&l.asset),
-        l.qty,
-        amount(net),
-        st.payout as f64 / ONE as f64,
-        l.total() as f64 / ONE as f64
-    ));
     emit(|color| {
         trade_box(
             &format!("{}  {title}", timestamp()),
