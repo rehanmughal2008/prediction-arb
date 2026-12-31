@@ -150,6 +150,18 @@ button.danger:hover:not(:disabled){background:rgba(248,113,113,0.18);border-colo
 .paper-filter-option input{width:14px;height:14px;accent-color:var(--accent);margin:0;cursor:pointer}
 .paper-filter-option .filter-count{font-size:var(--text-sm);color:var(--text-muted);font-variant-numeric:tabular-nums}
 .paper-filter-option:has(input:checked) .filter-count{color:var(--accent)}
+.paper-filter-option.filter-arb{border-color:rgba(56,189,248,0.35);color:#7dd3fc}
+.paper-filter-option.filter-arb input{accent-color:#38bdf8}
+.paper-filter-option.filter-arb:has(input:checked){background:rgba(56,189,248,0.16);border-color:#38bdf8;color:#bae6fd}
+.paper-filter-option.filter-arb:has(input:checked) .filter-count{color:#38bdf8}
+.paper-filter-option.filter-bond{border-color:rgba(192,132,252,0.35);color:#d8b4fe}
+.paper-filter-option.filter-bond input{accent-color:#c084fc}
+.paper-filter-option.filter-bond:has(input:checked){background:rgba(192,132,252,0.16);border-color:#c084fc;color:#f3e8ff}
+.paper-filter-option.filter-bond:has(input:checked) .filter-count{color:#c084fc}
+.paper-filter-option.filter-lead{border-color:rgba(251,191,36,0.35);color:#fcd34d}
+.paper-filter-option.filter-lead input{accent-color:#fbbf24}
+.paper-filter-option.filter-lead:has(input:checked){background:rgba(251,191,36,0.16);border-color:#fbbf24;color:#fef3c7}
+.paper-filter-option.filter-lead:has(input:checked) .filter-count{color:#fbbf24}
 .paper-filter-clear{height:32px;padding:0 12px;font-size:var(--text-sm);font-weight:500;background:var(--bg-surface-subtle);color:var(--text-secondary);border:1px solid var(--border-strong)}
 .paper-filter-clear:hover:not(:disabled){background:var(--bg-surface-hover);color:var(--text-primary)}
 .paper-filter-note{margin:6px 0 12px}
@@ -172,6 +184,16 @@ tbody tr:last-child td{border-bottom:0}
 .paper-table td{white-space:nowrap}
 .paper-table td:nth-child(2){white-space:normal;min-width:210px}
 .paper-table td:last-child{white-space:normal;min-width:200px}
+.paper-table tbody tr.strat-arb{background:rgba(56,189,248,0.055);box-shadow:inset 3px 0 0 #38bdf8}
+.paper-table tbody tr.strat-arb:hover{background:rgba(56,189,248,0.105)}
+.paper-table tbody tr.strat-bond{background:rgba(192,132,252,0.06);box-shadow:inset 3px 0 0 #c084fc}
+.paper-table tbody tr.strat-bond:hover{background:rgba(192,132,252,0.115)}
+.paper-table tbody tr.strat-lead{background:rgba(251,191,36,0.055);box-shadow:inset 3px 0 0 #fbbf24}
+.paper-table tbody tr.strat-lead:hover{background:rgba(251,191,36,0.105)}
+.strat-badge{display:inline-block;padding:1px 6px;margin-right:7px;border-radius:4px;font-size:11px;font-weight:700;letter-spacing:0.04em;vertical-align:middle}
+.strat-badge.strat-arb{background:rgba(56,189,248,0.18);color:#7dd3fc;border:1px solid rgba(56,189,248,0.4)}
+.strat-badge.strat-bond{background:rgba(192,132,252,0.18);color:#d8b4fe;border:1px solid rgba(192,132,252,0.4)}
+.strat-badge.strat-lead{background:rgba(251,191,36,0.18);color:#fcd34d;border:1px solid rgba(251,191,36,0.4)}
 .api-table{table-layout:auto;min-width:820px}
 .table-filter{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--text-secondary);font-size:var(--text-sm);font-weight:500}
 .table-filter select{height:34px;padding:4px 10px;font-size:var(--text-sm)}
@@ -471,14 +493,14 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
             </fieldset>
             <fieldset class="paper-filter-group">
               <legend>Strategy</legend>
-              <label class="paper-filter-option"><input type="checkbox" data-paper-filter="arb">Arbitrage <span class="filter-count" id="filter-arb-count">0</span></label>
-              <label class="paper-filter-option"><input type="checkbox" data-paper-filter="bond">Bonding <span class="filter-count" id="filter-bond-count">0</span></label>
-              <label class="paper-filter-option"><input type="checkbox" data-paper-filter="lead">Leading <span class="filter-count" id="filter-lead-count">0</span></label>
+              <label class="paper-filter-option filter-arb"><input type="checkbox" data-paper-filter="arb">Arbitrage <span class="filter-count" id="filter-arb-count">0</span></label>
+              <label class="paper-filter-option filter-bond"><input type="checkbox" data-paper-filter="bond">Bonding <span class="filter-count" id="filter-bond-count">0</span></label>
+              <label class="paper-filter-option filter-lead"><input type="checkbox" data-paper-filter="lead">Leading <span class="filter-count" id="filter-lead-count">0</span></label>
             </fieldset>
             <button type="button" class="paper-filter-clear" id="paper-filter-clear" disabled>Clear filters</button>
           </div>
 
-          <p class="helper-copy paper-filter-note">Latest 10 closed + all open/awaiting trades.</p>
+          <p class="helper-copy paper-filter-note">Latest 5 closed + all open/awaiting trades.</p>
 
           <div class="scroll">
             <table class="paper-table">
@@ -940,7 +962,7 @@ function filterPaperTrades(trades,selected){
 }
 function limitPaperTrades(trades){
   const active=trades.filter(t=>t.closed==null).sort((a,b)=>(b.opened??0)-(a.opened??0));
-  const closed=trades.filter(t=>t.closed!=null).sort((a,b)=>b.closed-a.closed||(b.opened??0)-(a.opened??0)).slice(0,10);
+  const closed=trades.filter(t=>t.closed!=null).sort((a,b)=>b.closed-a.closed||(b.opened??0)-(a.opened??0)).slice(0,5);
   return active.concat(closed);
 }
 function selectedPaperFilters(){
@@ -963,12 +985,15 @@ function renderPaperRows(tb,trades,emptyMessage){
   if(tb.dataset.fingerprint!==fingerprint){tb.dataset.fingerprint=fingerprint;tb.replaceChildren();
     if(!trades.length){const tr=el('tr',''),td=el('td',emptyMessage);td.colSpan=10;tr.append(td);tb.append(tr)}
     trades.forEach(t=>{
-      const tr=el('tr','');
-      const isBond=t.strategy==='bond',isLead=t.strategy==='lead',isSingle=isBond||isLead;
+      const strat=paperTradeStrategy(t);
+      const tr=el('tr','');tr.className='strat-'+strat;
+      const isBond=strat==='bond',isLead=strat==='lead',isSingle=isBond||isLead;
+      const badgeLabel=isBond?'BOND':isLead?'LEAD':'ARB';
       const cur=t.closed==null?(Number.isFinite(t.current_net)?usdPrecise(t.current_net)+' ('+pct(t.current_return_pct)+')':(isBond?'—':'Waiting')):'—';
       const status=t.closed==null?(t.awaiting_settlement?(isBond?'AWAITING POLYMARKET RESULT':isLead?'AWAITING VENUE RESULT':'AWAITING EXCHANGE RESULTS'):'OPEN - matures '+new Date(t.matures*1000).toLocaleTimeString()):(isBond?((t.won?'BOND WON ':'BOND LOST ')+pct(t.return_pct)+' - '+new Date(t.closed*1000).toLocaleString()):isLead?(t.settlement_source==='TAKE_PROFIT'?'LEAD TP '+pct(t.return_pct)+' | target '+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees)+' - '+new Date(t.closed*1000).toLocaleString():t.settlement_source==='STOP_LOSS'?'LEAD SL '+pct(t.return_pct)+' | stop -'+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees)+' - '+new Date(t.closed*1000).toLocaleString():((t.won?'LEAD WON ':'LEAD LOST ')+pct(t.return_pct)+' - '+new Date(t.closed*1000).toLocaleString())):((t.settlement_source==='TAKE_PROFIT'?'TAKE PROFIT '+pct(t.return_pct)+' | target '+pct(t.target_pct)+' | exit fees '+usdPrecise(t.exit_fees):(t.settlement_source||'VENUE RESULTS'))+' - '+new Date(t.closed*1000).toLocaleString()));
       [new Date(t.opened*1000).toLocaleString(),t.asset+' | '+t.route+(t.execution?' · Filled K/P '+t.execution.filled.join('/')+(t.closed==null?' · Held '+t.execution.left.join('/'):''):''),t.qty,usdPrecise(t.cost),usdPrecise(t.fees),usdPrecise(t.reserve),cur,usdPrecise(t.payout),t.closed==null?(Number.isFinite(t.estimated_net)?(isSingle?'If won ':'If aligned ')+usdPrecise(t.estimated_net):'—'):usdPrecise(t.net),status].forEach((v,i)=>{
-        const td=el('td',v);
+        const td=el('td',i===1?'':v);
+        if(i===1){const badge=el('span',badgeLabel);badge.className='strat-badge strat-'+strat;td.append(badge,document.createTextNode(v));}
         if(i===6&&t.closed==null&&Number.isFinite(t.current_net))td.className=t.current_net>0?'positive':t.current_net<0?'negative':'';
         if(i===8&&t.closed!=null)td.className=t.net>0?'positive':t.net<0?'negative':'';
         tr.append(td);
