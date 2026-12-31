@@ -4,7 +4,8 @@ use std::collections::HashSet;
 pub const MIN_NET: i128 = 100_000;
 const SLOT: Duration = Duration::from_millis(500);
 const CONFIRM_WAIT: Duration = Duration::from_millis(250);
-const KALSHI_ENTRY_CUSHION_MAX: u64 = 15_000;
+const KALSHI_ENTRY_CUSHION_MAX: u64 = 30_000;
+pub const MAX_ARB_QTY: u64 = 20;
 pub const MAX_ARB_VENUE_SPREAD_MICRO: u64 = 40_000;
 pub fn tight_arb_spread(b: &Book) -> bool {
     let (Some(y), Some(n)) = (b.yes.first(), b.no.first()) else {
@@ -364,7 +365,8 @@ fn check(
                         .bond_conflict(pair.kalshi.asset.name(), pair.kalshi.window_start),
                 "already traded or active bond"
             );
-            let safe_max = depth_buffered_max_qty(pair, *reverse, initial.qty, k, p);
+            let safe_max =
+                depth_buffered_max_qty(pair, *reverse, initial.qty.min(MAX_ARB_QTY), k, p);
             let fill = entry_fill(pair, *reverse, safe_max, k, p, g.ledger.arb_entry_cash())?;
             event["qty"] = json!(fill.qty);
             event["estimate"] = entry_details(fill);
@@ -1072,6 +1074,11 @@ mod tests {
         assert_eq!(event["filled"], json!([10, 10]));
         assert!(event["kalshi_cap_cushion_micro"].as_u64().unwrap() >= 10_000);
         assert!(event["kalshi_cap_cushion_micro"].as_u64().unwrap() <= KALSHI_ENTRY_CUSHION_MAX);
+        // Wide spread allows >1.5c cushion up to 3.0c while staying >= MIN_NET.
+        let k_wide = mk_book(370_000, 630_000, 20);
+        let p_wide = mk_book(440_000, 560_000, 20);
+        let wide_cush = kalshi_entry_cushion(&[k_wide, p_wide], [true, false], 20, 1000, 371_000);
+        assert!(wide_cush >= 20_000 && wide_cush <= KALSHI_ENTRY_CUSHION_MAX);
         // Tight spread at/below MIN_NET must receive zero cushion.
         let k_tight = mk_book(480_000, 520_000, 20);
         let p_tight = mk_book(500_000, 500_000, 20);
