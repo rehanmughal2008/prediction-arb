@@ -1191,12 +1191,18 @@ impl Scanner {
                     let current_net = k_exit.net() + p_exit.net() - i128::from(t.total());
                     guard.ledger.update_mark(t.key.clone(), current_net);
                     audit.push("marks",json!({"trade_key":t.key,"asset":t.asset,"status":"MARKED","seconds_remaining":t.window_start.saturating_add(900).saturating_sub(now()),"net_micro":current_net,"committed_micro":t.total(),"return_pct":current_net as f64/t.total() as f64*100.0,"kalshi_gross":k_exit.gross,"kalshi_exit_fee":k_exit.fee,"poly_gross":p_exit.gross,"poly_exit_fee":p_exit.fee}));
+                    // Hold hedged 15m arb pairs to guaranteed settlement: avoids double exit fees
+                    // and asymmetric partial-exit leg risk (Lead/Lag single-leg TP/SL stays active).
+                    const ARB_EARLY_EXIT_ENABLED: bool = false;
                     let policy = guard.ledger.take_profit_policy();
                     let rebalancing = guard.ledger.needs_rebalance();
                     let at = now();
-                    if k_exit.net() >= 0
+                    if ARB_EARLY_EXIT_ENABLED
+                        && k_exit.net() >= 0
                         && p_exit.net() >= 0
-                        && at.saturating_add(2) < t.window_start + 900
+                        && at.saturating_add(180) < t.window_start + 900
+                        && arb_fresh_book(k, Venue::Kalshi)
+                        && arb_fresh_book(p, Venue::Poly)
                         && timing(k, p)
                         && !force
                     {
