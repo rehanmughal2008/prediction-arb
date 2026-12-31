@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Mutex,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const FILE: &str = "research-telemetry.jsonl";
@@ -147,13 +147,11 @@ fn rotate_if_needed(
     if !should_rotate(meta.len(), additional, limit, age) {
         return Ok(false);
     }
-    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let archive = parent.join(format!(
-        "history-archive-telemetry-{}-{}",
-        now.duration_since(UNIX_EPOCH)?.as_nanos(),
-        std::process::id()
-    ));
-    std::fs::create_dir(&archive)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let (_, archive) = crate::controls::create_next_history_dir(parent)?;
     if let Err(e) = std::fs::rename(path, archive.join(FILE)) {
         let _ = std::fs::remove_dir(&archive);
         return Err(e).context("rotate telemetry without deleting existing history");

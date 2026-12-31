@@ -223,6 +223,11 @@ canvas{display:block;width:100%;height:235px;border-radius:var(--radius-sm);back
 .legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:10px;font-size:var(--text-sm);color:var(--text-secondary)}
 .legend span{display:inline-flex;align-items:center;gap:7px}
 .dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+.paper-graph-controls{display:flex;align-items:center;justify-content:space-between;gap:10px 16px;flex-wrap:wrap;margin:0 0 12px}
+.paper-graph-controls .paper-range-group{display:inline-flex;align-items:center;gap:6px}
+.paper-range-btn{height:30px;padding:0 12px;font-size:var(--text-sm);font-weight:500;border-radius:var(--radius-sm);border:1px solid var(--border-strong);background:var(--bg-input);color:var(--text-secondary);cursor:pointer;transition:background-color 160ms var(--ease-out),border-color 160ms var(--ease-out),color 160ms var(--ease-out)}
+.paper-range-btn:hover{border-color:rgba(255,255,255,0.3);color:var(--text-primary)}
+.paper-range-btn[aria-pressed="true"]{background:var(--accent-surface);border-color:var(--accent-border);color:var(--text-primary)}
 .paper-note{margin-top:14px}
 
 /* Telemetry lists */
@@ -556,6 +561,15 @@ textarea{font-family:var(--font-mono);font-size:var(--text-sm);width:100%;height
         </div>
 
         <div class="section-divider">
+          <div class="paper-graph-controls">
+            <span class="small muted">Timeframe</span>
+            <div class="paper-range-group" id="paper-chart-range" role="group" aria-label="Balance and profit chart timeframe">
+              <button type="button" class="paper-range-btn" data-chart-range="hour" aria-pressed="false">1H</button>
+              <button type="button" class="paper-range-btn" data-chart-range="day" aria-pressed="false">1D</button>
+              <button type="button" class="paper-range-btn" data-chart-range="week" aria-pressed="false">1W</button>
+              <button type="button" class="paper-range-btn" data-chart-range="all" aria-pressed="true">All</button>
+            </div>
+          </div>
           <div class="paper-graphs">
             <div>
               <h3>Balance over time (USD)</h3>
@@ -816,19 +830,46 @@ function showTooltip(n){activeTitle=n;const t=$('full-title-tooltip');t.textCont
 function clipped(value){const full=String(value??'');const n=el('span',full);n.className='title-clip';n.tabIndex=0;n.dataset.fullTitle=full;n.setAttribute('aria-label',full);n.addEventListener('mouseenter',()=>showTooltip(n));n.addEventListener('mouseleave',()=>{if(document.activeElement!==n&&activeTitle===n)hideTooltip()});n.addEventListener('focus',()=>showTooltip(n));n.addEventListener('blur',()=>{if(activeTitle===n)hideTooltip()});return n}
 window.addEventListener('resize',positionTooltip);window.addEventListener('scroll',positionTooltip,true);document.addEventListener('keydown',e=>{if(e.key==='Escape')hideTooltip()});
 function held(container){return activeTitle&&container.contains(activeTitle)}
-function paperGraph(id,history,key,format,color){
+const PAPER_CHART_RANGES={hour:3600,day:86400,week:604800};
+let paperChartRange='all';
+function filterPaperHistory(history,range,nowSecs){
+  if(!Array.isArray(history)||!history.length)return[];
+  const span=PAPER_CHART_RANGES[range];
+  if(!span)return history.slice();
+  const now=Number.isFinite(nowSecs)?nowSecs:Math.floor(Date.now()/1000);
+  const cutoff=now-span;
+  const within=history.filter(x=>x.time>=cutoff);
+  let anchor=null;
+  for(let i=history.length-1;i>=0;i--){
+    if(history[i].time<cutoff){anchor=history[i];break}
+  }
+  return anchor?[{...anchor,time:cutoff},...within]:within;
+}
+function formatChartAxisTime(secs,spanSecs){
+  const d=new Date(secs*1000);
+  return spanSecs>86400?d.toLocaleString(undefined,{month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'}):d.toLocaleTimeString();
+}
+function paperGraph(id,history,key,format,color,range){
   const c=$(id),ctx=c.getContext('2d'),w=c.width,h=c.height;ctx.clearRect(0,0,w,h);
   ctx.font=chartFont;ctx.fillStyle=chartText;
+  const nowSecs=Math.floor(Date.now()/1000);
   if(!history.length){ctx.fillText('No simulation history yet.',16,28);return}
-  const data=history.slice(),last=data.at(-1);data.push({...last,time:Math.max(last.time,Math.floor(Date.now()/1000))});
+  const filtered=filterPaperHistory(history,range,nowSecs);
+  if(!filtered.length){ctx.fillText('No history in this timeframe.',16,28);return}
+  const data=filtered.slice(),last=data.at(-1);data.push({...last,time:Math.max(last.time,nowSecs)});
   const vals=data.map(x=>x[key]),low=Math.min(...vals),high=Math.max(...vals),pad=Math.max((high-low)*.15,key==='balance'?.01:.1);
-  const min=low-pad,max=high+pad,loT=data[0].time,hiT=Math.max(loT+1,data.at(-1).time);
+  const min=low-pad,max=high+pad,loT=data[0].time,hiT=Math.max(loT+1,data.at(-1).time),span=hiT-loT;
   const X=t=>75+(t-loT)/(hiT-loT)*(w-90),Y=v=>h-35-(v-min)/(max-min)*(h-55);
   for(let i=0;i<=4;i++){const v=min+(max-min)*i/4,y=Y(v);ctx.strokeStyle=chartGrid;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(75,y);ctx.lineTo(w-15,y);ctx.stroke();ctx.fillText(format(v),7,y+4)}
   ctx.strokeStyle=color;ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(X(data[0].time),Y(data[0][key]));
   for(let i=1;i<data.length;i++){ctx.lineTo(X(data[i].time),Y(data[i-1][key]));ctx.lineTo(X(data[i].time),Y(data[i][key]))}ctx.stroke();
   ctx.fillStyle=color;ctx.beginPath();ctx.arc(X(data.at(-1).time),Y(last[key]),4,0,Math.PI*2);ctx.fill();
-  ctx.fillStyle=chartText;ctx.fillText(new Date(loT*1000).toLocaleTimeString(),75,h-10);ctx.textAlign='right';ctx.fillText(new Date(hiT*1000).toLocaleTimeString(),w-15,h-10);ctx.textAlign='left';
+  ctx.fillStyle=chartText;ctx.fillText(formatChartAxisTime(loT,span),75,h-10);ctx.textAlign='right';ctx.fillText(formatChartAxisTime(hiT,span),w-15,h-10);ctx.textAlign='left';
+}
+function renderPaperCharts(p){
+  const history=p?.history||[];
+  paperGraph('paper-balance-chart',history,'balance',usd,'#4ade9a',paperChartRange);
+  paperGraph('paper-return-chart',history,'return_pct',pct,'#60a5fa',paperChartRange);
 }
 const pct=n=>Number.isFinite(n)?(n>0?'+':'')+n.toFixed(2)+'%':'-';
 function formatDuration(secs){
@@ -933,7 +974,7 @@ function renderPaper(p){
   $('paper-exit-profit').textContent='Net: '+usd(p.take_profit_profit)+' / '+usd(p.settlement_profit);
   renderWL('paper-wl',wins,losses);
   $('paper-wl-sub').textContent=opened+' opened'+(decided?' · '+Math.round(wins/decided*100)+'% win rate':'');
-  paperGraph('paper-balance-chart',p.history||[],'balance',usd,'#4ade9a');paperGraph('paper-return-chart',p.history||[],'return_pct',pct,'#60a5fa');
+  renderPaperCharts(p);
   renderPaperTrades(p);
 }
 function paperTradeStatus(t){
@@ -1197,6 +1238,7 @@ $('tp-save').onclick=async()=>{
   try{const r=await fetch('/api/take-profit',{method:'POST',headers:{'Content-Type':'application/json','X-Prediction-Arb-Action':'local-ui'},body:JSON.stringify({enabled:$('tp-enabled').checked,percent:$('tp-percent').value})});const x=await r.json();$('tp-message').textContent=x.message;if(x.ok){tpEditing=false;await update()}}
   catch(e){$('tp-message').textContent='Could not save exit settings: '+e.message}finally{b.disabled=false}
 };
+$('paper-chart-range').addEventListener('click',e=>{const btn=e.target.closest('[data-chart-range]');if(!btn)return;paperChartRange=btn.dataset.chartRange;document.querySelectorAll('[data-chart-range]').forEach(el=>el.setAttribute('aria-pressed',String(el===btn)));renderPaperCharts(current?.paper)});
 $('paper-filters').addEventListener('change',()=>{resetPaperHistoryPage();renderPaperTrades(current?.paper)});
 $('paper-filter-clear').onclick=()=>{document.querySelectorAll('[data-paper-filter]').forEach(input=>input.checked=false);resetPaperHistoryPage();renderPaperTrades(current?.paper)};
 $('paper-history').addEventListener('toggle',()=>{if($('paper-history').open){refreshPaperHistory(current?.paper)}else{historyRequest++;historyBusyKey=null}});

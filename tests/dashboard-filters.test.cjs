@@ -149,3 +149,36 @@ test('incomplete marks never become portfolio P&L, including bonds',()=>{
  assert.match(nodes['paper-open-pnl-sub'].textContent,/1\/2 priced/);
  assert.ok(['-','—'].includes(run([b])));
 });
+
+test('chart timeframe filter slices hour, day, week, and all with carry-forward anchor', () => {
+  const code = html.match(/const PAPER_CHART_RANGES=[\s\S]*?(?=function formatChartAxisTime\()/);
+  assert.ok(code, 'filterPaperHistory helper exists');
+  const ctx = vm.createContext({});
+  vm.runInContext(code[0], ctx);
+  const now = 1_000_000;
+  const pts = [
+    { time: now - 700_000, balance: 50, return_pct: 0 },
+    { time: now - 200_000, balance: 55, return_pct: 10 },
+    { time: now - 10_000, balance: 60, return_pct: 20 },
+    { time: now - 600, balance: 62, return_pct: 24 },
+  ];
+  assert.equal(ctx.filterPaperHistory(pts, 'all', now).length, 4);
+  const hour = Array.from(ctx.filterPaperHistory(pts, 'hour', now));
+  assert.deepEqual(hour.map(p => [p.time, p.balance]), [
+    [now - 3600, 60],
+    [now - 600, 62],
+  ]);
+  const day = Array.from(ctx.filterPaperHistory(pts, 'day', now));
+  assert.deepEqual(day.map(p => [p.time, p.balance]), [
+    [now - 86400, 55],
+    [now - 10_000, 60],
+    [now - 600, 62],
+  ]);
+  const week = Array.from(ctx.filterPaperHistory(pts, 'week', now));
+  assert.deepEqual(week.map(p => [p.time, p.balance]), [
+    [now - 604800, 50],
+    [now - 200_000, 55],
+    [now - 10_000, 60],
+    [now - 600, 62],
+  ]);
+});

@@ -3,7 +3,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
 };
 pub const LOGS: [&str; 7] = [
     crate::research_db::FILE,
@@ -14,6 +13,33 @@ pub const LOGS: [&str; 7] = [
     "btc-eth-15m-prices.csv",
     crate::telemetry::FILE,
 ];
+pub const HISTORY_DIR: &str = "history";
+pub fn create_next_history_dir(root: &Path) -> Result<(String, PathBuf)> {
+    let base = root.join(HISTORY_DIR);
+    fs::create_dir_all(&base).context("could not create history directory")?;
+    let mut max_id = 0u64;
+    for entry in fs::read_dir(&base).context("could not read history directory")? {
+        let entry = entry?;
+        if let Some(n) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            max_id = max_id.max(n);
+        }
+    }
+    let mut next = max_id.saturating_add(1);
+    loop {
+        let archive = base.join(next.to_string());
+        match fs::create_dir(&archive) {
+            Ok(()) => return Ok((format!("{HISTORY_DIR}/{next}"), archive)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                next = next.checked_add(1).context("history archive id overflow")?;
+            }
+            Err(e) => return Err(e).context("could not create history archive"),
+        }
+    }
+}
 pub static RESEARCH_IO: Mutex<()> = Mutex::new(());
 pub static ARCHIVE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub type Shared = Arc<Mutex<Controls>>;
@@ -135,10 +161,7 @@ impl Controls {
         if files.is_empty() {
             return Ok((0, None));
         }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let dir_name = format!("history-archive-{now}");
-        let archive = self.root.join(&dir_name);
-        fs::create_dir(&archive).context("could not create history archive")?;
+        let (dir_name, archive) = create_next_history_dir(&self.root)?;
         let mut moved = Vec::new();
         for &name in &files {
             if let Err(error) = fs::rename(self.root.join(name), archive.join(name)) {
@@ -228,6 +251,7 @@ pub fn lock_revision(shared: &Shared, rev: u64) -> Result<std::sync::MutexGuard<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
     #[test]
     fn exact_take_profit_percentage() {
         assert_eq!(parse_take_profit("3").unwrap(), 300);
@@ -269,7 +293,9 @@ mod tests {
         assert_eq!(n, 4);
         assert!(!root.join(crate::research_db::FILE).exists());
         assert!(!root.join(crate::telemetry::FILE).exists());
-        let archive = root.join(dir.unwrap());
+        let dir = dir.unwrap();
+        assert_eq!(dir, "history/1");
+        let archive = root.join(&dir);
         assert_eq!(
             fs::read_to_string(archive.join(crate::research_db::FILE)).unwrap(),
             "sqlite"
@@ -299,6 +325,7 @@ mod tests {
         );
         let _ = fs::remove_file(archive.join(crate::telemetry::FILE));
         let _ = fs::remove_dir(archive);
+        let _ = fs::remove_dir(root.join(HISTORY_DIR));
         let _ = fs::remove_file(root.join("unrelated.csv"));
         drop(c);
         assert_eq!(
