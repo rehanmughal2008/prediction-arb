@@ -1097,6 +1097,16 @@ impl Api {
         if let Some(ws_book) = self.ws.get_book(market.venue, &market.id) {
             return Ok(ws_book);
         }
+        self.book_rest(market).await
+    }
+    /// Fetch a fresh live orderbook directly via REST, bypassing the WebSocket cache.
+    /// Used at simulated fill time for Bond and Lead/Lag executions.
+    pub async fn book_rest(&self, market: &Market) -> Result<Book> {
+        ensure!(valid_id(&market.id), "invalid market id");
+        ensure!(
+            market.active_at(crate::now()),
+            "contract is outside its active window"
+        );
         let start = Instant::now();
         let url = if market.venue == Venue::Kalshi {
             format!("{K}/markets/{}/orderbook?depth=10", market.id)

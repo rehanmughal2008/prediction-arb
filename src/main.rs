@@ -1445,7 +1445,8 @@ impl Scanner {
         if !lead_exit_candidates.is_empty() {
             tokio::time::sleep(execution::delay()).await;
             for (l, market, policy, rebalancing, is_stop) in lead_exit_candidates {
-                let Ok(raw_book) = api.book(&market).await else {
+                // Bypass WS cache and fetch a fresh live REST book for exit fill simulation.
+                let Ok(raw_book) = api.book_rest(&market).await else {
                     audit.push("leads", json!({"key": l.key, "status": if is_stop { "SL_BOOK_ERROR" } else { "TP_BOOK_ERROR" }}));
                     continue;
                 };
@@ -1513,6 +1514,7 @@ impl Scanner {
                             "net_micro": settled.net(),
                             "return_pct": ret_pct,
                             "target_pct": if is_stop { -(sl_bps as f64 / 100.0) } else { policy.bps as f64 / 100.0 },
+                            "exit_latency_ms": raw_book.elapsed,
                             "sl_recovered_during_delay": sl_recovered_during_delay,
                         }),
                     );
@@ -1783,7 +1785,12 @@ impl Scanner {
             for m in requested {
                 let api = api.clone();
                 bond_books.spawn(async move {
-                    let b = api.book(&m).await;
+                    // Use WS for stages 0-2 candidate detection, fresh REST for stage 3 fills.
+                    let b = if stage == 3 {
+                        api.book_rest(&m).await
+                    } else {
+                        api.book(&m).await
+                    };
                     (m, b)
                 });
             }
@@ -2308,7 +2315,8 @@ impl Scanner {
         for sig in signals {
             let api = api.clone();
             fill_tasks.spawn(async move {
-                let b = api.book(&sig.lag_market).await;
+                // Bypass WS cache and fetch a fresh live REST book for Lead/Lag entry fill.
+                let b = api.book_rest(&sig.lag_market).await;
                 (sig, b)
             });
         }
