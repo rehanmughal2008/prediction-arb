@@ -2771,7 +2771,7 @@ mod tests {
     #[test]
     fn bonding_shares_main_poly_cash_with_allocation_cap_and_replays() {
         let r = root();
-        // $100 starting -> $50 Kalshi, $50 Polymarket; default 25% cap = $12.50 max for bonding
+        // $100 starting -> $50 Kalshi, $50 Polymarket; default 10% cap = $5.00 max for bonding
         let mut p = Ledger::load(&r, 100 * ONE, 1).unwrap();
         let start = 1_798_581_600;
         let b1 = Bond {
@@ -2784,38 +2784,38 @@ mod tests {
             secs_left: 30,
             window_start: start,
             matures: start + bonding::WINDOW_SECS + bonding::SETTLEMENT_DELAY,
-            qty: 10,
-            cost: 9_500_000,
+            qty: 5,
+            cost: 4_750_000,
             fee: 10_000,
             spot_move_bps: Some(35),
             tier: 2,
         };
         p.open_bond(b1.clone()).unwrap();
-        // Kalshi cash untouched ($50), Polymarket cash reduced by $9.51, equity unchanged ($100)
-        assert_eq!(p.cash_by_venue(), (50 * ONE, 40_490_000));
-        assert_eq!(p.bonds_locked_by_venue(), (0, 9_510_000));
+        // Kalshi cash untouched ($50), Polymarket cash reduced by $4.76, equity unchanged ($100)
+        assert_eq!(p.cash_by_venue(), (50 * ONE, 45_240_000));
+        assert_eq!(p.bonds_locked_by_venue(), (0, 4_760_000));
         assert_eq!(p.equity(), 100 * ONE);
-        // Second bond of $5 would exceed $12.50 (25% of $50) cap -> rejected to protect arb cash
+        // Second bond of $0.96 would exceed $5.00 (10% of $50) cap -> rejected to protect arb cash
         let b2 = Bond {
             key: format!("P5M:ETH:{start}"),
             asset: "ETH".into(),
             market_id: "cpc-eth-updown-5m-test".into(),
-            qty: 5,
-            cost: 4_750_000,
+            qty: 1,
+            cost: 950_000,
             fee: 10_000,
             ..b1.clone()
         };
         assert!(p.open_bond(b2).is_err());
-        // Settle win -> credits $10 back to main Polymarket cash (+$0.49 net profit)
+        // Settle win -> credits $5 back to main Polymarket cash (+$0.24 net profit)
         let settled = p.settle_bond(&b1.key, start + 365, true).unwrap().unwrap();
         assert!(settled.won());
-        assert_eq!(p.cash_by_venue(), (50 * ONE, 50_490_000));
-        assert_eq!(p.equity(), 100_490_000);
+        assert_eq!(p.cash_by_venue(), (50 * ONE, 50_240_000));
+        assert_eq!(p.equity(), 100_240_000);
         assert_eq!(p.bonds_locked_by_venue(), (0, 0));
         drop(p);
         // Replay from disk preserves main balance and bonding stats
         let p = Ledger::load(&r, 99 * ONE, start + 400).unwrap();
-        assert_eq!(p.cash_by_venue(), (50 * ONE, 50_490_000));
+        assert_eq!(p.cash_by_venue(), (50 * ONE, 50_240_000));
         assert_eq!(p.bonding_snapshot()["wins"].as_u64(), Some(1));
         let snap = p.snapshot();
         assert_eq!(snap["wins"].as_u64(), Some(1));
