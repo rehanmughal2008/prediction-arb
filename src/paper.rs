@@ -3010,15 +3010,15 @@ mod tests {
         let r = root();
         let mut p = Ledger::load(&r, 100 * ONE, 1).unwrap();
         let bond = Bond {
-            key: "K15M:SOL:1000".into(),
+            key: "K15M:SOL:900".into(),
             venue: Venue::Kalshi,
             asset: "SOL".into(),
             market_id: "KXSOL15M-TEST".into(),
             side_yes: false,
-            opened: 1800,
+            opened: 1700,
             secs_left: 100,
-            window_start: 1000,
-            matures: 1960,
+            window_start: 900,
+            matures: 1860,
             qty: 5,
             cost: 4_505_000,
             fee: 40_000,
@@ -3037,15 +3037,15 @@ mod tests {
         let due = replay.open_bonds_due(2000);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].venue, Venue::Kalshi);
-        let settled = replay.settle_bond("K15M:SOL:1000", 2005, false).unwrap().unwrap();
+        let settled = replay.settle_bond("K15M:SOL:900", 2005, false).unwrap().unwrap();
         assert_eq!(settled.net(), 455_000);
         assert_eq!(replay.cash_by_venue(), (50 * ONE + 455_000, 50 * ONE));
         drop(replay);
 
         // Legacy journal line without "venue" field infers Kalshi from K15M: prefix.
         let legacy = json!({"kind":"bond_open","bond":{
-            "key":"K15M:SOL:2000","asset":"SOL","market_id":"KXSOL15M-LEGACY","side_yes":false,
-            "opened":2800,"secs_left":100,"window_start":2000,"matures":2960,"qty":5,
+            "key":"K15M:SOL:1800","asset":"SOL","market_id":"KXSOL15M-LEGACY","side_yes":false,
+            "opened":2600,"secs_left":100,"window_start":1800,"matures":2760,"qty":5,
             "cost":4_505_000,"fee":40_000,"spot_move_bps":-12,"tier":1
         }});
         match Event::from_json(legacy).unwrap() {
