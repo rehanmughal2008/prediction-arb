@@ -576,7 +576,7 @@ impl AssetFeatureTracker {
 
     pub fn snapshot(&self, now_sec: u64) -> Option<FeatureSnapshot> {
         let price = self.last_price?;
-        if now_sec.saturating_sub(self.last_ts_sec) > 10 {
+        if now_sec.saturating_sub(self.last_ts_sec) > 30 {
             return None;
         }
         let ts = self.last_ts_sec;
@@ -1313,8 +1313,7 @@ impl DirectionalShadow {
                 discovered.extend(v);
             }
             let cur = now();
-            let mut to_sub = Vec::new();
-            {
+            let active_subs: Vec<(Venue, String)> = {
                 let mut g = self.state.lock().unwrap();
                 // Prune expired markets no longer active.
                 g.markets
@@ -1326,12 +1325,14 @@ impl DirectionalShadow {
                             existing.market.target = m.target;
                         }
                     } else {
-                        to_sub.push((m.venue, m.id.clone()));
                         g.markets.insert(key, TrackedMarket::new(m));
                     }
                 }
-            }
-            for (venue, id) in to_sub {
+                // Refresh every active tracked market on each 15s tick so ws.rs poly_wanted
+                // (240s TTL) never unsubscribes 15m markets mid-window.
+                g.markets.keys().cloned().collect()
+            };
+            for (venue, id) in active_subs {
                 let _ = self.ws.get_book(venue, &id);
             }
         }
