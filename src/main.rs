@@ -1961,6 +1961,7 @@ impl Scanner {
                         "spot_usd": spot,
                         "spot_move_bps": move_bps,
                         "poly_cash_micro": poly_cash,
+                        "venue_cash_micro": venue_cash,
                         "bonds_locked_micro": bonds_locked,
                         "available_budget_micro": available_budget,
                         "policy_min_price_micro": tier_spec.map(|t| t.min_price).unwrap_or(bond_policy.min_price),
@@ -2643,7 +2644,7 @@ async fn settle_batch(api: &Api, controls: &controls::Shared, cursor: &mut usize
     for b in due_bonds.into_iter().take(8) {
         let api = api.clone();
         bond_tasks.spawn(async move {
-            let r = api.settlement_diagnostic(Venue::Poly, &b.market_id).await;
+            let r = api.settlement_diagnostic(b.venue, &b.market_id).await;
             (b, r)
         });
     }
@@ -2664,7 +2665,8 @@ async fn settle_batch(api: &Api, controls: &controls::Shared, cursor: &mut usize
                 }
             }
             other => console::warning(&format!(
-                "Bond settlement pending Polymarket US {} {}: {:?}",
+                "Bond settlement pending {} {} {}: {:?}",
+                b.venue.name(),
                 b.timeframe_label(),
                 b.market_id,
                 other

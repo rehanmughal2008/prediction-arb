@@ -89,7 +89,9 @@ fn host_from_url(url: &str) -> Option<String> {
 fn cookie_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     let raw = header(head, "Cookie")?;
     for part in raw.split(';') {
-        let (k, v) = part.trim().split_once('=')?;
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
         if k.trim() == name {
             return Some(v.trim());
         }
@@ -1146,6 +1148,11 @@ mod tests {
         assert!(!authorized_action(
             &valid.replace("Host: 127.0.0.1:8788", "Host: example.com")
         ));
+    }
+    #[test]
+    fn cookie_value_skips_malformed_segments() {
+        let head = "GET / HTTP/1.1\r\nCookie: strayflag; ; pred_arb_session=tok123; other=1";
+        assert_eq!(cookie_value(head, SESSION_COOKIE), Some("tok123"));
     }
     #[test]
     fn remote_access_requires_token_cookie_and_enforces_read_only_and_local_only_routes() {

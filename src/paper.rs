@@ -467,7 +467,8 @@ impl Event {
                 "early_tier_enabled":policy.early_tier_enabled
             }),
             Self::BondOpen { bond: b } => json!({"kind":"bond_open","bond":{
-                "key":b.key,"asset":b.asset,"market_id":b.market_id,"side_yes":b.side_yes,
+                "key":b.key,"venue":if b.venue == Venue::Kalshi {"kalshi"} else {"poly"},
+                "asset":b.asset,"market_id":b.market_id,"side_yes":b.side_yes,
                 "opened":b.opened,"secs_left":b.secs_left,"window_start":b.window_start,
                 "matures":b.matures,"qty":b.qty,"cost":b.cost,"fee":b.fee,
                 "spot_move_bps":b.spot_move_bps,"tier":b.tier
@@ -662,10 +663,17 @@ impl Event {
             }),
             Some("bond_open") => {
                 let bd = &v["bond"];
+                let key = s(bd, "key")?;
+                let venue = match bd.get("venue").and_then(Value::as_str) {
+                    Some("kalshi") | Some("Kalshi") => Venue::Kalshi,
+                    Some("poly") | Some("Polymarket US") => Venue::Poly,
+                    _ if key.starts_with("K15M:") => Venue::Kalshi,
+                    _ => Venue::Poly,
+                };
                 Ok(Self::BondOpen {
                     bond: Bond {
-                        key: s(bd, "key")?,
-                        venue: Venue::Poly,
+                        key,
+                        venue,
                         asset: s(bd, "asset")?,
                         market_id: s(bd, "market_id")?,
                         side_yes: b(bd, "side_yes")?,
@@ -2994,6 +3002,56 @@ mod tests {
         assert_eq!(replay.open_trades().len(), 1);
         assert_eq!(replay.open_trades()[0].key, "BTC:0#3");
         drop(replay);
+        fs::remove_file(r.join(FILE)).unwrap();
+        fs::remove_dir(r).unwrap();
+    }
+    #[test]
+    fn kalshi_bond_preserves_venue_across_replay_and_legacy_k15m_entries() {
+        let r = root();
+        let mut p = Ledger::load(&r, 100 * ONE, 1).unwrap();
+        let bond = Bond {
+            key: "K15M:SOL:1000".into(),
+            venue: Venue::Kalshi,
+            asset: "SOL".into(),
+            market_id: "KXSOL15M-TEST".into(),
+            side_yes: false,
+            opened: 1800,
+            secs_left: 100,
+            window_start: 1000,
+            matures: 1960,
+            qty: 5,
+            cost: 4_505_000,
+            fee: 40_000,
+            spot_move_bps: Some(-12),
+            tier: 1,
+        };
+        p.open_bond(bond).unwrap();
+        assert_eq!(p.cash_by_venue(), (50 * ONE - 4_545_000, 50 * ONE));
+        assert_eq!(p.bonds_locked_by_venue(), (4_545_000, 0));
+        drop(p);
+
+        // Replay from disk must keep Venue::Kalshi and Kalshi cash/lock balances.
+        let mut replay = Ledger::load(&r, 100 * ONE, 2000).unwrap();
+        assert_eq!(replay.cash_by_venue(), (50 * ONE - 4_545_000, 50 * ONE));
+        assert_eq!(replay.bonds_locked_by_venue(), (4_545_000, 0));
+        let due = replay.open_bonds_due(2000);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].venue, Venue::Kalshi);
+        let settled = replay.settle_bond("K15M:SOL:1000", 2005, false).unwrap().unwrap();
+        assert_eq!(settled.net(), 455_000);
+        assert_eq!(replay.cash_by_venue(), (50 * ONE + 455_000, 50 * ONE));
+        drop(replay);
+
+        // Legacy journal line without "venue" field infers Kalshi from K15M: prefix.
+        let legacy = json!({"kind":"bond_open","bond":{
+            "key":"K15M:SOL:2000","asset":"SOL","market_id":"KXSOL15M-LEGACY","side_yes":false,
+            "opened":2800,"secs_left":100,"window_start":2000,"matures":2960,"qty":5,
+            "cost":4_505_000,"fee":40_000,"spot_move_bps":-12,"tier":1
+        }});
+        match Event::from_json(legacy).unwrap() {
+            Event::BondOpen { bond } => assert_eq!(bond.venue, Venue::Kalshi),
+            _ => panic!("expected BondOpen"),
+        }
         fs::remove_file(r.join(FILE)).unwrap();
         fs::remove_dir(r).unwrap();
     }

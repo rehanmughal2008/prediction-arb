@@ -441,8 +441,12 @@ impl WsHub {
             "rest_fallback"
         } else if g.kalshi_connected {
             "connected"
-        } else if g.kalshi_error.is_some() {
-            "auth_error"
+        } else if let Some(err) = g.kalshi_error.as_deref() {
+            if is_ws_auth_error(err) {
+                "auth_error"
+            } else {
+                "reconnecting"
+            }
         } else {
             "connecting"
         };
@@ -452,8 +456,12 @@ impl WsHub {
             "rest_fallback"
         } else if g.poly_connected {
             "connected"
-        } else if g.poly_error.is_some() {
-            "auth_error"
+        } else if let Some(err) = g.poly_error.as_deref() {
+            if is_ws_auth_error(err) {
+                "auth_error"
+            } else {
+                "reconnecting"
+            }
         } else {
             "connecting"
         };
@@ -469,6 +477,19 @@ impl WsHub {
             "poly_error": g.poly_error,
         })
     }
+}
+
+fn is_ws_auth_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("auth")
+        || lower.contains("signature")
+        || lower.contains("invalid key")
+        || lower.contains("pem")
+        || lower.contains("base64")
 }
 
 fn unix_ms() -> u128 {
@@ -541,26 +562,49 @@ async fn run_coinbase_ws(state: Arc<Mutex<WsState>>) {
                         "DOGE-USD",
                         "ZEC-USD"
                     ],
-                    "channels": ["ticker"],
+                    "channels": ["ticker", "heartbeat"],
                 });
                 if ws.send(Message::Text(sub.to_string())).await.is_ok() {
                     state.lock().unwrap().coinbase_connected = true;
-                    while let Some(msg) = ws.next().await {
-                        match msg {
-                            Ok(Message::Text(txt)) => {
-                                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                                    if let Some((asset, price, time)) = parse_coinbase_ticker(&v) {
-                                        let mut g = state.lock().unwrap();
-                                        g.vol.record(asset, crate::now(), price);
-                                        g.spots.insert(asset, (price, time, Instant::now()));
-                                    }
+                    let mut last_rx = Instant::now();
+                    let mut ping_tick = tokio::time::interval(Duration::from_secs(25));
+                    ping_tick.tick().await;
+                    loop {
+                        tokio::select! {
+                            _ = ping_tick.tick() => {
+                                if last_rx.elapsed() > Duration::from_secs(45) {
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
+                                if ws.send(Message::Ping(Vec::new())).await.is_err() {
+                                    break;
                                 }
                             }
-                            Ok(Message::Ping(payload)) => {
-                                let _ = ws.send(Message::Pong(payload)).await;
+                            msg = ws.next() => {
+                                match msg {
+                                    Some(Ok(Message::Text(txt))) => {
+                                        last_rx = Instant::now();
+                                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                                            if let Some((asset, price, time)) = parse_coinbase_ticker(&v) {
+                                                let mut g = state.lock().unwrap();
+                                                g.vol.record(asset, crate::now(), price);
+                                                g.spots.insert(asset, (price, time, Instant::now()));
+                                            }
+                                        }
+                                    }
+                                    Some(Ok(Message::Pong(_))) => {
+                                        last_rx = Instant::now();
+                                    }
+                                    Some(Ok(Message::Ping(payload))) => {
+                                        last_rx = Instant::now();
+                                        if ws.send(Message::Pong(payload)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                                    _ => {}
+                                }
                             }
-                            Ok(Message::Close(_)) | Err(_) => break,
-                            _ => {}
                         }
                     }
                 }
@@ -1026,6 +1070,7 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
             }
         };
 
+        let mut immediate_reconnect = false;
         match tokio_tungstenite::connect_async(req).await {
             Ok((mut ws, _)) => {
                 backoff = Duration::from_secs(1);
@@ -1074,9 +1119,12 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                                 g.poly_books.remove(s);
                             }
                         }
-                        if subscribed.len() > 20 {
+                        // Active footprint is ~19 slugs (7x5m + 7x15m + 5x1h) and peaks at ~26-33
+                        // across 5m/15m rollovers; only recycle once stale accumulation exceeds 36.
+                        if subscribed.len() > 36 {
                             disconnect_reason =
                                 Some("recycling socket to clear stale subscriptions".to_owned());
+                            immediate_reconnect = true;
                             let _ = ws.close(None).await;
                             break;
                         }
@@ -1147,6 +1195,7 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                                         disconnect_reason = Some(
                                             "max subscriptions reached; recycling socket".to_owned(),
                                         );
+                                        immediate_reconnect = true;
                                         let _ = ws.close(None).await;
                                         break;
                                     }
@@ -1200,6 +1249,10 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                     g.poly_error = Some(short_ws_err(&e));
                 }
             }
+        }
+        if immediate_reconnect {
+            backoff = Duration::from_secs(1);
+            continue;
         }
         tokio::select! {
             _ = notify.notified() => { backoff = Duration::from_secs(1); }
@@ -1343,5 +1396,17 @@ mod tests {
             cmd["subscribe"]["marketSlugs"][0],
             "cpc-btc-updown-15m-test"
         );
+    }
+
+    #[test]
+    fn classifies_ws_auth_errors_separately_from_reconnects() {
+        assert!(is_ws_auth_error("HTTP error: 401 Unauthorized"));
+        assert!(is_ws_auth_error("HTTP error: 403 Forbidden"));
+        assert!(is_ws_auth_error("invalid PEM key"));
+        assert!(!is_ws_auth_error(
+            "recycling socket to clear stale subscriptions"
+        ));
+        assert!(!is_ws_auth_error("data stall (no marketData frames > 45s)"));
+        assert!(!is_ws_auth_error("stream ended"));
     }
 }

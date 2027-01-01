@@ -1353,6 +1353,7 @@ $('tp-save').onclick=async()=>{
 function wsLabel(st,err){
   if(st==='connected')return {text:'Connected (WS)',cls:'small positive'};
   if(st==='connecting')return {text:'Connecting…',cls:'small warn'};
+  if(st==='reconnecting')return {text:'Reconnecting…'+(err?' ('+err+')':''),cls:'small warn'};
   if(st==='auth_error')return {text:'Auth error'+(err?': '+err:''),cls:'small negative'};
   if(st==='disabled')return {text:'Disabled',cls:'small'};
   return {text:'REST fallback',cls:'small'};
@@ -1401,7 +1402,7 @@ function renderRemote(rm){
   $('remote-copy').style.display=hasUrl?'block':'none';
   $('remote-rotate').style.display=rm.enabled?'block':'none';
   if(hasUrl&&$('remote-url').value!==rm.phone_url)$('remote-url').value=rm.phone_url;
-  if(rm.error&&!$('remote-message').textContent)$('remote-message').textContent=rm.error;
+  if(rm.error)$('remote-message').textContent=rm.error;
 }
 async function postRemote(payload,btn){
   if(btn)btn.disabled=true;
