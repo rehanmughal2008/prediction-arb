@@ -31,6 +31,7 @@ const DEFAULT_KMULT: u64 = 1000;
 const MAX_SETTLEMENT_ATTEMPTS: u32 = 10;
 const UNRESOLVED_TIMEOUT_SECS: u64 = 1200; // 20 minutes past window_end
 const ROTATE_BYTES: u64 = 50 * 1024 * 1024; // 50 MB rotation cap
+const SIZE_ONLY_THROTTLE_MS: u64 = 500; // throttle size-only top-of-book twitches
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
@@ -74,8 +75,21 @@ fn append_log(record: &Value) {
     };
     if let Ok(meta) = fs::metadata(FILE) {
         if meta.len() >= ROTATE_BYTES {
-            let rotated = format!("random-open-shadow.{}.jsonl", now());
-            let _ = fs::rename(FILE, rotated);
+            let ts = now();
+            let rotated = format!("random-open-shadow.{ts}.jsonl");
+            if fs::rename(FILE, &rotated).is_ok() {
+                let archive = format!("random-open-shadow.{ts}.tar.gz");
+                std::thread::spawn(move || {
+                    let ok = std::process::Command::new("tar")
+                        .args(["-czf", &archive, &rotated])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if ok {
+                        let _ = fs::remove_file(&rotated);
+                    }
+                });
+            }
         }
     }
     let Ok(mut f) = OpenOptions::new().create(true).append(true).open(FILE) else {
@@ -90,6 +104,15 @@ pub struct BookSides {
     pub yes_ask: Option<(u64, u64)>,
     pub no_bid: Option<(u64, u64)>,
     pub no_ask: Option<(u64, u64)>,
+}
+
+impl BookSides {
+    fn same_prices(&self, other: &Self) -> bool {
+        self.yes_bid.map(|x| x.0) == other.yes_bid.map(|x| x.0)
+            && self.yes_ask.map(|x| x.0) == other.yes_ask.map(|x| x.0)
+            && self.no_bid.map(|x| x.0) == other.no_bid.map(|x| x.0)
+            && self.no_ask.map(|x| x.0) == other.no_ask.map(|x| x.0)
+    }
 }
 
 /// Extract both sides' best bid/ask and top sizes from a binary prediction market book.
@@ -233,6 +256,7 @@ struct TrackedMarket {
     yes_pos: Option<VirtualPosition>,
     no_pos: Option<VirtualPosition>,
     last_sides: Option<BookSides>,
+    last_quote_ts_ms: u64,
     entry_status_yes: &'static str,
     entry_status_no: &'static str,
     settlement_attempts: u32,
@@ -309,6 +333,7 @@ impl RandomOpenShadow {
                         yes_pos: None,
                         no_pos: None,
                         last_sides: None,
+                        last_quote_ts_ms: 0,
                         entry_status_yes: if late { "SKIPPED_LATE" } else { "PENDING" },
                         entry_status_no: if late { "SKIPPED_LATE" } else { "PENDING" },
                         settlement_attempts: 0,
@@ -377,6 +402,11 @@ impl RandomOpenShadow {
             if tm.last_sides == Some(sides) {
                 return;
             }
+            let price_changed = tm
+                .last_sides
+                .map_or(true, |prev| !prev.same_prices(&sides));
+            let should_log = price_changed
+                || upd.ts_ms.saturating_sub(tm.last_quote_ts_ms) >= SIZE_ONLY_THROTTLE_MS;
             tm.last_sides = Some(sides);
 
             // Check TP arms on both YES and NO virtual positions against current real bid.
@@ -409,25 +439,30 @@ impl RandomOpenShadow {
                 }
             }
 
-            Some(json!({
-                "schema": 1,
-                "kind": "ws_quote",
-                "ts_ms": upd.ts_ms,
-                "venue": upd.venue.name(),
-                "market_id": upd.market_id,
-                "asset": tm.market.asset.name(),
-                "timeframe": tm.timeframe,
-                "window_start": tm.market.window_start,
-                "window_end": tm.market.window_end,
-                "yes_bid_micro": sides.yes_bid.map(|x| x.0),
-                "yes_bid_size": sides.yes_bid.map(|x| x.1),
-                "yes_ask_micro": sides.yes_ask.map(|x| x.0),
-                "yes_ask_size": sides.yes_ask.map(|x| x.1),
-                "no_bid_micro": sides.no_bid.map(|x| x.0),
-                "no_bid_size": sides.no_bid.map(|x| x.1),
-                "no_ask_micro": sides.no_ask.map(|x| x.0),
-                "no_ask_size": sides.no_ask.map(|x| x.1),
-            }))
+            if should_log {
+                tm.last_quote_ts_ms = upd.ts_ms;
+                Some(json!({
+                    "schema": 1,
+                    "kind": "ws_quote",
+                    "ts_ms": upd.ts_ms,
+                    "venue": upd.venue.name(),
+                    "market_id": upd.market_id,
+                    "asset": tm.market.asset.name(),
+                    "timeframe": tm.timeframe,
+                    "window_start": tm.market.window_start,
+                    "window_end": tm.market.window_end,
+                    "yes_bid_micro": sides.yes_bid.map(|x| x.0),
+                    "yes_bid_size": sides.yes_bid.map(|x| x.1),
+                    "yes_ask_micro": sides.yes_ask.map(|x| x.0),
+                    "yes_ask_size": sides.yes_ask.map(|x| x.1),
+                    "no_bid_micro": sides.no_bid.map(|x| x.0),
+                    "no_bid_size": sides.no_bid.map(|x| x.1),
+                    "no_ask_micro": sides.no_ask.map(|x| x.0),
+                    "no_ask_size": sides.no_ask.map(|x| x.1),
+                }))
+            } else {
+                None
+            }
         };
 
         if let Some(rec) = quote_log {

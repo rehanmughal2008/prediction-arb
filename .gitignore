@@ -32,5 +32,6 @@
 *.bak
 /random-open-shadow.jsonl
 /random-open-shadow.*.jsonl
+/random-open-shadow.*.tar.gz
 /claude-historical-telemetry.tar.gz
 /claude-research-db.tar.gz
