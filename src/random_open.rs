@@ -555,7 +555,7 @@ async fn execute_opening_entries(
         let Some(fresh_res) = fresh.as_ref() else {
             continue;
         };
-        let Ok(fresh_book) = fresh_res else {
+        let Ok(fill_book) = fresh_res else {
             mark_entry_status(&state, &market.id, side_yes, "UNFILLED", None);
             append_log(&json!({
                 "schema": 1,
@@ -579,7 +579,7 @@ async fn execute_opening_entries(
             continue;
         };
 
-        if !fresh_book(fresh_book, market.venue) {
+        if !fresh_book(fill_book, market.venue) {
             mark_entry_status(&state, &market.id, side_yes, "UNFILLED", None);
             append_log(&json!({
                 "schema": 1,
@@ -604,7 +604,7 @@ async fn execute_opening_entries(
         }
 
         let (limit_price, fill) =
-            simulate_entry_fill(sig_ask, fresh_book, market.venue, side_yes, DEFAULT_KMULT);
+            simulate_entry_fill(sig_ask, fill_book, market.venue, side_yes, DEFAULT_KMULT);
         let status = if fill.qty == 0 {
             "UNFILLED"
         } else if fill.qty < ENTRY_QTY {

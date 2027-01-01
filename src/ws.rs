@@ -965,7 +965,7 @@ async fn run_kalshi_ws(
                                                 venue: Venue::Kalshi,
                                                 market_id,
                                                 book,
-                                                ts_ms: unix_ms(),
+                                                ts_ms: unix_ms() as u64,
                                             });
                                         }
                                     }
@@ -1233,7 +1233,7 @@ async fn run_poly_ws(
                                             venue: Venue::Poly,
                                             market_id,
                                             book,
-                                            ts_ms: unix_ms(),
+                                            ts_ms: unix_ms() as u64,
                                         });
                                     }
                                     if hit_sub_cap {
