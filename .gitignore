@@ -28,3 +28,5 @@
 /claude-logs.zip
 /claude-db.zip
 /Microsoft/
+/paper-trades-v2.jsonl.bak
+*.bak

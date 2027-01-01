@@ -213,7 +213,7 @@ async fn fetch(
     for m in requested {
         let api = api.clone();
         tasks.spawn(async move {
-            let b = api.book(&m).await;
+            let b = api.book_rest(&m).await;
             (m, b)
         });
     }
@@ -542,7 +542,7 @@ fn pair_entry_cushions(signal: &[Book; 2], yes: [bool; 2], qty: u64, mult: u64) 
             let p_only_net =
                 i128::from(qty * ONE) - i128::from(k_cost + k_fee + wp_c + wp_f + buffer);
             let both_net = i128::from(qty * ONE) - i128::from(wk_c + wk_f + wp_c + wp_f + buffer);
-            if k_only_net >= MIN_NET && p_only_net >= MIN_NET && both_net >= 0 {
+            if k_only_net >= MIN_NET && p_only_net >= MIN_NET && both_net >= MIN_NET {
                 return (k_cush, p_cush);
             }
         }
@@ -1220,8 +1220,30 @@ mod tests {
         .unwrap();
         assert_eq!(status, "OPENED");
         assert_eq!(event["filled"], json!([10, 10]));
-        assert!(event["poly_cap_cushion_micro"].as_u64().unwrap() >= 10_000);
-        assert!(event["kalshi_cap_cushion_micro"].as_u64().unwrap() >= 10_000);
+        let pc = event["poly_cap_cushion_micro"].as_u64().unwrap();
+        let kc = event["kalshi_cap_cushion_micro"].as_u64().unwrap();
+        assert!(pc >= 10_000);
+        assert!(kc >= 10_000);
+        // Verify worst-case simultaneous adverse tick on both legs still preserves MIN_NET.
+        let k_worst = markets::single_leg_capped(
+            &[markets::Level { price: 401_000 + kc, qty: 10 }],
+            10,
+            Venue::Kalshi,
+            1000,
+            401_000 + kc,
+        )
+        .unwrap();
+        let p_worst = markets::single_leg_capped(
+            &[markets::Level { price: 531_000 + pc, qty: 10 }],
+            10,
+            Venue::Poly,
+            1000,
+            531_000 + pc,
+        )
+        .unwrap();
+        let worst_both_net = i128::from(10 * ONE)
+            - i128::from(k_worst.0 + k_worst.1 + p_worst.0 + p_worst.1 + 10 * PAIR_RESERVE);
+        assert!(worst_both_net >= MIN_NET);
         drop(shared);
         std::fs::remove_dir_all(dir).unwrap();
     }
