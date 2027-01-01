@@ -1118,7 +1118,7 @@ mod tests {
             server_time: Some(markets::utc_format(now())),
         };
         let k_sig = mk_book(400_000, 600_000, 20);
-        let p_sig = mk_book(470_000, 530_000, 20);
+        let p_sig = mk_book(480_000, 520_000, 20);
         let e = entry_fill(&pair, false, 10, &k_sig, &p_sig, (10 * ONE, 10 * ONE)).unwrap();
         // Kalshi moves up +1.0c between submission and fill.
         let k_fill = mk_book(410_000, 590_000, 20);
@@ -1193,11 +1193,11 @@ mod tests {
             server_time: Some(markets::utc_format(now())),
         };
         let k_sig = mk_book(400_000, 600_000, 20);
-        let p_sig = mk_book(470_000, 530_000, 20);
+        let p_sig = mk_book(480_000, 520_000, 20);
         let e = entry_fill(&pair, false, 10, &k_sig, &p_sig, (10 * ONE, 10 * ONE)).unwrap();
         // Polymarket NO moves up +1.0c between submission and fill.
         let k_fill = k_sig.clone();
-        let p_fill = mk_book(460_000, 540_000, 20);
+        let p_fill = mk_book(470_000, 530_000, 20);
         let shared = Arc::new(Mutex::new(
             controls::Controls::new(&dir, 20 * ONE as u128, true).unwrap(),
         ));
@@ -1234,11 +1234,11 @@ mod tests {
         )
         .unwrap();
         let p_worst = markets::single_leg_capped(
-            &[markets::Level { price: 531_000 + pc, qty: 10 }],
+            &[markets::Level { price: 521_000 + pc, qty: 10 }],
             10,
             Venue::Poly,
             1000,
-            531_000 + pc,
+            521_000 + pc,
         )
         .unwrap();
         let worst_both_net = i128::from(10 * ONE)
