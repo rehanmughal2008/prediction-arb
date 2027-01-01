@@ -11,7 +11,7 @@
 //! - Never mutates `paper::Ledger` or any live strategy.
 
 use crate::markets::{utc_format, Api, Asset, Book, ExitQuote, Market, Venue, ONE};
-use crate::ws::{WsBookUpdate, WsHub};
+use crate::ws::{WsBookUpdate, WsHub, WsSpotUpdate};
 use crate::{bonding, execution, fresh_book, now, telemetry};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -271,6 +271,12 @@ impl RandomOpenShadow {
             let s_sched = Arc::clone(&shadow);
             handle.spawn(async move {
                 s_sched.run_schedule_loop().await;
+            });
+
+            // 4. Full-window Coinbase spot tick logger (BTC, DOGE, HYPE with exchange timestamps)
+            let spot_rx = ws.subscribe_spot_updates();
+            handle.spawn(async move {
+                run_spot_tick_loop(spot_rx).await;
             });
         }
 
@@ -552,6 +558,37 @@ impl RandomOpenShadow {
                     self.observe_markets(kalshi.markets.iter());
                 }
             }
+        }
+    }
+}
+
+async fn run_spot_tick_loop(mut rx: broadcast::Receiver<WsSpotUpdate>) {
+    let mut last_by_asset: HashMap<Asset, (u64, String)> = HashMap::new();
+    loop {
+        match rx.recv().await {
+            Ok(upd) => {
+                if !matches!(upd.asset, Asset::Btc | Asset::Doge | Asset::Hype) {
+                    continue;
+                }
+                let price_bits = upd.price.to_bits();
+                if last_by_asset
+                    .get(&upd.asset)
+                    .is_some_and(|(p, t)| *p == price_bits && *t == upd.exchange_time)
+                {
+                    continue;
+                }
+                last_by_asset.insert(upd.asset, (price_bits, upd.exchange_time.clone()));
+                append_log(&json!({
+                    "schema": 1,
+                    "kind": "spot_tick",
+                    "ts_ms": upd.ts_ms,
+                    "asset": upd.asset.name(),
+                    "price": upd.price,
+                    "exchange_time": upd.exchange_time,
+                }));
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
 }

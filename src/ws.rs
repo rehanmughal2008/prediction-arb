@@ -194,11 +194,20 @@ pub struct WsBookUpdate {
     pub ts_ms: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct WsSpotUpdate {
+    pub asset: Asset,
+    pub price: f64,
+    pub exchange_time: String,
+    pub ts_ms: u64,
+}
+
 pub struct WsHub {
     state: Arc<Mutex<WsState>>,
     kalshi_notify: Arc<Notify>,
     poly_notify: Arc<Notify>,
     book_tx: broadcast::Sender<WsBookUpdate>,
+    spot_tx: broadcast::Sender<WsSpotUpdate>,
 }
 
 impl WsHub {
@@ -220,18 +229,21 @@ impl WsHub {
         init.poly_creds = poly_creds;
 
         let (book_tx, _) = broadcast::channel(2048);
+        let (spot_tx, _) = broadcast::channel(2048);
         let hub = Arc::new(Self {
             state: Arc::new(Mutex::new(init)),
             kalshi_notify: Arc::new(Notify::new()),
             poly_notify: Arc::new(Notify::new()),
             book_tx,
+            spot_tx,
         });
 
         // Only spawn background tasks if a Tokio runtime is active (safe in sync unit tests).
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             if !ws_disabled {
                 let st = Arc::clone(&hub.state);
-                handle.spawn(async move { run_coinbase_ws(st).await });
+                let tx_s = hub.spot_tx.clone();
+                handle.spawn(async move { run_coinbase_ws(st, tx_s).await });
 
                 let st_k = Arc::clone(&hub.state);
                 let notify_k = Arc::clone(&hub.kalshi_notify);
@@ -250,6 +262,10 @@ impl WsHub {
 
     pub fn subscribe_book_updates(&self) -> broadcast::Receiver<WsBookUpdate> {
         self.book_tx.subscribe()
+    }
+
+    pub fn subscribe_spot_updates(&self) -> broadcast::Receiver<WsSpotUpdate> {
+        self.spot_tx.subscribe()
     }
 
     pub fn set_kalshi_keys(&self, api_key: &str, private_key_pem: &str) -> Result<()> {
@@ -562,7 +578,10 @@ fn parse_coinbase_ticker(v: &Value) -> Option<(Asset, f64, String)> {
     Some((asset, price, time))
 }
 
-async fn run_coinbase_ws(state: Arc<Mutex<WsState>>) {
+async fn run_coinbase_ws(
+    state: Arc<Mutex<WsState>>,
+    spot_tx: broadcast::Sender<WsSpotUpdate>,
+) {
     let mut backoff = Duration::from_secs(1);
     loop {
         match tokio_tungstenite::connect_async(COINBASE_WS_URL).await {
@@ -603,9 +622,17 @@ async fn run_coinbase_ws(state: Arc<Mutex<WsState>>) {
                                         last_rx = Instant::now();
                                         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                                             if let Some((asset, price, time)) = parse_coinbase_ticker(&v) {
-                                                let mut g = state.lock().unwrap();
-                                                g.vol.record(asset, crate::now(), price);
-                                                g.spots.insert(asset, (price, time, Instant::now()));
+                                                {
+                                                    let mut g = state.lock().unwrap();
+                                                    g.vol.record(asset, crate::now(), price);
+                                                    g.spots.insert(asset, (price, time.clone(), Instant::now()));
+                                                }
+                                                let _ = spot_tx.send(WsSpotUpdate {
+                                                    asset,
+                                                    price,
+                                                    exchange_time: time,
+                                                    ts_ms: unix_ms() as u64,
+                                                });
                                             }
                                         }
                                     }
