@@ -377,6 +377,7 @@ pub fn evaluate_candidate(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub fn evaluate_candidate_with_vol(
     market: &Market,
     book: &Book,
@@ -386,6 +387,30 @@ pub fn evaluate_candidate_with_vol(
     now: u64,
     spot_usd: Option<f64>,
     sigma_1m_bps: Option<f64>,
+) -> std::result::Result<Bond, &'static str> {
+    evaluate_capped(
+        market,
+        book,
+        poly_cash,
+        bonds_locked,
+        policy,
+        now,
+        spot_usd,
+        sigma_1m_bps,
+        u64::MAX,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_capped(
+    market: &Market,
+    book: &Book,
+    poly_cash: u64,
+    bonds_locked: u64,
+    policy: BondPolicy,
+    now: u64,
+    spot_usd: Option<f64>,
+    sigma_1m_bps: Option<f64>,
+    risk_cap: u64,
 ) -> std::result::Result<Bond, &'static str> {
     if !policy.enabled {
         return Err("BOND_DISABLED");
@@ -401,8 +426,10 @@ pub fn evaluate_candidate_with_vol(
     let spec = policy
         .tier_for_secs_left(secs_left, market.asset)
         .ok_or("OUTSIDE_WINDOW")?;
-    let max_spend = policy.available_budget(poly_cash, bonds_locked);
-    if max_spend < ONE {
+    let max_spend = policy
+        .available_budget(poly_cash, bonds_locked)
+        .min(risk_cap);
+    if max_spend < spec.min_price {
         return Err("INSUFFICIENT_BUDGET");
     }
     let move_bps = spot_move_bps(market, spot_usd);

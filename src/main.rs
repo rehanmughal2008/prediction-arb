@@ -7,8 +7,11 @@ mod leading;
 mod markets;
 mod paper;
 mod priority;
+mod directional_shadow;
 mod random_open;
+mod trend_shadow;
 mod research_db;
+mod risk;
 mod telemetry;
 mod ws;
 use anyhow::{ensure, Context, Result};
@@ -368,10 +371,8 @@ fn utc_seconds(s: &str) -> Option<u64> {
 fn strict_exchange_timestamps() -> bool {
     env::var("PRED_REQUIRE_EXCHANGE_TIMESTAMP").is_ok_and(|v| v == "1")
 }
-fn source_fresh_within(s: &str, max_age_ms: u128) -> bool {
-    let Some(sec) = utc_seconds(s) else {
-        return false;
-    };
+fn source_millis(s: &str) -> Option<u128> {
+    let sec = utc_seconds(s)?;
     let mut ms = 0u128;
     for (i, c) in s.as_bytes()[19..]
         .iter()
@@ -382,7 +383,12 @@ fn source_fresh_within(s: &str, max_age_ms: u128) -> bool {
     {
         ms += u128::from(c - b'0') * [100, 10, 1][i];
     }
-    let at = u128::from(sec) * 1000 + ms;
+    Some(u128::from(sec) * 1000 + ms)
+}
+fn source_fresh_within(s: &str, max_age_ms: u128) -> bool {
+    let Some(at) = source_millis(s) else {
+        return false;
+    };
     let local = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -409,13 +415,8 @@ pub(crate) fn spot_fresh_duration(asset: markets::Asset) -> Duration {
 pub(crate) fn spot_source_fresh(asset: markets::Asset, s: &str) -> bool {
     source_fresh_within(s, spot_fresh_duration(asset).as_millis())
 }
-fn bond_spot_fresh_duration(asset: markets::Asset) -> Duration {
-    match asset {
-        markets::Asset::Btc | markets::Asset::Eth | markets::Asset::Sol => Duration::from_secs(3),
-        markets::Asset::Hype | markets::Asset::Doge | markets::Asset::Xrp | markets::Asset::Zec => {
-            Duration::from_secs(8)
-        }
-    }
+fn bond_spot_fresh_duration(_asset: markets::Asset) -> Duration {
+    Duration::from_secs(3)
 }
 fn bond_spot_source_fresh(asset: markets::Asset, s: &str) -> bool {
     source_fresh_within(s, bond_spot_fresh_duration(asset).as_millis())
@@ -450,12 +451,7 @@ fn timing(k: &Book, p: &Book) -> bool {
         && arb_fresh_book(p, Venue::Poly)
 }
 fn leading_timing(k: &Book, p: &Book) -> bool {
-    k.received
-        .max(p.received)
-        .duration_since(k.received.min(p.received))
-        <= Duration::from_millis(500)
-        && fresh_book(k, Venue::Kalshi)
-        && fresh_book(p, Venue::Poly)
+    timing(k, p)
 }
 #[test]
 fn parses_strict_utc() {
@@ -835,6 +831,7 @@ impl Scanner {
             ));
         }
         audit.value["api_usage"] = api.metrics();
+        audit.value["trade_prints"] = api.drain_prints();
         audit.value["ws"] = api.ws_status();
         if let Ok(mut state) = live.lock() {
             state["api_usage"] = audit.value["api_usage"].clone();
@@ -1879,7 +1876,7 @@ impl Scanner {
                     } else {
                         "Polymarket US"
                     };
-                    if !fresh_book(book, market.venue)
+                    if !arb_fresh_book(book, market.venue)
                         || !market.active_at(at)
                         || (stage == 1 || stage == 2)
                             && anchor.elapsed() >= Duration::from_secs(u64::from(stage) + 1)
@@ -1929,7 +1926,10 @@ impl Scanner {
                     } else {
                         (poly_cash, p_locked)
                     };
-                    let available_budget = bond_policy.available_budget(venue_cash, bonds_locked);
+                    let risk_cap = risk::budget(guard.ledger.equity(), market.asset);
+                    let available_budget = bond_policy
+                        .available_budget(venue_cash, bonds_locked)
+                        .min(risk_cap);
                     let spot = spots
                         .get(&market.asset)
                         .filter(|(_, stamp, received)| {
@@ -2100,7 +2100,7 @@ impl Scanner {
                     }
                     let mut eval_policy = bond_policy;
                     eval_policy.enabled = true;
-                    match bonding::evaluate_candidate_with_vol(
+                    match bonding::evaluate_capped(
                         market,
                         book,
                         venue_cash,
@@ -2109,6 +2109,7 @@ impl Scanner {
                         at,
                         spot,
                         sigma_1m,
+                        risk_cap,
                     ) {
                         Ok(bond) => {
                             let side = if bond.side_yes { "YES" } else { "NO" };
@@ -2130,7 +2131,40 @@ impl Scanner {
                             entry["cost_micro"] = json!(bond.cost);
                             entry["fee_micro"] = json!(bond.fee);
                             entry["est_net_micro"] = json!(bond.est_net());
-                            if guard.ledger.needs_rebalance() {
+                            let rules = market.rules.to_ascii_lowercase();
+                            let averaged = rules.contains("average")
+                                && (rules.contains("60 ") || rules.contains("sixty "))
+                                && rules.contains("minute");
+                            let proxy = spot.and_then(|s| {
+                                api.projected(market.asset, market.window_end, at, s)
+                            });
+                            let score = proxy.zip(target_usd).zip(sigma_1m).and_then(
+                                |((p, target), sigma)| {
+                                    risk::score(p, target, bond.side_yes, sigma, secs_left)
+                                },
+                            );
+                            let limit = execution::limit(execution::side(book, bond.side_yes), qty)
+                                .unwrap_or(0);
+                            let worst = markets::single_leg_capped(
+                                &[markets::Level { price: limit, qty }],
+                                qty,
+                                market.venue,
+                                1000,
+                                limit,
+                            )
+                            .map(|(c, f)| c + f);
+                            entry["risk_v1"] = json!({"at":at,"end":market.window_end,"proxy":proxy,"average_rule_hint":averaged,"score":score,"worst_micro":worst,"cap_micro":risk_cap});
+                            if market.asset == markets::Asset::Hype {
+                                entry["status"] = json!("HYPE_SHADOW_ONLY");
+                            } else if !averaged {
+                                entry["status"] = json!("UNKNOWN_AVERAGING_RULE");
+                            } else if proxy.is_none() {
+                                entry["status"] = json!("PROXY_GAP");
+                            } else if !score.zip(worst).is_some_and(|(s, c)| {
+                                c <= available_budget && risk::clears(s, c, qty)
+                            }) {
+                                entry["status"] = json!("STRESS_EDGE_TOO_LOW");
+                            } else if guard.ledger.needs_rebalance() {
                                 entry["status"] = json!("REBALANCE_PAUSED");
                             } else if !bond_policy.enabled {
                                 entry["status"] = json!("BOND_PAUSED");
@@ -2140,11 +2174,7 @@ impl Scanner {
                             {
                                 entry["status"] = json!("SIDE_SIZE_OR_LIMIT_CHANGED");
                             } else {
-                                let cap = execution::limit(
-                                    execution::side(book, bond.side_yes),
-                                    bond.qty,
-                                )
-                                .unwrap_or(0);
+                                let cap = limit;
                                 prior.insert(
                                     market.id.clone(),
                                     (bond.side_yes, bond.qty, cap, bond.tier, bond.spot_move_bps),
@@ -2182,6 +2212,9 @@ impl Scanner {
         {
             history.pop_front();
         }
+        if history.back().is_some_and(|(_, at)| received <= *at) {
+            return None;
+        }
         let impulse = history.front().and_then(|&(prev_price, _)| {
             (prev_price > 0.0)
                 .then(|| ((price - prev_price) / prev_price * 10_000.0).round() as i64)
@@ -2208,7 +2241,7 @@ impl Scanner {
             return;
         }
         let at = now();
-        let (lead_enabled, rebalancing, cash, candidates) = {
+        let (lead_enabled, rebalancing, cash, equity, candidates) = {
             let Ok(g) = controls::lock_revision(control, revision) else {
                 return;
             };
@@ -2239,7 +2272,7 @@ impl Scanner {
                 })
                 .cloned()
                 .collect();
-            (lead_on, rebal, cash, pairs)
+            (lead_on, rebal, cash, g.ledger.equity(), pairs)
         };
         if candidates.is_empty() {
             return;
@@ -2247,7 +2280,9 @@ impl Scanner {
         let spots = api.spot_prices().await;
         let mut impulses = std::collections::HashMap::<markets::Asset, i64>::new();
         for (&asset, &(price, ref stamp, received)) in &spots {
-            if spot_source_fresh(asset, stamp) && received.elapsed() <= spot_fresh_duration(asset) {
+            if bond_spot_source_fresh(asset, stamp)
+                && received.elapsed() <= bond_spot_fresh_duration(asset)
+            {
                 let history = last_spots.entry(asset).or_default();
                 if let Some(bps) = Self::record_spot_impulse(history, price, received) {
                     impulses.insert(asset, bps);
@@ -2291,9 +2326,41 @@ impl Scanner {
             }
             let ks = execution::stressed(kb);
             let ps = execution::stressed(pb);
-            let impulse = impulses.get(&pair.kalshi.asset).copied();
-            let asset_policy = policy.for_asset(pair.kalshi.asset);
+            let impulse = impulses.get(&pair.kalshi.asset).copied().filter(|_| {
+                spots
+                    .get(&pair.kalshi.asset)
+                    .is_some_and(|(_, stamp, received)| {
+                        source_fresh_within(stamp, 3000)
+                            && received.elapsed() <= Duration::from_secs(3)
+                    })
+            });
+            let mut asset_policy = policy.for_asset(pair.kalshi.asset);
+            asset_policy.max_trade_usd = asset_policy
+                .max_trade_usd
+                .min(risk::budget(equity, pair.kalshi.asset));
             let eval_now = now();
+            if impulse.is_some_and(|b| b.unsigned_abs() >= 6) {
+                for threshold in [6, 8, 10, 12] {
+                    let trial = leading::LeadPolicy {
+                        min_spot_impulse_bps: threshold,
+                        ..asset_policy
+                    };
+                    if let Ok(s) = leading::evaluate_pair(
+                        &pair.kalshi,
+                        &pair.poly,
+                        pair.aligned,
+                        pair.kmult,
+                        &ks,
+                        &ps,
+                        cash,
+                        trial,
+                        eval_now,
+                        impulse,
+                    ) {
+                        records.push(json!({"status":"IMPULSE_SHADOW","threshold_bps":threshold,"at":eval_now,"asset":pair.kalshi.asset.name(),"market_id":s.lag_market.id,"venue":s.lag_market.venue.name(),"side":if s.side_yes{"YES"}else{"NO"},"qty":s.qty,"cost_micro":s.est_cost,"fee_micro":s.est_fee,"spot_impulse_bps":impulse,"end":s.lag_market.window_end}));
+                    }
+                }
+            }
             match leading::evaluate_pair(
                 &pair.kalshi,
                 &pair.poly,
@@ -2307,6 +2374,10 @@ impl Scanner {
                 impulse,
             ) {
                 Ok(sig) => {
+                    if pair.kalshi.asset == markets::Asset::Hype {
+                        records.push(json!({"status":"HYPE_SHADOW_ONLY","asset":"HYPE","market_id":sig.lag_market.id}));
+                        continue;
+                    }
                     if rebalancing || !lead_enabled || !auto_paper_enabled() {
                         let vname = if sig.lag_market.venue == Venue::Kalshi {
                             "Kalshi"
@@ -2413,7 +2484,7 @@ impl Scanner {
                 }));
                 continue;
             };
-            if !fresh_book(&raw_book, sig.lag_market.venue) {
+            if !arb_fresh_book(&raw_book, sig.lag_market.venue) {
                 records.push(json!({
                     "key": sig.key,
                     "asset": sig.lag_market.asset.name(),
@@ -2458,7 +2529,8 @@ impl Scanner {
             };
             let budget = policy
                 .for_asset(sig.lag_market.asset)
-                .trade_budget(venue_cash);
+                .trade_budget(venue_cash)
+                .min(risk::budget(guard.ledger.equity(), sig.lag_market.asset));
             let fill = execution::sweep(
                 levels,
                 sig.lag_market.venue,
@@ -3111,7 +3183,17 @@ async fn main() -> Result<()> {
     let random_open = if once {
         None
     } else {
-        Some(random_open::RandomOpenShadow::start(api.clone(), ws))
+        Some(random_open::RandomOpenShadow::start(api.clone(), ws.clone()))
+    };
+    let _trend_shadow = if once {
+        None
+    } else {
+        Some(trend_shadow::TrendShadow::start(api.clone(), ws.clone()))
+    };
+    let _directional_shadow = if once {
+        None
+    } else {
+        Some(directional_shadow::DirectionalShadow::start(api.clone(), ws))
     };
     let mut scanner = Scanner::new();
     scanner.base_interval = scan_secs;

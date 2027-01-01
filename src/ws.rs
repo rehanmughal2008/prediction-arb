@@ -142,9 +142,30 @@ fn mask_key(key: &str) -> String {
     format!("{prefix}…{suffix}")
 }
 
+#[derive(Default)]
+struct Prints {
+    events: std::collections::VecDeque<Value>,
+    dropped: u64,
+}
+impl Prints {
+    fn add(&mut self, venue: &str, id: &str, trade: &Value) {
+        if self.events.len() >= 512 {
+            self.events.pop_front();
+            self.dropped += 1;
+        }
+        self.events.push_back(
+            json!({"venue":venue,"market_id":id,"received_ms":unix_ms() as u64,"trade":trade}),
+        );
+    }
+    fn take(&mut self) -> Value {
+        json!({"dropped":std::mem::take(&mut self.dropped),"events":std::mem::take(&mut self.events)})
+    }
+}
 struct WsState {
+    prints: Prints,
     spots: HashMap<Asset, (f64, String, Instant)>,
     vol: SpotVolTracker,
+    proxy: crate::risk::Proxy,
     kalshi_books: HashMap<String, KalshiLadder>,
     kalshi_wanted: HashSet<String>,
     poly_books: HashMap<String, Book>,
@@ -162,11 +183,34 @@ struct WsState {
     ws_disabled: bool,
 }
 
+impl WsState {
+    fn accept_spot(&mut self, asset: Asset, price: f64, stamp: String, received: Instant) -> bool {
+        let Some(ts) = crate::utc_seconds(&stamp) else {
+            return false;
+        };
+        if !price.is_finite()
+            || price <= 0.0
+            || !crate::source_fresh_within(&stamp, 3000)
+            || ts > crate::now()
+            || self.spots.get(&asset).is_some_and(|(_, old, _)| {
+                crate::source_millis(old) >= crate::source_millis(&stamp)
+            })
+        {
+            return false;
+        }
+        self.vol.record(asset, ts, price);
+        self.proxy.record(asset, ts, price);
+        self.spots.insert(asset, (price, stamp, received));
+        true
+    }
+}
 impl Default for WsState {
     fn default() -> Self {
         Self {
+            prints: Default::default(),
             spots: HashMap::new(),
             vol: SpotVolTracker::default(),
+            proxy: Default::default(),
             kalshi_books: HashMap::new(),
             kalshi_wanted: HashSet::new(),
             poly_books: HashMap::new(),
@@ -200,6 +244,10 @@ pub struct WsSpotUpdate {
     pub price: f64,
     pub exchange_time: String,
     pub ts_ms: u64,
+    pub last_size: Option<f64>,
+    pub trade_side_buy: Option<bool>,
+    pub best_bid_size: Option<f64>,
+    pub best_ask_size: Option<f64>,
 }
 
 pub struct WsHub {
@@ -357,12 +405,10 @@ impl WsHub {
     }
 
     pub fn record_spot(&self, asset: Asset, price: f64, stamp: String, received: Instant) {
-        if !price.is_finite() || price <= 0.0 {
-            return;
-        }
-        let mut g = self.state.lock().unwrap();
-        g.vol.record(asset, crate::now(), price);
-        g.spots.insert(asset, (price, stamp, received));
+        self.state
+            .lock()
+            .unwrap()
+            .accept_spot(asset, price, stamp, received);
     }
 
     pub fn fresh_spots(&self) -> HashMap<Asset, (f64, String, Instant)> {
@@ -377,6 +423,16 @@ impl WsHub {
             .collect()
     }
 
+    pub fn drain_prints(&self) -> Value {
+        self.state.lock().unwrap().prints.take()
+    }
+    pub fn projected(&self, asset: Asset, end: u64, at: u64, spot: f64) -> Option<f64> {
+        self.state
+            .lock()
+            .unwrap()
+            .proxy
+            .projected(asset, end, at, spot)
+    }
     pub fn sigma_1m_bps(&self, asset: Asset) -> Option<f64> {
         self.state.lock().unwrap().vol.sigma_1m_bps(asset)
     }
@@ -559,7 +615,24 @@ fn load_poly_env_creds() -> Option<(String, String)> {
     Some((key, secret))
 }
 
-fn parse_coinbase_ticker(v: &Value) -> Option<(Asset, f64, String)> {
+struct CoinbaseTick {
+    asset: Asset,
+    price: f64,
+    time: String,
+    last_size: Option<f64>,
+    trade_side_buy: Option<bool>,
+    best_bid_size: Option<f64>,
+    best_ask_size: Option<f64>,
+}
+
+fn parse_pos_f64(v: &Value, key: &str) -> Option<f64> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|x| x.is_finite() && *x > 0.0)
+}
+
+fn parse_coinbase_ticker(v: &Value) -> Option<CoinbaseTick> {
     if v.get("type").and_then(Value::as_str) != Some("ticker") {
         return None;
     }
@@ -569,13 +642,29 @@ fn parse_coinbase_ticker(v: &Value) -> Option<(Asset, f64, String)> {
         return None;
     }
     let asset = Asset::from_name(sym)?;
-    let price = v
-        .get("price")
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|p| p.is_finite() && *p > 0.0)?;
+    let price = parse_pos_f64(v, "price")?;
     let time = v.get("time").and_then(Value::as_str)?.to_owned();
-    Some((asset, price, time))
+    let last_size = parse_pos_f64(v, "last_size");
+    let trade_side_buy = v.get("side").and_then(Value::as_str).and_then(|s| {
+        if s.eq_ignore_ascii_case("buy") {
+            Some(true)
+        } else if s.eq_ignore_ascii_case("sell") {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    let best_bid_size = parse_pos_f64(v, "best_bid_size");
+    let best_ask_size = parse_pos_f64(v, "best_ask_size");
+    Some(CoinbaseTick {
+        asset,
+        price,
+        time,
+        last_size,
+        trade_side_buy,
+        best_bid_size,
+        best_ask_size,
+    })
 }
 
 async fn run_coinbase_ws(
@@ -621,17 +710,20 @@ async fn run_coinbase_ws(
                                     Some(Ok(Message::Text(txt))) => {
                                         last_rx = Instant::now();
                                         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                                            if let Some((asset, price, time)) = parse_coinbase_ticker(&v) {
+                                            if let Some(tick) = parse_coinbase_ticker(&v) {
                                                 {
                                                     let mut g = state.lock().unwrap();
-                                                    g.vol.record(asset, crate::now(), price);
-                                                    g.spots.insert(asset, (price, time.clone(), Instant::now()));
+                                                    if !g.accept_spot(tick.asset, tick.price, tick.time.clone(), Instant::now()) { continue; }
                                                 }
                                                 let _ = spot_tx.send(WsSpotUpdate {
-                                                    asset,
-                                                    price,
-                                                    exchange_time: time,
+                                                    asset: tick.asset,
+                                                    price: tick.price,
+                                                    exchange_time: tick.time,
                                                     ts_ms: unix_ms() as u64,
+                                                    last_size: tick.last_size,
+                                                    trade_side_buy: tick.trade_side_buy,
+                                                    best_bid_size: tick.best_bid_size,
+                                                    best_ask_size: tick.best_ask_size,
                                                 });
                                             }
                                         }
@@ -941,7 +1033,7 @@ async fn run_kalshi_ws(
                             "id": sub_id,
                             "cmd": "subscribe",
                             "params": {
-                                "channels": ["orderbook_delta"],
+                                "channels": ["orderbook_delta", "trade"],
                                 "market_tickers": pending,
                             }
                         });
@@ -975,6 +1067,12 @@ async fn run_kalshi_ws(
                                             }
                                             let _ = ws.close(None).await;
                                             break;
+                                        }
+                                        if v["type"] == "trade" {
+                                            if let Some(id) = v.pointer("/msg/market_ticker").and_then(Value::as_str).filter(|id| subscribed.contains(*id)) {
+                                                state.lock().unwrap().prints.add("Kalshi", id, &v["msg"]);
+                                            }
+                                            continue;
                                         }
                                         let update = {
                                             let mut g = state.lock().unwrap();
@@ -1058,7 +1156,11 @@ fn apply_poly_ws_message(books: &mut HashMap<String, Book>, v: &Value) -> Option
         .pointer("/marketData/marketSlug")
         .and_then(Value::as_str)?;
     if let Ok((yes, no, server_time)) = crate::markets::parse_p(&payload, slug) {
-        let server_time = server_time.or_else(|| Some(crate::markets::utc_format(crate::now())));
+        let Some(stamp) = server_time.filter(|t| crate::utc_seconds(t).is_some()) else {
+            books.remove(slug);
+            return None;
+        };
+        let server_time = Some(stamp);
         books.insert(
             slug.to_owned(),
             Book {
@@ -1197,6 +1299,12 @@ async fn run_poly_ws(
                             disconnect_reason = Some(format!("sub send: {e}"));
                             break;
                         }
+                        let mut trades = poly_subscribe_cmd(req_seq, &pending);
+                        req_seq += 1;
+                        trades["subscribe"]["subscriptionType"] = json!("SUBSCRIPTION_TYPE_TRADE");
+                        if ws.send(Message::Text(trades.to_string())).await.is_err() {
+                            break;
+                        }
                         for s in pending {
                             subscribed.insert(s);
                         }
@@ -1245,7 +1353,11 @@ async fn run_poly_ws(
                                                 }
                                                 g.poly_error = Some(err_s);
                                             }
-                                            if let Some(slug) = apply_poly_ws_message(&mut g.poly_books, &v) {
+                                            if let Some(trade) = v.get("trade").filter(|x| x.is_object()) {
+                                                if let Some(id) = trade["marketSlug"].as_str().filter(|id| subscribed.contains(*id)) {
+                                                    g.prints.add("Polymarket US", id, trade);
+                                                }
+                                            } else if let Some(slug) = apply_poly_ws_message(&mut g.poly_books, &v) {
                                                 last_data_rx = last_rx;
                                                 g.poly_last_rx = Some(last_data_rx);
                                                 g.poly_error = None;
@@ -1343,12 +1455,20 @@ mod tests {
             "type": "ticker",
             "product_id": "BTC-USD",
             "price": "98765.43",
+            "last_size": "0.25",
+            "side": "buy",
+            "best_bid_size": "4.5",
+            "best_ask_size": "1.5",
             "time": "2026-12-31T04:00:00.123456Z"
         });
-        let (asset, price, time) = parse_coinbase_ticker(&v).unwrap();
-        assert_eq!(asset, Asset::Btc);
-        assert!((price - 98765.43).abs() < 1e-6);
-        assert_eq!(time, "2026-12-31T04:00:00.123456Z");
+        let tick = parse_coinbase_ticker(&v).unwrap();
+        assert_eq!(tick.asset, Asset::Btc);
+        assert!((tick.price - 98765.43).abs() < 1e-6);
+        assert_eq!(tick.time, "2026-12-31T04:00:00.123456Z");
+        assert!((tick.last_size.unwrap() - 0.25).abs() < 1e-9);
+        assert_eq!(tick.trade_side_buy, Some(true));
+        assert!((tick.best_bid_size.unwrap() - 4.5).abs() < 1e-9);
+        assert!((tick.best_ask_size.unwrap() - 1.5).abs() < 1e-9);
     }
 
     #[test]
@@ -1480,5 +1600,37 @@ mod tests {
         ));
         assert!(!is_ws_auth_error("data stall (no marketData frames > 45s)"));
         assert!(!is_ws_auth_error("stream ended"));
+    }
+}
+
+#[cfg(test)]
+mod print_tests {
+    use super::*;
+    #[test]
+    fn bounded_prints_report_loss_and_drain_once() {
+        let mut p = Prints::default();
+        for n in 0..513 {
+            p.add("Kalshi", "m", &json!({"id":n}));
+        }
+        let batch = p.take();
+        assert_eq!(batch["dropped"], 1);
+        assert_eq!(batch["events"][0]["trade"]["id"], 1);
+        assert_eq!(p.take(), json!({"events":[],"dropped":0}));
+    }
+    #[test]
+    fn spot_replay_cannot_refresh_age() {
+        let mut state = WsState::default();
+        let ts = crate::markets::utc_format(crate::now());
+        let received = Instant::now();
+        assert!(state.accept_spot(Asset::Btc, 10., ts.clone(), received));
+        assert!(!state.accept_spot(Asset::Btc, 12., ts, Instant::now()));
+        assert_eq!(state.spots[&Asset::Btc].0, 10.);
+    }
+    #[test]
+    fn no_synthetic_timestamp() {
+        let mut books = HashMap::new();
+        let v = json!({"marketData":{"marketSlug":"m","offers":[],"bids":[],"state":"MARKET_STATE_OPEN"}});
+        assert!(apply_poly_ws_message(&mut books, &v).is_none());
+        assert!(books.is_empty());
     }
 }

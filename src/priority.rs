@@ -254,7 +254,7 @@ fn depth_buffered_max_qty(pair: &Match, reverse: bool, max_qty: u64, k: &Book, p
             return q;
         }
     }
-    1
+    0
 }
 fn entry_fill(
     pair: &Match,
@@ -338,7 +338,10 @@ fn check(
                 pair.kalshi.asset != markets::Asset::Hype,
                 "HYPE excluded from 15m arb"
             );
-            let entry_yes = [!(*reverse), if pair.aligned { *reverse } else { !(*reverse) }];
+            let entry_yes = [
+                !(*reverse),
+                if pair.aligned { *reverse } else { !(*reverse) },
+            ];
             event["diag"] = arb_diag(
                 [k, p],
                 [None, None],
@@ -381,7 +384,20 @@ fn check(
             ensure!(remaining_cap > 0, "window arb quantity cap reached");
             let safe_max =
                 depth_buffered_max_qty(pair, *reverse, initial.qty.min(remaining_cap), k, p);
-            let fill = entry_fill(pair, *reverse, safe_max, k, p, g.ledger.arb_entry_cash())?;
+            let (y, n, _, _) = sides(k, p, pair, *reverse);
+            let mut max = safe_max;
+            let fill = loop {
+                ensure!(max > 0, "insufficient buffered liquidity");
+                let candidate = entry_fill(pair, *reverse, max, k, p, g.ledger.arb_entry_cash())?;
+                let q = candidate.qty;
+                if has_depth_buffer(y, q)
+                    && has_depth_buffer(n, q)
+                    && candidate.net >= MIN_NET.max(i128::from(q) * MIN_NET_PER_CONTRACT)
+                {
+                    break candidate;
+                }
+                max = q.saturating_sub(1);
+            };
             event["qty"] = json!(fill.qty);
             event["estimate"] = entry_details(fill);
             event["diag"] = arb_diag([k, p], [None, None], entry_yes, fill.qty, Some(fill.net));
@@ -475,7 +491,8 @@ fn arb_diag(
             }
             quote_age_ms[i] = Some(pb.received.elapsed().as_millis() as u64 + pb.elapsed);
         } else {
-            quote_age_ms[i] = Some(signal[i].received.elapsed().as_millis() as u64 + signal[i].elapsed);
+            quote_age_ms[i] =
+                Some(signal[i].received.elapsed().as_millis() as u64 + signal[i].elapsed);
         }
     }
     json!({
@@ -567,12 +584,14 @@ fn pair_entry_cushions(signal: &[Book; 2], yes: [bool; 2], qty: u64, mult: u64) 
     else {
         return (0, 0);
     };
+    let required = MIN_NET.max(i128::from(qty) * MIN_NET_PER_CONTRACT);
     let buffer = qty * PAIR_RESERVE;
     let signal_net = i128::from(qty * ONE) - i128::from(k_cost + p_cost + k_fee + p_fee + buffer);
-    if signal_net <= MIN_NET {
+    if signal_net <= required {
         return (0, 0);
     }
-    let single_max = (((signal_net - MIN_NET) as u64) / qty).min(KALSHI_ENTRY_CUSHION_MAX);
+    // Test both limits together, retaining the per-contract profit floor.
+    let single_max = (((signal_net - required) as u64) / qty).min(KALSHI_ENTRY_CUSHION_MAX);
     let mut k_cush = single_max.min((ONE - 1).saturating_sub(k_cap));
     let mut p_cush = single_max.min((ONE - 1).saturating_sub(p_cap));
     while k_cush > 0 || p_cush > 0 {
@@ -598,7 +617,7 @@ fn pair_entry_cushions(signal: &[Book; 2], yes: [bool; 2], qty: u64, mult: u64) 
             let p_only_net =
                 i128::from(qty * ONE) - i128::from(k_cost + k_fee + wp_c + wp_f + buffer);
             let both_net = i128::from(qty * ONE) - i128::from(wk_c + wk_f + wp_c + wp_f + buffer);
-            if k_only_net >= MIN_NET && p_only_net >= MIN_NET && both_net >= MIN_NET {
+            if k_only_net >= required && p_only_net >= required && both_net >= required {
                 return (k_cush, p_cush);
             }
         }
@@ -659,11 +678,17 @@ fn execute(
         Candidate::Entry { initial, .. } => Some(initial.net),
         Candidate::Exit { .. } => None,
     };
-    event["diag"] = arb_diag([&signal[0], &signal[1]], actual_raw, yes, qty, expected_net_micro);
+    event["diag"] = arb_diag(
+        [&signal[0], &signal[1]],
+        actual_raw,
+        yes,
+        qty,
+        expected_net_micro,
+    );
     let actual = [&km, &pm].map(|m| {
         fetch_market(books, m)
             .ok()
-            .filter(|b| fresh_book(b, m.venue))
+            .filter(|b| arb_fresh_book(b, m.venue))
             .map(execution::stressed)
     });
     let cash = g.ledger.cash_by_venue();
@@ -1145,6 +1170,10 @@ mod tests {
         };
         let k = book(400_000, 600_000, 200);
         let p_thin = book(600_000, 400_000, 70);
+        assert_eq!(
+            depth_buffered_max_qty(&pair, false, 1, &k, &book(600_000, 400_000, 1)),
+            0
+        );
         assert_eq!(depth_buffered_max_qty(&pair, false, 70, &k, &p_thin), 46);
         let p_deep = book(600_000, 400_000, 120);
         assert_eq!(depth_buffered_max_qty(&pair, false, 70, &k, &p_deep), 70);
@@ -1209,12 +1238,23 @@ mod tests {
         assert_eq!(event["filled"], json!([10, 10]));
         assert!(event["kalshi_cap_cushion_micro"].as_u64().unwrap() >= 10_000);
         assert!(event["kalshi_cap_cushion_micro"].as_u64().unwrap() <= KALSHI_ENTRY_CUSHION_MAX);
-        assert_eq!(event["diag"]["signal_price_micro"], json!([400_000, 520_000]));
-        assert_eq!(event["diag"]["post_delay_price_micro"], json!([410_000, 520_000]));
+        assert_eq!(
+            event["diag"]["signal_price_micro"],
+            json!([400_000, 520_000])
+        );
+        assert_eq!(
+            event["diag"]["post_delay_price_micro"],
+            json!([410_000, 520_000])
+        );
         assert_eq!(event["diag"]["signal_size"], json!([20, 20]));
         assert_eq!(event["diag"]["post_delay_size"], json!([20, 20]));
         assert_eq!(event["diag"]["signal_depth_at_cap"], json!([20, 20]));
-        assert!(event["diag"]["expected_net_per_contract_micro"].as_i64().unwrap() > 0);
+        assert!(
+            event["diag"]["expected_net_per_contract_micro"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
         // Wide spread allows >1.5c cushion up to 3.0c while staying >= MIN_NET.
         let k_wide = mk_book(370_000, 630_000, 20);
         let p_wide = mk_book(440_000, 560_000, 20);
@@ -1294,7 +1334,10 @@ mod tests {
         assert!(kc >= 10_000);
         // Verify worst-case simultaneous adverse tick on both legs still preserves MIN_NET.
         let k_worst = markets::single_leg_capped(
-            &[markets::Level { price: 401_000 + kc, qty: 10 }],
+            &[markets::Level {
+                price: 401_000 + kc,
+                qty: 10,
+            }],
             10,
             Venue::Kalshi,
             1000,
@@ -1302,7 +1345,10 @@ mod tests {
         )
         .unwrap();
         let p_worst = markets::single_leg_capped(
-            &[markets::Level { price: 521_000 + pc, qty: 10 }],
+            &[markets::Level {
+                price: 521_000 + pc,
+                qty: 10,
+            }],
             10,
             Venue::Poly,
             1000,

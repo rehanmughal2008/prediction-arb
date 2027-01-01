@@ -33,5 +33,13 @@
 /random-open-shadow.jsonl
 /random-open-shadow.*.jsonl
 /random-open-shadow.*.tar.gz
+/random-open-shadow-history.jsonl.gz
+/random-open-shadow.*.gz.part
+/trend-shadow.jsonl
 /claude-historical-telemetry.tar.gz
 /claude-research-db.tar.gz
+/claude-new-telemetry.tar.gz
+/claude-random-open-events.jsonl.gz
+/claude-random-open-1s-quotes.jsonl.gz
+/directional-shadow.jsonl
+/trend3-shadow.jsonl

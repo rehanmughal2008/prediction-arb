@@ -6,7 +6,7 @@ pub const ONE: u64 = 1_000_000;
 pub const TARGET_SCALE: u64 = 100_000_000;
 pub const K: &str = "https://external-api-read.kalshi.com/trade-api/v2";
 pub const P: &str = "https://gateway.polymarket.us/v1";
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Venue {
     Kalshi,
     Poly,
@@ -283,6 +283,8 @@ impl Drop for Attempt<'_> {
 #[derive(Clone)]
 pub struct Api {
     client: reqwest::Client,
+    missing: Arc<Mutex<std::collections::HashMap<String, Instant>>>,
+    background: Arc<[tokio::sync::Semaphore; 2]>,
     rate_limit_until: Arc<Mutex<[Instant; 2]>>,
     metrics: Arc<Mutex<[RequestMetrics; 2]>>,
     ws: Arc<crate::ws::WsHub>,
@@ -653,13 +655,21 @@ impl Api {
                 .redirect(reqwest::redirect::Policy::none())
                 .user_agent("PredictionArbResearch/2.3")
                 .build()?,
+            missing: Default::default(),
+            background: Arc::new(std::array::from_fn(|_| tokio::sync::Semaphore::new(3))),
             rate_limit_until: Arc::new(Mutex::new([Instant::now(); 2])),
             metrics: Arc::new(Mutex::new(Default::default())),
             ws,
         })
     }
+    pub fn projected(&self, asset: Asset, end: u64, at: u64, spot: f64) -> Option<f64> {
+        self.ws.projected(asset, end, at, spot)
+    }
     pub fn sigma_1m_bps(&self, asset: Asset) -> Option<f64> {
         self.ws.sigma_1m_bps(asset)
+    }
+    pub fn drain_prints(&self) -> Value {
+        self.ws.drain_prints()
     }
     pub fn ws_status(&self) -> Value {
         let s = self.ws.status_summary();
@@ -689,6 +699,23 @@ impl Api {
     }
     async fn get_optional(&self, url: &str, max_age: u64, quote: bool) -> Result<Option<Value>> {
         let venue = usize::from(url.starts_with(P));
+        // Never cache or defer execution books.
+        // Bound catalog and settlement fanout across cloned clients. Quotes bypass the queue.
+        let _permit = if quote {
+            None
+        } else {
+            Some(self.background[venue].acquire().await?)
+        };
+        if !quote
+            && self
+                .missing
+                .lock()
+                .unwrap()
+                .get(url)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+        {
+            return Ok(None);
+        }
         for attempt in 0..2 {
             {
                 let until = self.rate_limit_until.lock().unwrap()[venue];
@@ -740,6 +767,13 @@ impl Api {
             audit.status_code = Some(res.status().as_u16());
             if res.status() == reqwest::StatusCode::NOT_FOUND {
                 audit.not_found = true;
+                if !quote {
+                    let mut missing = self.missing.lock().unwrap();
+                    missing.retain(|_, t| t.elapsed() < Duration::from_secs(5));
+                    if missing.len() < 512 {
+                        missing.insert(url.to_owned(), Instant::now());
+                    }
+                }
                 if quote && attempt == 0 {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
@@ -981,6 +1015,43 @@ impl Api {
         self.poly_bond_window_catalog(3600, &Asset::BOND_1H, "1h")
             .await
     }
+    pub async fn poly_15m_catalog(&self, assets: &[Asset]) -> Result<Vec<Market>> {
+        self.poly_bond_window_catalog(900, assets, "15m").await
+    }
+    pub async fn kalshi_15m_catalog(&self, assets: &[Asset]) -> Result<Vec<Market>> {
+        let mut set = tokio::task::JoinSet::new();
+        for &asset in assets {
+            let api = self.clone();
+            set.spawn(async move { (asset, api.kalshi_series(asset).await) });
+        }
+        let mut out = Vec::new();
+        let mut ok_count = 0usize;
+        let mut last_err = None;
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok((_, Ok(v))) => {
+                    ok_count += 1;
+                    out.extend(v);
+                }
+                Ok((_, Err(e))) => last_err = Some(e),
+                Err(e) => last_err = Some(anyhow::anyhow!("{e}")),
+            }
+        }
+        if ok_count == 0 {
+            return Err(last_err.unwrap_or_else(|| {
+                anyhow::anyhow!("all Kalshi 15m catalog requests failed")
+            }));
+        }
+        out.retain(|m| assets.contains(&m.asset) && m.active_at(crate::now()));
+        let mut selected = select_current(out);
+        let mut by_asset = Vec::<Market>::new();
+        for m in selected.drain(..) {
+            if !by_asset.iter().any(|x| x.asset == m.asset) {
+                by_asset.push(m);
+            }
+        }
+        Ok(by_asset)
+    }
     pub async fn catalog(&self, venue: Venue) -> Result<Catalog> {
         let mut out = vec![];
         let mut notes = vec![];
@@ -1181,7 +1252,7 @@ impl Api {
             .map(|price| (price, stamp.to_owned(), Instant::now()))
     }
     pub async fn spot_prices(&self) -> std::collections::HashMap<Asset, (f64, String, Instant)> {
-        let mut out = self.ws.fresh_spots();
+        let out = self.ws.fresh_spots();
         if Asset::BOND_ALL.iter().all(|a| out.contains_key(a)) {
             return out;
         }
@@ -1192,12 +1263,12 @@ impl Api {
                 set.spawn(async move { (asset, api.coinbase_spot(asset).await) });
             }
         }
-        while let Some(Ok((asset, Some((price, stamp, recv))))) = set.join_next().await {
-            self.ws.record_spot(asset, price, stamp.clone(), recv);
-            out.insert(asset, (price, stamp, recv));
+        while let Some(result) = set.join_next().await {
+            if let Ok((asset, Some((price, stamp, recv)))) = result {
+                self.ws.record_spot(asset, price, stamp, recv);
+            }
         }
-        // Untimestamped mids cannot establish freshness.
-        out
+        self.ws.fresh_spots()
     }
     pub async fn settlement_diagnostic(&self, venue: Venue, id: &str) -> Result<Option<bool>> {
         ensure!(valid_id(id), "invalid settlement id");

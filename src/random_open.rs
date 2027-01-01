@@ -13,27 +13,31 @@
 use crate::markets::{utc_format, Api, Asset, Book, ExitQuote, Market, Venue, ONE};
 use crate::ws::{WsBookUpdate, WsHub, WsSpotUpdate};
 use crate::{bonding, execution, fresh_book, now, telemetry};
+use flate2::{write::GzEncoder, Compression};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, BufWriter, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 pub const FILE: &str = "random-open-shadow.jsonl";
+pub const HISTORY_FILE: &str = "random-open-shadow-history.jsonl.gz";
 pub const ENTRY_OFFSET_SECS: u64 = 5;
 pub const LATE_DISCOVERY_GRACE_SECS: u64 = 20;
 pub const ENTRY_LIMIT_PAD_MICRO: u64 = 10_000; // +1c
 pub const ENTRY_QTY: u64 = 1;
 pub const TP_TARGETS_MICRO: [u64; 5] = [20_000, 30_000, 50_000, 100_000, 200_000];
 const DEFAULT_KMULT: u64 = 1000;
-const MAX_SETTLEMENT_ATTEMPTS: u32 = 10;
+const MAX_SETTLEMENT_ATTEMPTS: u32 = 15;
+const POLY_SETTLEMENT_DELAY_SECS: u64 = 120; // Polymarket publishes outcomes ~2-3m after close
 const UNRESOLVED_TIMEOUT_SECS: u64 = 1200; // 20 minutes past window_end
 const ROTATE_BYTES: u64 = 50 * 1024 * 1024; // 50 MB rotation cap
 const SIZE_ONLY_THROTTLE_MS: u64 = 500; // throttle size-only top-of-book twitches
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
+static HISTORY_LOCK: Mutex<()> = Mutex::new(());
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -69,6 +73,41 @@ fn poly_scheduled_markets(window_start: u64, window_secs: u64) -> Vec<Market> {
         .collect()
 }
 
+/// Compress `rotated_path` into a standalone gzip member and append it to `history_path`.
+/// Deletes `rotated_path` only after the compressed member is flushed into `history_path`.
+fn append_rotated_to_history(rotated_path: &str, history_path: &str) -> std::io::Result<()> {
+    let part_path = format!("{rotated_path}.gz.part");
+    let res = (|| -> std::io::Result<()> {
+        {
+            let mut src = BufReader::new(File::open(rotated_path)?);
+            let part_file = File::create(&part_path)?;
+            let mut enc = GzEncoder::new(BufWriter::new(part_file), Compression::default());
+            std::io::copy(&mut src, &mut enc)?;
+            let mut w = enc.finish()?;
+            w.flush()?;
+        }
+        {
+            let _guard = HISTORY_LOCK
+                .lock()
+                .map_err(|_| std::io::Error::other("history lock poisoned"))?;
+            let mut part_in = BufReader::new(File::open(&part_path)?);
+            let mut hist = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(history_path)?;
+            std::io::copy(&mut part_in, &mut hist)?;
+            hist.flush()?;
+        }
+        let _ = fs::remove_file(&part_path);
+        let _ = fs::remove_file(rotated_path);
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&part_path);
+    }
+    res
+}
+
 fn append_log(record: &Value) {
     let Ok(_guard) = LOG_LOCK.lock() else {
         return;
@@ -78,16 +117,8 @@ fn append_log(record: &Value) {
             let ts = now();
             let rotated = format!("random-open-shadow.{ts}.jsonl");
             if fs::rename(FILE, &rotated).is_ok() {
-                let archive = format!("random-open-shadow.{ts}.tar.gz");
                 std::thread::spawn(move || {
-                    let ok = std::process::Command::new("tar")
-                        .args(["-czf", &archive, &rotated])
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
-                    if ok {
-                        let _ = fs::remove_file(&rotated);
-                    }
+                    let _ = append_rotated_to_history(&rotated, HISTORY_FILE);
                 });
             }
         }
@@ -508,10 +539,14 @@ impl RandomOpenShadow {
             {
                 let g = self.state.lock().unwrap();
                 for tm in g.values() {
+                    let settle_delay = match tm.market.venue {
+                        Venue::Poly => POLY_SETTLEMENT_DELAY_SECS,
+                        Venue::Kalshi => bonding::SETTLEMENT_DELAY,
+                    };
                     if !tm.settled && cur < tm.market.window_end {
                         keepalive.push((tm.market.venue, tm.market.id.clone()));
                     } else if !tm.settled
-                        && cur >= tm.market.window_end.saturating_add(bonding::SETTLEMENT_DELAY)
+                        && cur >= tm.market.window_end.saturating_add(settle_delay)
                     {
                         due_markets.push(tm.market.clone());
                     }
@@ -570,9 +605,13 @@ impl RandomOpenShadow {
 
     /// Proactively registers Polymarket 5m/15m slugs and fetches Kalshi 15m catalog right at
     /// window open so `open + 5s` virtual entries fire on time without waiting for bonding/arb scans.
+    /// Retries Kalshi catalog every 3s within the first 15s of a 15m window until all 4 core
+    /// series (`Asset::ALL`) are registered, avoiding missed opens when Kalshi lists a series late.
     async fn run_schedule_loop(self: Arc<Self>) {
         let mut last_w5: u64 = 0;
         let mut last_w15: u64 = 0;
+        let mut kalshi_w15_done: u64 = 0;
+        let mut kalshi_last_poll: u64 = 0;
         let mut timer = tokio::time::interval(Duration::from_secs(2));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -589,8 +628,28 @@ impl RandomOpenShadow {
                 last_w15 = w15;
                 let poly15 = poly_scheduled_markets(w15, 900);
                 self.observe_markets(poly15.iter());
-                if let Ok(kalshi) = self.api.catalog(Venue::Kalshi).await {
-                    self.observe_markets(kalshi.markets.iter());
+            }
+            if kalshi_w15_done != w15 && cur.saturating_sub(w15) <= 15 {
+                let found_core = {
+                    let g = self.state.lock().unwrap();
+                    Asset::ALL
+                        .iter()
+                        .filter(|&&asset| {
+                            g.values().any(|tm| {
+                                tm.market.venue == Venue::Kalshi
+                                    && tm.market.asset == asset
+                                    && tm.market.window_start == w15
+                            })
+                        })
+                        .count()
+                };
+                if found_core >= Asset::ALL.len() {
+                    kalshi_w15_done = w15;
+                } else if cur.saturating_sub(kalshi_last_poll) >= 3 {
+                    kalshi_last_poll = cur;
+                    if let Ok(kalshi) = self.api.catalog(Venue::Kalshi).await {
+                        self.observe_markets(kalshi.markets.iter());
+                    }
                 }
             }
         }
@@ -1174,5 +1233,33 @@ mod tests {
             settlement_pnl_micro(false, false, 1, 480_000, 17_000),
             503_000
         );
+    }
+
+    #[test]
+    fn multi_member_gzip_append_concatenates_cleanly() {
+        use flate2::read::MultiGzDecoder;
+        use std::io::Read;
+
+        let dir = std::env::temp_dir();
+        let tag = format!("random-open-test-{}", now_ms());
+        let c1 = dir.join(format!("{tag}-1.jsonl"));
+        let c2 = dir.join(format!("{tag}-2.jsonl"));
+        let hist = dir.join(format!("{tag}-history.jsonl.gz"));
+
+        fs::write(&c1, "{\"seq\":1}\n").unwrap();
+        fs::write(&c2, "{\"seq\":2}\n").unwrap();
+
+        append_rotated_to_history(c1.to_str().unwrap(), hist.to_str().unwrap()).unwrap();
+        append_rotated_to_history(c2.to_str().unwrap(), hist.to_str().unwrap()).unwrap();
+
+        assert!(!c1.exists());
+        assert!(!c2.exists());
+
+        let mut dec = MultiGzDecoder::new(File::open(&hist).unwrap());
+        let mut out = String::new();
+        dec.read_to_string(&mut out).unwrap();
+        assert_eq!(out, "{\"seq\":1}\n{\"seq\":2}\n");
+
+        let _ = fs::remove_file(&hist);
     }
 }
