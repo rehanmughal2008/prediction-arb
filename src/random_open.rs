@@ -549,7 +549,7 @@ impl RandomOpenShadow {
                 let poly15 = poly_scheduled_markets(w15, 900);
                 self.observe_markets(poly15.iter());
                 if let Ok(kalshi) = self.api.catalog(Venue::Kalshi).await {
-                    self.observe_markets(kalshi.iter());
+                    self.observe_markets(kalshi.markets.iter());
                 }
             }
         }
