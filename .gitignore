@@ -31,5 +31,6 @@
 /paper-trades-v2.jsonl.bak
 *.bak
 /random-open-shadow.jsonl
+/random-open-shadow.*.jsonl
 /claude-historical-telemetry.tar.gz
 /claude-research-db.tar.gz

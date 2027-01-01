@@ -10,12 +10,12 @@
 //! - Preserves unfilled, partial, and unresolved attempts in `random-open-shadow.jsonl`.
 //! - Never mutates `paper::Ledger` or any live strategy.
 
-use crate::markets::{Api, Book, ExitQuote, Market, Venue, ONE};
+use crate::markets::{utc_format, Api, Asset, Book, ExitQuote, Market, Venue, ONE};
 use crate::ws::{WsBookUpdate, WsHub};
 use crate::{bonding, execution, fresh_book, now, telemetry};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,6 +30,7 @@ pub const TP_TARGETS_MICRO: [u64; 5] = [20_000, 30_000, 50_000, 100_000, 200_000
 const DEFAULT_KMULT: u64 = 1000;
 const MAX_SETTLEMENT_ATTEMPTS: u32 = 10;
 const UNRESOLVED_TIMEOUT_SECS: u64 = 1200; // 20 minutes past window_end
+const ROTATE_BYTES: u64 = 50 * 1024 * 1024; // 50 MB rotation cap
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
@@ -48,10 +49,35 @@ fn timeframe_label(window_secs: u64) -> Option<&'static str> {
     }
 }
 
+fn poly_scheduled_markets(window_start: u64, window_secs: u64) -> Vec<Market> {
+    let close = utc_format(window_start + window_secs);
+    let span = if window_secs == 300 { "5m" } else { "15m" };
+    Asset::BOND_ALL
+        .into_iter()
+        .map(|asset| Market {
+            venue: Venue::Poly,
+            asset,
+            id: asset.poly_slug(window_start, window_secs),
+            title: format!("{} Up or Down {span}", asset.name()),
+            rules: String::new(),
+            close: close.clone(),
+            window_start,
+            window_end: window_start + window_secs,
+            target: None,
+        })
+        .collect()
+}
+
 fn append_log(record: &Value) {
     let Ok(_guard) = LOG_LOCK.lock() else {
         return;
     };
+    if let Ok(meta) = fs::metadata(FILE) {
+        if meta.len() >= ROTATE_BYTES {
+            let rotated = format!("random-open-shadow.{}.jsonl", now());
+            let _ = fs::rename(FILE, rotated);
+        }
+    }
     let Ok(mut f) = OpenOptions::new().create(true).append(true).open(FILE) else {
         return;
     };
@@ -206,6 +232,7 @@ struct TrackedMarket {
     timeframe: &'static str,
     yes_pos: Option<VirtualPosition>,
     no_pos: Option<VirtualPosition>,
+    last_sides: Option<BookSides>,
     entry_status_yes: &'static str,
     entry_status_no: &'static str,
     settlement_attempts: u32,
@@ -239,6 +266,12 @@ impl RandomOpenShadow {
             handle.spawn(async move {
                 s_settle.run_settlement_loop().await;
             });
+
+            // 3. Proactive 5m/15m window-open scheduler for Polymarket slugs and Kalshi catalog
+            let s_sched = Arc::clone(&shadow);
+            handle.spawn(async move {
+                s_sched.run_schedule_loop().await;
+            });
         }
 
         shadow
@@ -269,6 +302,7 @@ impl RandomOpenShadow {
                         timeframe: tf,
                         yes_pos: None,
                         no_pos: None,
+                        last_sides: None,
                         entry_status_yes: if late { "SKIPPED_LATE" } else { "PENDING" },
                         entry_status_no: if late { "SKIPPED_LATE" } else { "PENDING" },
                         settlement_attempts: 0,
@@ -333,6 +367,11 @@ impl RandomOpenShadow {
             if tm.market.venue != upd.venue || cur_secs > tm.market.window_end {
                 return;
             }
+            // Deduplicate deep-ladder updates that do not change top-of-book bid/ask/size.
+            if tm.last_sides == Some(sides) {
+                return;
+            }
+            tm.last_sides = Some(sides);
 
             // Check TP arms on both YES and NO virtual positions against current real bid.
             for (pos_opt, bid_opt) in [
@@ -483,6 +522,34 @@ impl RandomOpenShadow {
                 }
                 if let Some(rec) = log_rec {
                     append_log(&rec);
+                }
+            }
+        }
+    }
+
+    /// Proactively registers Polymarket 5m/15m slugs and fetches Kalshi 15m catalog right at
+    /// window open so `open + 5s` virtual entries fire on time without waiting for bonding/arb scans.
+    async fn run_schedule_loop(self: Arc<Self>) {
+        let mut last_w5: u64 = 0;
+        let mut last_w15: u64 = 0;
+        let mut timer = tokio::time::interval(Duration::from_secs(2));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            let cur = now();
+            let w5 = (cur / 300) * 300;
+            let w15 = (cur / 900) * 900;
+            if w5 != last_w5 && cur.saturating_sub(w5) <= LATE_DISCOVERY_GRACE_SECS {
+                last_w5 = w5;
+                let poly5 = poly_scheduled_markets(w5, 300);
+                self.observe_markets(poly5.iter());
+            }
+            if w15 != last_w15 && cur.saturating_sub(w15) <= LATE_DISCOVERY_GRACE_SECS {
+                last_w15 = w15;
+                let poly15 = poly_scheduled_markets(w15, 900);
+                self.observe_markets(poly15.iter());
+                if let Ok(kalshi) = self.api.catalog(Venue::Kalshi).await {
+                    self.observe_markets(kalshi.iter());
                 }
             }
         }
