@@ -419,6 +419,148 @@ pub fn evaluate_pair(
     best.map(|(_, s)| s).ok_or("NO_LEAD_SIGNAL")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeadDiagnostic {
+    pub reason: &'static str,
+    pub lag_venue: Venue,
+    pub lag_market_id: String,
+    pub side_yes: bool,
+    pub gap_micro: u64,
+    pub lag_ask_micro: u64,
+    pub lead_ask_micro: u64,
+    pub spot_impulse_bps: Option<i64>,
+    pub secs_left: u64,
+}
+
+/// Read-only diagnostic helper called only when `evaluate_pair` returns `Err("NO_LEAD_SIGNAL")`.
+/// Reports the exact first filter that blocked the strongest cross-venue gap (>= 1c) without
+/// changing any live evaluation rule.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_pair(
+    kalshi: &Market,
+    poly: &Market,
+    aligned: bool,
+    kmult: u64,
+    k_book: &Book,
+    p_book: &Book,
+    cash: (u64, u64),
+    policy: LeadPolicy,
+    now: u64,
+    spot_impulse_bps: Option<i64>,
+) -> Option<LeadDiagnostic> {
+    const MIN_DIAG_GAP_MICRO: u64 = 10_000; // 1c minimum cross-venue gap to log
+    if !policy.enabled
+        || kalshi.window_start != poly.window_start
+        || kalshi.window_end.saturating_sub(kalshi.window_start) != WINDOW_SECS_15M
+        || now < kalshi.window_start
+        || now >= kalshi.window_end
+    {
+        return None;
+    }
+    let secs_left = kalshi.window_end.saturating_sub(now);
+    if secs_left < policy.min_secs_left || secs_left > policy.max_secs_left {
+        return None;
+    }
+    let (Some(k_yes), Some(k_no), Some(p_yes), Some(p_no)) = (
+        k_book.yes.first().map(|l| l.price),
+        k_book.no.first().map(|l| l.price),
+        p_book.yes.first().map(|l| l.price),
+        p_book.no.first().map(|l| l.price),
+    ) else {
+        return None;
+    };
+    let (p_equiv_yes, p_equiv_no) = if aligned {
+        (p_yes, p_no)
+    } else {
+        (p_no, p_yes)
+    };
+
+    let mut best: Option<LeadDiagnostic> = None;
+    for dir_up in [true, false] {
+        let (k_ask, p_ask) = if dir_up {
+            (k_yes, p_equiv_yes)
+        } else {
+            (k_no, p_equiv_no)
+        };
+        let (lag_venue, gap, lag_ask, lead_ask) = if k_ask > p_ask {
+            (Venue::Poly, k_ask - p_ask, p_ask, k_ask)
+        } else if p_ask > k_ask {
+            (Venue::Kalshi, p_ask - k_ask, k_ask, p_ask)
+        } else {
+            continue;
+        };
+        if gap < MIN_DIAG_GAP_MICRO {
+            continue;
+        }
+        let (lag_market, lag_side_yes, lag_book, venue_cash) = match lag_venue {
+            Venue::Kalshi => (kalshi, dir_up, k_book, cash.0),
+            Venue::Poly => (poly, if aligned { dir_up } else { !dir_up }, p_book, cash.1),
+        };
+        let spot_agrees = spot_impulse_bps.is_some_and(|bps| {
+            if dir_up {
+                bps >= policy.min_spot_impulse_bps
+            } else {
+                bps <= -policy.min_spot_impulse_bps
+            }
+        });
+        let reason = if policy.require_spot_impulse && !spot_agrees {
+            "SPOT_IMPULSE_BELOW_MIN"
+        } else {
+            let required_gap = if spot_agrees {
+                policy.min_gap_micro
+            } else {
+                policy.pure_cross_gap_micro
+            };
+            if gap < required_gap {
+                "GAP_BELOW_MIN"
+            } else if lag_ask < policy.min_price || lag_ask > policy.max_price {
+                "PRICE_OUT_OF_BAND"
+            } else {
+                let budget = policy.trade_budget(venue_cash);
+                let max_qty = (budget / lag_ask.max(1)).min(50);
+                if budget < lag_ask || max_qty == 0 {
+                    "INSUFFICIENT_BUDGET"
+                } else {
+                    let levels = execution::side(lag_book, lag_side_yes);
+                    let fill = execution::sweep(
+                        levels,
+                        lag_venue,
+                        kmult,
+                        max_qty,
+                        policy.max_price,
+                        budget,
+                        lag_ask,
+                    );
+                    if fill.qty == 0 {
+                        "NO_SWEEP_DEPTH"
+                    } else if gap <= (fill.fee / fill.qty) + execution::slip() {
+                        "GAP_BELOW_FEE_PLUS_SLIP"
+                    } else if execution::limit(levels, fill.qty).is_none() {
+                        "NO_SWEEP_DEPTH"
+                    } else {
+                        continue;
+                    }
+                }
+            }
+        };
+        let diag = LeadDiagnostic {
+            reason,
+            lag_venue,
+            lag_market_id: lag_market.id.clone(),
+            side_yes: lag_side_yes,
+            gap_micro: gap,
+            lag_ask_micro: lag_ask,
+            lead_ask_micro: lead_ask,
+            spot_impulse_bps,
+            secs_left,
+        };
+        if best.as_ref().is_none_or(|b| diag.gap_micro > b.gap_micro) {
+            best = Some(diag);
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,5 +716,85 @@ mod tests {
         assert_eq!(btc.max_trade_usd, 5 * ONE);
         assert_eq!(min_tp_bps("BTC"), 1500);
         assert_eq!(stop_loss_bps("BTC"), 2500);
+    }
+    #[test]
+    fn diagnose_pair_reports_exact_blocking_filter() {
+        let start = 1_798_660_800;
+        let km = sample_market(Venue::Kalshi, "KXBTC15M-TEST", start);
+        let pm = sample_market(Venue::Poly, "cpc-btc-15m-test", start);
+        let kb = sample_book(680_000, 340_000, 20);
+        let pb = sample_book(620_000, 400_000, 20);
+
+        // Missing/weak spot impulse -> SPOT_IMPULSE_BELOW_MIN
+        let d_spot = diagnose_pair(
+            &km,
+            &pm,
+            true,
+            1000,
+            &kb,
+            &pb,
+            (50 * ONE, 50 * ONE),
+            LeadPolicy::default(),
+            start + 400,
+            Some(8),
+        )
+        .unwrap();
+        assert_eq!(d_spot.reason, "SPOT_IMPULSE_BELOW_MIN");
+        assert_eq!(d_spot.lag_venue, Venue::Poly);
+        assert_eq!(d_spot.gap_micro, 60_000);
+        assert_eq!(d_spot.lag_ask_micro, 620_000);
+
+        // Strong spot impulse, 3c gap (< 4c) -> GAP_BELOW_MIN
+        let pb_3c = sample_book(650_000, 370_000, 20);
+        let d_gap = diagnose_pair(
+            &km,
+            &pm,
+            true,
+            1000,
+            &kb,
+            &pb_3c,
+            (50 * ONE, 50 * ONE),
+            LeadPolicy::default(),
+            start + 400,
+            Some(15),
+        )
+        .unwrap();
+        assert_eq!(d_gap.reason, "GAP_BELOW_MIN");
+        assert_eq!(d_gap.gap_micro, 30_000);
+
+        // Strong spot impulse, 6c gap, lag ask 76c (> 65c) -> PRICE_OUT_OF_BAND
+        let kb_hi = sample_book(820_000, 200_000, 20);
+        let pb_hi = sample_book(760_000, 260_000, 20);
+        let d_band = diagnose_pair(
+            &km,
+            &pm,
+            true,
+            1000,
+            &kb_hi,
+            &pb_hi,
+            (50 * ONE, 50 * ONE),
+            LeadPolicy::default(),
+            start + 400,
+            Some(18),
+        )
+        .unwrap();
+        assert_eq!(d_band.reason, "PRICE_OUT_OF_BAND");
+        assert_eq!(d_band.lag_ask_micro, 760_000);
+
+        // Tiny gap (< 1c) -> None (not logged)
+        let pb_same = sample_book(675_000, 345_000, 20);
+        assert!(diagnose_pair(
+            &km,
+            &pm,
+            true,
+            1000,
+            &kb,
+            &pb_same,
+            (50 * ONE, 50 * ONE),
+            LeadPolicy::default(),
+            start + 400,
+            Some(18),
+        )
+        .is_none());
     }
 }

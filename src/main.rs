@@ -2281,6 +2281,7 @@ impl Scanner {
             let ps = execution::stressed(pb);
             let impulse = impulses.get(&pair.kalshi.asset).copied();
             let asset_policy = policy.for_asset(pair.kalshi.asset);
+            let eval_now = now();
             match leading::evaluate_pair(
                 &pair.kalshi,
                 &pair.poly,
@@ -2290,17 +2291,27 @@ impl Scanner {
                 &ps,
                 cash,
                 asset_policy,
-                now(),
+                eval_now,
                 impulse,
             ) {
                 Ok(sig) => {
                     if rebalancing || !lead_enabled || !auto_paper_enabled() {
+                        let vname = if sig.lag_market.venue == Venue::Kalshi {
+                            "Kalshi"
+                        } else {
+                            "Polymarket"
+                        };
                         records.push(json!({
                             "asset": pair.kalshi.asset.name(),
                             "key": sig.key,
+                            "venue": vname,
+                            "market_id": sig.lag_market.id,
+                            "side": if sig.side_yes { "YES" } else { "NO" },
                             "lead_source": sig.lead_source,
                             "lead_gap_micro": sig.lead_gap_micro,
+                            "lag_ask_micro": sig.reference_price,
                             "spot_impulse_bps": sig.spot_move_bps,
+                            "secs_left": sig.lag_market.window_end.saturating_sub(eval_now),
                             "status": if rebalancing { "REBALANCE_PAUSED" } else { "LEAD_PAUSED" },
                         }));
                     } else {
@@ -2308,7 +2319,38 @@ impl Scanner {
                     }
                 }
                 Err(reason) => {
-                    if reason != "NO_LEAD_SIGNAL" {
+                    if reason == "NO_LEAD_SIGNAL" {
+                        if let Some(d) = leading::diagnose_pair(
+                            &pair.kalshi,
+                            &pair.poly,
+                            pair.aligned,
+                            pair.kmult,
+                            &ks,
+                            &ps,
+                            cash,
+                            asset_policy,
+                            eval_now,
+                            impulse,
+                        ) {
+                            let vname = if d.lag_venue == Venue::Kalshi {
+                                "Kalshi"
+                            } else {
+                                "Polymarket"
+                            };
+                            records.push(json!({
+                                "asset": pair.kalshi.asset.name(),
+                                "venue": vname,
+                                "market_id": d.lag_market_id,
+                                "side": if d.side_yes { "YES" } else { "NO" },
+                                "lead_gap_micro": d.gap_micro,
+                                "lag_ask_micro": d.lag_ask_micro,
+                                "lead_ask_micro": d.lead_ask_micro,
+                                "spot_impulse_bps": d.spot_impulse_bps,
+                                "secs_left": d.secs_left,
+                                "status": d.reason,
+                            }));
+                        }
+                    } else {
                         records.push(json!({
                             "asset": pair.kalshi.asset.name(),
                             "status": reason,
@@ -2336,12 +2378,43 @@ impl Scanner {
             let Ok((sig, book_res)) = res else {
                 continue;
             };
+            let vname = if sig.lag_market.venue == Venue::Kalshi {
+                "Kalshi"
+            } else {
+                "Polymarket"
+            };
+            let side = if sig.side_yes { "YES" } else { "NO" };
+            let secs_left_now = sig.lag_market.window_end.saturating_sub(now());
             let Ok(raw_book) = book_res else {
-                records.push(json!({"key": sig.key, "status": "FILL_BOOK_ERROR"}));
+                records.push(json!({
+                    "key": sig.key,
+                    "asset": sig.lag_market.asset.name(),
+                    "venue": vname,
+                    "market_id": sig.lag_market.id,
+                    "side": side,
+                    "lead_source": sig.lead_source,
+                    "lead_gap_micro": sig.lead_gap_micro,
+                    "lag_ask_micro": sig.reference_price,
+                    "spot_impulse_bps": sig.spot_move_bps,
+                    "secs_left": secs_left_now,
+                    "status": "FILL_BOOK_ERROR",
+                }));
                 continue;
             };
             if !fresh_book(&raw_book, sig.lag_market.venue) {
-                records.push(json!({"key": sig.key, "status": "STALE_FILL_BOOK"}));
+                records.push(json!({
+                    "key": sig.key,
+                    "asset": sig.lag_market.asset.name(),
+                    "venue": vname,
+                    "market_id": sig.lag_market.id,
+                    "side": side,
+                    "lead_source": sig.lead_source,
+                    "lead_gap_micro": sig.lead_gap_micro,
+                    "lag_ask_micro": sig.reference_price,
+                    "spot_impulse_bps": sig.spot_move_bps,
+                    "secs_left": secs_left_now,
+                    "status": "STALE_FILL_BOOK",
+                }));
                 continue;
             }
             let stressed = execution::stressed(&raw_book);
@@ -2387,8 +2460,14 @@ impl Scanner {
                 records.push(json!({
                     "key": sig.key,
                     "asset": sig.lag_market.asset.name(),
+                    "venue": vname,
+                    "market_id": sig.lag_market.id,
+                    "side": side,
                     "lead_source": sig.lead_source,
                     "lead_gap_micro": sig.lead_gap_micro,
+                    "lag_ask_micro": sig.reference_price,
+                    "spot_impulse_bps": sig.spot_move_bps,
+                    "secs_left": secs_left_now,
                     "status": "NO_EXECUTABLE_DEPTH",
                 }));
                 continue;
@@ -2423,21 +2502,18 @@ impl Scanner {
             };
             match guard.ledger.open_lead(trade.clone()) {
                 Ok(()) => {
-                    let vname = if trade.venue == Venue::Kalshi {
-                        "Kalshi"
-                    } else {
-                        "Polymarket"
-                    };
-                    let side = if trade.side_yes { "YES" } else { "NO" };
                     console::lead_open(&trade);
                     records.push(json!({
                         "key": trade.key,
                         "asset": trade.asset,
                         "venue": vname,
+                        "market_id": trade.market_id,
                         "side": side,
                         "lead_source": trade.lead_source,
                         "lead_gap_micro": trade.lead_gap_micro,
+                        "lag_ask_micro": sig.reference_price,
                         "spot_impulse_bps": trade.spot_move_bps,
+                        "secs_left": trade.secs_left,
                         "qty": trade.qty,
                         "cost_micro": trade.cost,
                         "fee_micro": trade.fee,
@@ -2453,6 +2529,15 @@ impl Scanner {
                 Err(e) => {
                     records.push(json!({
                         "key": sig.key,
+                        "asset": sig.lag_market.asset.name(),
+                        "venue": vname,
+                        "market_id": sig.lag_market.id,
+                        "side": side,
+                        "lead_source": sig.lead_source,
+                        "lead_gap_micro": sig.lead_gap_micro,
+                        "lag_ask_micro": sig.reference_price,
+                        "spot_impulse_bps": sig.spot_move_bps,
+                        "secs_left": secs_left,
                         "status": "OPEN_FAILED",
                         "error": format!("{e:#}"),
                     }));

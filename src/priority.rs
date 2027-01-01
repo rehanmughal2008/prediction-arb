@@ -338,6 +338,14 @@ fn check(
                 pair.kalshi.asset != markets::Asset::Hype,
                 "HYPE excluded from 15m arb"
             );
+            let entry_yes = [!(*reverse), if pair.aligned { *reverse } else { !(*reverse) }];
+            event["diag"] = arb_diag(
+                [k, p],
+                [None, None],
+                entry_yes,
+                initial.qty,
+                Some(initial.net),
+            );
             ensure!(spread_ok, "venue bid-ask spread too wide for safe hedge");
             ensure!(
                 !g.ledger.needs_rebalance(),
@@ -376,6 +384,7 @@ fn check(
             let fill = entry_fill(pair, *reverse, safe_max, k, p, g.ledger.arb_entry_cash())?;
             event["qty"] = json!(fill.qty);
             event["estimate"] = entry_details(fill);
+            event["diag"] = arb_diag([k, p], [None, None], entry_yes, fill.qty, Some(fill.net));
             ensure!(
                 fill.net >= MIN_NET && fill.net >= i128::from(fill.qty) * MIN_NET_PER_CONTRACT,
                 "net below entry threshold after fees/reserve"
@@ -431,6 +440,53 @@ fn check(
             Ok(trade.qty)
         }
     }
+}
+fn arb_diag(
+    signal: [&Book; 2],
+    post_delay: [Option<&Book>; 2],
+    yes: [bool; 2],
+    qty: u64,
+    expected_net_micro: Option<i128>,
+) -> Value {
+    let mut sig_price = [None; 2];
+    let mut sig_size = [None; 2];
+    let mut sig_depth_at_cap = [None; 2];
+    let mut post_price = [None; 2];
+    let mut post_size = [None; 2];
+    let mut quote_age_ms = [None; 2];
+    for i in 0..2 {
+        let side = execution::side(signal[i], yes[i]);
+        if let Some(top) = side.first() {
+            sig_price[i] = Some(top.price);
+            sig_size[i] = Some(top.qty);
+        }
+        let cap = execution::limit(side, qty.max(1));
+        sig_depth_at_cap[i] = cap.map(|c| {
+            side.iter()
+                .filter(|l| l.price <= c)
+                .map(|l| l.qty)
+                .sum::<u64>()
+        });
+        if let Some(pb) = post_delay[i] {
+            let pside = execution::side(pb, yes[i]);
+            if let Some(top) = pside.first() {
+                post_price[i] = Some(top.price);
+                post_size[i] = Some(top.qty);
+            }
+            quote_age_ms[i] = Some(pb.received.elapsed().as_millis() as u64 + pb.elapsed);
+        } else {
+            quote_age_ms[i] = Some(signal[i].received.elapsed().as_millis() as u64 + signal[i].elapsed);
+        }
+    }
+    json!({
+        "signal_price_micro": sig_price,
+        "signal_size": sig_size,
+        "signal_depth_at_cap": sig_depth_at_cap,
+        "post_delay_price_micro": post_price,
+        "post_delay_size": post_size,
+        "quote_age_ms": quote_age_ms,
+        "expected_net_per_contract_micro": expected_net_micro.map(|n| n / i128::from(qty.max(1))),
+    })
 }
 struct Order {
     c: Candidate,
@@ -598,6 +654,12 @@ fn execute(
             true,
         ),
     };
+    let actual_raw = [&km, &pm].map(|m| fetch_market(books, m).ok());
+    let expected_net_micro = match &c {
+        Candidate::Entry { initial, .. } => Some(initial.net),
+        Candidate::Exit { .. } => None,
+    };
+    event["diag"] = arb_diag([&signal[0], &signal[1]], actual_raw, yes, qty, expected_net_micro);
     let actual = [&km, &pm].map(|m| {
         fetch_market(books, m)
             .ok()
@@ -1147,6 +1209,12 @@ mod tests {
         assert_eq!(event["filled"], json!([10, 10]));
         assert!(event["kalshi_cap_cushion_micro"].as_u64().unwrap() >= 10_000);
         assert!(event["kalshi_cap_cushion_micro"].as_u64().unwrap() <= KALSHI_ENTRY_CUSHION_MAX);
+        assert_eq!(event["diag"]["signal_price_micro"], json!([400_000, 520_000]));
+        assert_eq!(event["diag"]["post_delay_price_micro"], json!([410_000, 520_000]));
+        assert_eq!(event["diag"]["signal_size"], json!([20, 20]));
+        assert_eq!(event["diag"]["post_delay_size"], json!([20, 20]));
+        assert_eq!(event["diag"]["signal_depth_at_cap"], json!([20, 20]));
+        assert!(event["diag"]["expected_net_per_contract_micro"].as_i64().unwrap() > 0);
         // Wide spread allows >1.5c cushion up to 3.0c while staying >= MIN_NET.
         let k_wide = mk_book(370_000, 630_000, 20);
         let p_wide = mk_book(440_000, 560_000, 20);
