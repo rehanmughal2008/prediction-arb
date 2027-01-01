@@ -7,6 +7,7 @@ mod leading;
 mod markets;
 mod paper;
 mod priority;
+mod random_open;
 mod research_db;
 mod telemetry;
 mod ws;
@@ -674,6 +675,7 @@ struct Scanner {
     consecutive_book_gaps: u64,
     last_spots:
         std::collections::HashMap<markets::Asset, std::collections::VecDeque<(f64, Instant)>>,
+    random_open: Option<Arc<random_open::RandomOpenShadow>>,
 }
 impl Scanner {
     fn new() -> Self {
@@ -696,6 +698,7 @@ impl Scanner {
             priority: vec![],
             consecutive_book_gaps: 0,
             last_spots: std::collections::HashMap::new(),
+            random_open: None,
         }
     }
     async fn refresh(&mut self, api: &Api) -> Result<(String, String)> {
@@ -792,6 +795,15 @@ impl Scanner {
                         &mut lead_records,
                     ),
                 );
+                if let Some(ro) = self.random_open.as_ref() {
+                    ro.observe_markets(
+                        self.poly_5m
+                            .iter()
+                            .chain(self.kalshi.iter())
+                            .chain(self.poly.iter())
+                            .chain(self.poly_15m_extra.iter()),
+                    );
+                }
                 console::bond_scan(&bond_records);
                 for rec in bond_records {
                     audit.push("bonds", rec);
@@ -3095,9 +3107,15 @@ async fn main() -> Result<()> {
             execution::slip(),
         );
     }
-    let api = Api::new_with_ws(ws)?;
+    let api = Api::new_with_ws(ws.clone())?;
+    let random_open = if once {
+        None
+    } else {
+        Some(random_open::RandomOpenShadow::start(api.clone(), ws))
+    };
     let mut scanner = Scanner::new();
     scanner.base_interval = scan_secs;
+    scanner.random_open = random_open.clone();
     let mut revision = 0;
     let mut settlement_cursor = 0usize;
     let settlement_worker = if once {
@@ -3138,6 +3156,7 @@ async fn main() -> Result<()> {
             revision = r;
             scanner = Scanner::new();
             scanner.base_interval = scan_secs;
+            scanner.random_open = random_open.clone();
         }
         if !running && !once {
             set_live(

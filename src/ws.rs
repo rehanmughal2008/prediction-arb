@@ -10,7 +10,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
+use tokio::sync::{broadcast, Notify};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 
 const COINBASE_WS_URL: &str = "wss://ws-feed.exchange.coinbase.com";
@@ -186,10 +186,19 @@ impl Default for WsState {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct WsBookUpdate {
+    pub venue: Venue,
+    pub market_id: String,
+    pub book: Book,
+    pub ts_ms: u64,
+}
+
 pub struct WsHub {
     state: Arc<Mutex<WsState>>,
     kalshi_notify: Arc<Notify>,
     poly_notify: Arc<Notify>,
+    book_tx: broadcast::Sender<WsBookUpdate>,
 }
 
 impl WsHub {
@@ -210,10 +219,12 @@ impl WsHub {
         init.kalshi_creds = kalshi_creds;
         init.poly_creds = poly_creds;
 
+        let (book_tx, _) = broadcast::channel(2048);
         let hub = Arc::new(Self {
             state: Arc::new(Mutex::new(init)),
             kalshi_notify: Arc::new(Notify::new()),
             poly_notify: Arc::new(Notify::new()),
+            book_tx,
         });
 
         // Only spawn background tasks if a Tokio runtime is active (safe in sync unit tests).
@@ -224,15 +235,21 @@ impl WsHub {
 
                 let st_k = Arc::clone(&hub.state);
                 let notify_k = Arc::clone(&hub.kalshi_notify);
-                handle.spawn(async move { run_kalshi_ws(st_k, notify_k).await });
+                let tx_k = hub.book_tx.clone();
+                handle.spawn(async move { run_kalshi_ws(st_k, notify_k, tx_k).await });
 
                 let st_p = Arc::clone(&hub.state);
                 let notify_p = Arc::clone(&hub.poly_notify);
-                handle.spawn(async move { run_poly_ws(st_p, notify_p).await });
+                let tx_p = hub.book_tx.clone();
+                handle.spawn(async move { run_poly_ws(st_p, notify_p, tx_p).await });
             }
         }
 
         hub
+    }
+
+    pub fn subscribe_book_updates(&self) -> broadcast::Receiver<WsBookUpdate> {
+        self.book_tx.subscribe()
     }
 
     pub fn set_kalshi_keys(&self, api_key: &str, private_key_pem: &str) -> Result<()> {
@@ -727,16 +744,10 @@ fn parse_kalshi_qty_fp(v: &Value) -> Option<i64> {
     }
 }
 
-fn apply_kalshi_ws_message(books: &mut HashMap<String, KalshiLadder>, v: &Value) {
-    let Some(msg_type) = v.get("type").and_then(Value::as_str) else {
-        return;
-    };
-    let Some(msg) = v.get("msg") else {
-        return;
-    };
-    let Some(ticker) = msg.get("market_ticker").and_then(Value::as_str) else {
-        return;
-    };
+fn apply_kalshi_ws_message(books: &mut HashMap<String, KalshiLadder>, v: &Value) -> Option<String> {
+    let msg_type = v.get("type").and_then(Value::as_str)?;
+    let msg = v.get("msg")?;
+    let ticker = msg.get("market_ticker").and_then(Value::as_str)?;
     match msg_type {
         "orderbook_snapshot" => {
             let mut ladder = KalshiLadder::default();
@@ -765,11 +776,10 @@ fn apply_kalshi_ws_message(books: &mut HashMap<String, KalshiLadder>, v: &Value)
             load_side(&["no_dollars_fp", "no_dollars", "no"], &mut ladder.no_bids);
             ladder.updated = Some(Instant::now());
             books.insert(ticker.to_owned(), ladder);
+            Some(ticker.to_owned())
         }
         "orderbook_delta" => {
-            let Some(ladder) = books.get_mut(ticker) else {
-                return;
-            };
+            let ladder = books.get_mut(ticker)?;
             let side = msg.get("side").and_then(Value::as_str).unwrap_or("");
             let price = msg
                 .get("price_dollars")
@@ -785,7 +795,7 @@ fn apply_kalshi_ws_message(books: &mut HashMap<String, KalshiLadder>, v: &Value)
                 } else if side.eq_ignore_ascii_case("no") {
                     &mut ladder.no_bids
                 } else {
-                    return;
+                    return None;
                 };
                 let cur = *map.get(&p).unwrap_or(&0) as i64;
                 let next = cur + d;
@@ -795,9 +805,11 @@ fn apply_kalshi_ws_message(books: &mut HashMap<String, KalshiLadder>, v: &Value)
                     map.insert(p, next as u64);
                 }
                 ladder.updated = Some(Instant::now());
+                return Some(ticker.to_owned());
             }
+            None
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -824,7 +836,11 @@ fn short_ws_err(err: &impl std::fmt::Display) -> String {
     }
 }
 
-async fn run_kalshi_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
+async fn run_kalshi_ws(
+    state: Arc<Mutex<WsState>>,
+    notify: Arc<Notify>,
+    book_tx: broadcast::Sender<WsBookUpdate>,
+) {
     let mut backoff = Duration::from_secs(1);
     let mut sub_id: u64 = 1;
     loop {
@@ -933,9 +949,25 @@ async fn run_kalshi_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                                             let _ = ws.close(None).await;
                                             break;
                                         }
-                                        let mut g = state.lock().unwrap();
-                                        g.kalshi_error = None;
-                                        apply_kalshi_ws_message(&mut g.kalshi_books, &v);
+                                        let update = {
+                                            let mut g = state.lock().unwrap();
+                                            g.kalshi_error = None;
+                                            apply_kalshi_ws_message(&mut g.kalshi_books, &v)
+                                                .and_then(|ticker| {
+                                                    g.kalshi_books
+                                                        .get(&ticker)
+                                                        .and_then(KalshiLadder::to_book)
+                                                        .map(|book| (ticker, book))
+                                                })
+                                        };
+                                        if let Some((market_id, book)) = update {
+                                            let _ = book_tx.send(WsBookUpdate {
+                                                venue: Venue::Kalshi,
+                                                market_id,
+                                                book,
+                                                ts_ms: unix_ms(),
+                                            });
+                                        }
                                     }
                                 }
                                 Some(Ok(Message::Ping(p))) => {
@@ -987,20 +1019,17 @@ fn sign_poly_ws(secret_b64: &str, ts_ms: u128, path: &str) -> Result<String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(sig))
 }
 
-fn apply_poly_ws_message(books: &mut HashMap<String, Book>, v: &Value) -> bool {
+fn apply_poly_ws_message(books: &mut HashMap<String, Book>, v: &Value) -> Option<String> {
     let payload = if v.get("marketData").is_some() {
         v.clone()
     } else if v.get("marketSlug").is_some() {
         json!({ "marketData": v })
     } else {
-        return false;
+        return None;
     };
-    let Some(slug) = payload
+    let slug = payload
         .pointer("/marketData/marketSlug")
-        .and_then(Value::as_str)
-    else {
-        return false;
-    };
+        .and_then(Value::as_str)?;
     if let Ok((yes, no, server_time)) = crate::markets::parse_p(&payload, slug) {
         let server_time = server_time.or_else(|| Some(crate::markets::utc_format(crate::now())));
         books.insert(
@@ -1013,9 +1042,9 @@ fn apply_poly_ws_message(books: &mut HashMap<String, Book>, v: &Value) -> bool {
                 server_time,
             },
         );
-        return true;
+        return Some(slug.to_owned());
     }
-    false
+    None
 }
 
 fn poly_subscribe_cmd(req_seq: u64, slugs: &[String]) -> Value {
@@ -1031,7 +1060,11 @@ fn poly_subscribe_cmd(req_seq: u64, slugs: &[String]) -> Value {
 // Note: Polymarket US WS rejects `marketSlugs` unsubscribe frames with `invalid_message`.
 // Stale slugs are pruned from local `poly_books` and the socket is recycled if > 64 slugs accumulate.
 
-async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
+async fn run_poly_ws(
+    state: Arc<Mutex<WsState>>,
+    notify: Arc<Notify>,
+    book_tx: broadcast::Sender<WsBookUpdate>,
+) {
     let mut backoff = Duration::from_secs(1);
     let mut req_seq: u64 = 1;
     loop {
@@ -1174,6 +1207,7 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                                 Some(Ok(Message::Text(txt))) => {
                                     last_rx = Instant::now();
                                     let mut hit_sub_cap = false;
+                                    let mut poly_update: Option<(String, Book)> = None;
                                     {
                                         let mut g = state.lock().unwrap();
                                         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
@@ -1184,12 +1218,23 @@ async fn run_poly_ws(state: Arc<Mutex<WsState>>, notify: Arc<Notify>) {
                                                 }
                                                 g.poly_error = Some(err_s);
                                             }
-                                            if apply_poly_ws_message(&mut g.poly_books, &v) {
+                                            if let Some(slug) = apply_poly_ws_message(&mut g.poly_books, &v) {
                                                 last_data_rx = last_rx;
                                                 g.poly_last_rx = Some(last_data_rx);
                                                 g.poly_error = None;
+                                                if let Some(book) = g.poly_books.get(&slug).cloned() {
+                                                    poly_update = Some((slug, book));
+                                                }
                                             }
                                         }
+                                    }
+                                    if let Some((market_id, book)) = poly_update {
+                                        let _ = book_tx.send(WsBookUpdate {
+                                            venue: Venue::Poly,
+                                            market_id,
+                                            book,
+                                            ts_ms: unix_ms(),
+                                        });
                                     }
                                     if hit_sub_cap {
                                         disconnect_reason = Some(
