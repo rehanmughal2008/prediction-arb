@@ -9,6 +9,7 @@
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
+const { execFileSync } = require('child_process');
 const { DatabaseSync } = require('node:sqlite');
 
 const BASE = path.resolve(__dirname, '..');
@@ -17,9 +18,16 @@ const OUT = path.join(BASE, 'claude-log-digest.md');
 function readJsonl(filePath) {
   let raw;
   try {
-    raw = filePath.endsWith('.gz')
-      ? zlib.gunzipSync(fs.readFileSync(filePath)).toString('utf8')
-      : fs.readFileSync(filePath, 'utf8');
+    if (filePath.endsWith('.tar.gz')) {
+      raw = execFileSync('tar', ['-xOzf', filePath, 'research-telemetry.jsonl'], {
+        encoding: 'utf8',
+        maxBuffer: 256 * 1024 * 1024,
+      });
+    } else if (filePath.endsWith('.gz')) {
+      raw = zlib.gunzipSync(fs.readFileSync(filePath)).toString('utf8');
+    } else {
+      raw = fs.readFileSync(filePath, 'utf8');
+    }
   } catch (e) {
     return { error: e.code || e.message, rows: [] };
   }
@@ -39,7 +47,7 @@ function collectTelemetryFiles() {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) walk(full);
-        else if (/^research-telemetry.*\.jsonl(\.gz)?$/i.test(entry.name)) {
+        else if (/^research-telemetry.*\.(jsonl(\.gz)?|tar\.gz)$/i.test(entry.name)) {
           files.push({ path: full, mtime: fs.statSync(full).mtimeMs });
         }
       }
