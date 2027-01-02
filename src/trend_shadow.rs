@@ -547,6 +547,19 @@ impl SizedLedger {
         self.update_peak_and_drawdown()
     }
 
+    /// Release an UNRESOLVED fill's open cost back to cash without booking a phantom loss
+    /// or triggering the 15% drawdown stop.
+    pub fn release_unresolved(&mut self, window_start: u64, total_cost_micro: u64) {
+        self.open_cost_micro = self.open_cost_micro.saturating_sub(total_cost_micro);
+        if let Some(w) = self.window_risk_micro.get_mut(&window_start) {
+            *w = w.saturating_sub(total_cost_micro);
+            if *w == 0 {
+                self.window_risk_micro.remove(&window_start);
+            }
+        }
+        self.cash_micro = self.cash_micro.saturating_add(total_cost_micro);
+    }
+
     pub fn snapshot_json(&self) -> Value {
         json!({
             "cash_micro": self.cash_micro,
@@ -802,18 +815,18 @@ pub fn load_persisted_state(path: &str) -> PersistedState {
                     if ledger == LedgerKind::Sized {
                         if let Some(sl) = ps.sized_ledgers.get_mut(&strategy) {
                             let total_cost = fill.cost_micro.saturating_add(fill.fee_micro);
-                            let payout = if status == "SETTLED" {
+                            if status == "SETTLED" {
                                 let won = v.get("won").and_then(Value::as_bool).unwrap_or(false);
-                                if won {
+                                let payout = if won {
                                     fill.qty.saturating_mul(ONE)
                                 } else {
                                     0
-                                }
+                                };
+                                sl.settle_fill(fill.market.window_start, total_cost, payout);
                             } else {
-                                // Unresolved: keep open cost written off conservatively as 0 payout
-                                0
-                            };
-                            sl.settle_fill(fill.market.window_start, total_cost, payout);
+                                // Unresolved: release open cost without counting as a loss.
+                                sl.release_unresolved(fill.market.window_start, total_cost);
+                            }
                         }
                     }
                 }
@@ -867,12 +880,48 @@ struct PlannedExec {
 impl TrendShadow {
     pub fn start(api: Api, ws: Arc<WsHub>) -> Arc<Self> {
         let persisted = load_persisted_state(FILE);
+        // Re-queue any recent or open-fill outcome polls immediately on startup so restarts
+        // never drop pending results.
+        let mut pending_outcomes = HashMap::new();
+        let cur_w5 = (now() / WINDOW_SECS) * WINDOW_SECS;
+        for asset in Asset::BOND_ALL {
+            for mult in 1..=6 {
+                if let Some(prev_w) = cur_w5.checked_sub(WINDOW_SECS * mult) {
+                    let key = (asset, prev_w);
+                    if !persisted.outcomes.contains_key(&key) {
+                        pending_outcomes.insert(
+                            key,
+                            PendingOutcomePoll {
+                                asset,
+                                window_start: prev_w,
+                                market_id: asset.poly_slug(prev_w, WINDOW_SECS),
+                                attempts: 0,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        for fill in persisted.open_fills.values() {
+            let key = (fill.market.asset, fill.market.window_start);
+            if !persisted.outcomes.contains_key(&key) && !pending_outcomes.contains_key(&key) {
+                pending_outcomes.insert(
+                    key,
+                    PendingOutcomePoll {
+                        asset: fill.market.asset,
+                        window_start: fill.market.window_start,
+                        market_id: fill.market.id.clone(),
+                        attempts: 0,
+                    },
+                );
+            }
+        }
         let shadow = Arc::new(Self {
             api,
             ws: ws.clone(),
             state: Arc::new(Mutex::new(SharedState {
                 outcomes: persisted.outcomes,
-                pending_outcomes: HashMap::new(),
+                pending_outcomes,
                 markets: HashMap::new(),
                 open_fills: persisted.open_fills,
                 filled_keys: persisted.filled_keys,
@@ -1512,10 +1561,9 @@ impl TrendShadow {
                                 let fill_done = g.open_fills.remove(&key).unwrap();
                                 let bal_json = if ledger == LedgerKind::Sized {
                                     let sl = g.sized_ledgers.get_mut(&strategy).unwrap();
-                                    sl.settle_fill(
+                                    sl.release_unresolved(
                                         fill_done.market.window_start,
                                         fill_done.cost_micro.saturating_add(fill_done.fee_micro),
-                                        0,
                                     );
                                     sl.snapshot_json()
                                 } else {
