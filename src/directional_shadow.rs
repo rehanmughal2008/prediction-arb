@@ -194,14 +194,18 @@ pub fn normal_cdf(x: f64) -> f64 {
     let t = 1.0 / (1.0 + 0.3275911 * z);
     let poly = t
         * (0.254829592
-            + t * (-0.284496736
-                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+            + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
     let erf = 1.0 - poly * (-z * z).exp();
     (0.5 * (1.0 + sign * erf)).clamp(0.0, 1.0)
 }
 
 /// Zero-drift log-normal probability that spot finishes above `target_usd` at expiry.
-pub fn model_prob_above(spot: f64, target_usd: f64, secs_left: u64, sigma_1m_bps: f64) -> Option<(f64, f64)> {
+pub fn model_prob_above(
+    spot: f64,
+    target_usd: f64,
+    secs_left: u64,
+    sigma_1m_bps: f64,
+) -> Option<(f64, f64)> {
     if !spot.is_finite()
         || !target_usd.is_finite()
         || spot <= 0.0
@@ -318,7 +322,9 @@ impl AssetFeatureTracker {
         if !price.is_finite() || price <= 0.0 || ts_sec < self.last_ts_sec {
             return;
         }
-        let size = last_size.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.0);
+        let size = last_size
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(0.0);
         self.last_price = Some(price);
         self.last_ts_sec = ts_sec;
 
@@ -440,7 +446,11 @@ impl AssetFeatureTracker {
         if n < VOL_MIN_INTERVALS {
             return None;
         }
-        Some((sum_var_per_min / n as f64).sqrt().max(VOL_FLOOR_BPS_PER_MIN))
+        Some(
+            (sum_var_per_min / n as f64)
+                .sqrt()
+                .max(VOL_FLOOR_BPS_PER_MIN),
+        )
     }
 
     fn volume_accel(&self, ts_sec: u64) -> Option<f64> {
@@ -533,7 +543,17 @@ impl AssetFeatureTracker {
         Some(100.0 - (100.0 / (1.0 + rs)))
     }
 
-    fn range_and_vwap(&self, current_price: f64, now_min: u64) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+    fn range_and_vwap(
+        &self,
+        current_price: f64,
+        now_min: u64,
+    ) -> (
+        Option<f64>,
+        Option<f64>,
+        Option<f64>,
+        Option<f64>,
+        Option<f64>,
+    ) {
         let mut hi_15 = f64::NEG_INFINITY;
         let mut lo_15 = f64::INFINITY;
         let mut n15 = 0usize;
@@ -588,8 +608,7 @@ impl AssetFeatureTracker {
             Some((m, z)) => (Some(m), Some(z)),
             None => (None, None),
         };
-        let (vwap_60m, high_15m, low_15m, high_60m, low_60m) =
-            self.range_and_vwap(price, ts / 60);
+        let (vwap_60m, high_15m, low_15m, high_60m, low_60m) = self.range_and_vwap(price, ts / 60);
         let vwap_dist_bps = vwap_60m.map(|v| (price - v) / v * 10_000.0);
         let pos_15m = match (high_15m, low_15m) {
             (Some(h), Some(l)) if h > l => Some(((price - l) / (h - l)).clamp(0.0, 1.0)),
@@ -975,7 +994,11 @@ impl SizedLedger {
         }
         let eq = self.equity_micro();
         let window_cap = ((eq as u128) * (WINDOW_CAP_BPS as u128) / 10_000) as u64;
-        let used_in_window = self.window_risk_micro.get(&window_start).copied().unwrap_or(0);
+        let used_in_window = self
+            .window_risk_micro
+            .get(&window_start)
+            .copied()
+            .unwrap_or(0);
         if window_cap.saturating_sub(used_in_window) == 0 {
             return Some("WINDOW_RISK_CAP");
         }
@@ -997,7 +1020,11 @@ impl SizedLedger {
         let eq = self.equity_micro();
         let stake_target = ((eq as u128) * (STAKE_BPS as u128) / 10_000) as u64;
         let window_cap = ((eq as u128) * (WINDOW_CAP_BPS as u128) / 10_000) as u64;
-        let used_in_window = self.window_risk_micro.get(&window_start).copied().unwrap_or(0);
+        let used_in_window = self
+            .window_risk_micro
+            .get(&window_start)
+            .copied()
+            .unwrap_or(0);
         let rem_window = window_cap.saturating_sub(used_in_window);
 
         let budget = stake_target.min(rem_window).min(self.cash_micro);
@@ -1151,17 +1178,55 @@ impl SharedState {
             let kind = v.get("kind").and_then(Value::as_str).unwrap_or("");
             match kind {
                 "fill" => {
-                    let Some(venue) = v.get("venue").and_then(Value::as_str).and_then(venue_from_str) else { continue };
-                    let Some(market_id) = v.get("market_id").and_then(Value::as_str) else { continue };
-                    let Some(asset) = v.get("asset").and_then(Value::as_str).and_then(Asset::from_name) else { continue };
-                    let Some(strategy) = v.get("strategy").and_then(Value::as_str).and_then(StrategyId::from_str) else { continue };
-                    let Some(ledger) = v.get("ledger").and_then(Value::as_str).and_then(LedgerKind::from_str) else { continue };
-                    let Some(window_start) = v.get("window_start").and_then(Value::as_u64) else { continue };
-                    let Some(window_end) = v.get("window_end").and_then(Value::as_u64) else { continue };
-                    let Some(buy_yes) = v.get("buy_yes").and_then(Value::as_bool) else { continue };
-                    let Some(qty) = v.get("qty").and_then(Value::as_u64) else { continue };
-                    let Some(fill_cost) = v.get("fill_cost_micro").and_then(Value::as_u64) else { continue };
-                    let Some(fee) = v.get("fee_micro").and_then(Value::as_u64) else { continue };
+                    let Some(venue) = v
+                        .get("venue")
+                        .and_then(Value::as_str)
+                        .and_then(venue_from_str)
+                    else {
+                        continue;
+                    };
+                    let Some(market_id) = v.get("market_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(asset) = v
+                        .get("asset")
+                        .and_then(Value::as_str)
+                        .and_then(Asset::from_name)
+                    else {
+                        continue;
+                    };
+                    let Some(strategy) = v
+                        .get("strategy")
+                        .and_then(Value::as_str)
+                        .and_then(StrategyId::from_str)
+                    else {
+                        continue;
+                    };
+                    let Some(ledger) = v
+                        .get("ledger")
+                        .and_then(Value::as_str)
+                        .and_then(LedgerKind::from_str)
+                    else {
+                        continue;
+                    };
+                    let Some(window_start) = v.get("window_start").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let Some(window_end) = v.get("window_end").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let Some(buy_yes) = v.get("buy_yes").and_then(Value::as_bool) else {
+                        continue;
+                    };
+                    let Some(qty) = v.get("qty").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let Some(fill_cost) = v.get("fill_cost_micro").and_then(Value::as_u64) else {
+                        continue;
+                    };
+                    let Some(fee) = v.get("fee_micro").and_then(Value::as_u64) else {
+                        continue;
+                    };
                     let unit_fill_price = v
                         .get("fill_price_micro")
                         .and_then(Value::as_u64)
@@ -1207,15 +1272,36 @@ impl SharedState {
                     );
                 }
                 "settlement" => {
-                    let Some(venue) = v.get("venue").and_then(Value::as_str).and_then(venue_from_str) else { continue };
-                    let Some(market_id) = v.get("market_id").and_then(Value::as_str) else { continue };
-                    let Some(strategy) = v.get("strategy").and_then(Value::as_str).and_then(StrategyId::from_str) else { continue };
-                    let Some(ledger) = v.get("ledger").and_then(Value::as_str).and_then(LedgerKind::from_str) else { continue };
+                    let Some(venue) = v
+                        .get("venue")
+                        .and_then(Value::as_str)
+                        .and_then(venue_from_str)
+                    else {
+                        continue;
+                    };
+                    let Some(market_id) = v.get("market_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(strategy) = v
+                        .get("strategy")
+                        .and_then(Value::as_str)
+                        .and_then(StrategyId::from_str)
+                    else {
+                        continue;
+                    };
+                    let Some(ledger) = v
+                        .get("ledger")
+                        .and_then(Value::as_str)
+                        .and_then(LedgerKind::from_str)
+                    else {
+                        continue;
+                    };
                     let ts_sec = v.get("ts_ms").and_then(Value::as_u64).unwrap_or(0) / 1000;
                     let key = (venue, market_id.to_string(), strategy, ledger);
                     if let Some(fill) = self.open_fills.remove(&key) {
                         if ledger == LedgerKind::Sized {
-                            let resolved = v.get("status").and_then(Value::as_str) == Some("RESOLVED");
+                            let resolved =
+                                v.get("status").and_then(Value::as_str) == Some("RESOLVED");
                             let won = v.get("won").and_then(Value::as_bool).unwrap_or(false);
                             let total_cost = fill.fill_cost.saturating_add(fill.fee);
                             let payout = if resolved && won { fill.qty * ONE } else { 0 };
@@ -1224,7 +1310,8 @@ impl SharedState {
                                     sl.record_settlement(ts_sec, total_cost, payout, won);
                                 } else {
                                     // Unresolved timeout: release open cost without counting as win/loss.
-                                    sl.open_cost_micro = sl.open_cost_micro.saturating_sub(total_cost);
+                                    sl.open_cost_micro =
+                                        sl.open_cost_micro.saturating_sub(total_cost);
                                     sl.cash_micro = sl.cash_micro.saturating_add(total_cost);
                                 }
                             }
@@ -1412,12 +1499,15 @@ impl DirectionalShadow {
 
             for sig in evals.into_iter().flatten() {
                 let s = sig.strategy;
-                let flat_filled = g
-                    .filled_keys
-                    .contains(&(market.venue, market.id.clone(), s, LedgerKind::Flat));
-                let sized_filled = g
-                    .filled_keys
-                    .contains(&(market.venue, market.id.clone(), s, LedgerKind::Sized));
+                let flat_filled =
+                    g.filled_keys
+                        .contains(&(market.venue, market.id.clone(), s, LedgerKind::Flat));
+                let sized_filled = g.filled_keys.contains(&(
+                    market.venue,
+                    market.id.clone(),
+                    s,
+                    LedgerKind::Sized,
+                ));
                 if flat_filled && sized_filled {
                     continue;
                 }
@@ -1571,7 +1661,9 @@ impl DirectionalShadow {
                                 let should_log = g
                                     .markets
                                     .get_mut(&(market.venue, market.id.clone()))
-                                    .map_or(true, |tm| tm.sized_skip_logged.insert((strategy, reason)));
+                                    .map_or(true, |tm| {
+                                        tm.sized_skip_logged.insert((strategy, reason))
+                                    });
                                 if should_log {
                                     logs.push(json!({
                                         "kind": "skip",
@@ -1601,13 +1693,8 @@ impl DirectionalShadow {
                     }
                 };
 
-                let fill_opt = markets::single_leg_capped(
-                    levels,
-                    desired_qty,
-                    market.venue,
-                    1000,
-                    limit_cap,
-                );
+                let fill_opt =
+                    markets::single_leg_capped(levels, desired_qty, market.venue, 1000, limit_cap);
 
                 let Some((fill_cost, fee)) = fill_opt else {
                     logs.push(json!({
@@ -1718,7 +1805,10 @@ impl DirectionalShadow {
                 g.open_fills
                     .iter()
                     .filter(|(_, f)| {
-                        cur >= f.market.window_end.saturating_add(SETTLEMENT_POLL_DELAY_SECS)
+                        cur >= f
+                            .market
+                            .window_end
+                            .saturating_add(SETTLEMENT_POLL_DELAY_SECS)
                     })
                     .map(|(k, _)| k.clone())
                     .collect()
@@ -1727,15 +1817,16 @@ impl DirectionalShadow {
             let mut outcome_cache: HashMap<(Venue, String), Option<bool>> = HashMap::new();
             for key in due {
                 let (venue, market_id, strategy, ledger) = key.clone();
-                let outcome_res = if let Some(cached) = outcome_cache.get(&(venue, market_id.clone())) {
-                    Ok(*cached)
-                } else {
-                    let res = self.api.settlement_diagnostic(venue, &market_id).await;
-                    if let Ok(opt) = res {
-                        outcome_cache.insert((venue, market_id.clone()), opt);
-                    }
-                    res
-                };
+                let outcome_res =
+                    if let Some(cached) = outcome_cache.get(&(venue, market_id.clone())) {
+                        Ok(*cached)
+                    } else {
+                        let res = self.api.settlement_diagnostic(venue, &market_id).await;
+                        if let Ok(opt) = res {
+                            outcome_cache.insert((venue, market_id.clone()), opt);
+                        }
+                        res
+                    };
 
                 let checked_ms = now_ms();
                 let checked_sec = checked_ms / 1000;
@@ -1809,7 +1900,10 @@ impl DirectionalShadow {
                         }
                         _ => {
                             let timed_out = checked_sec
-                                >= fill.market.window_end.saturating_add(UNRESOLVED_TIMEOUT_SECS)
+                                >= fill
+                                    .market
+                                    .window_end
+                                    .saturating_add(UNRESOLVED_TIMEOUT_SECS)
                                 || fill.settlement_attempts >= MAX_SETTLEMENT_ATTEMPTS;
                             if timed_out {
                                 let f = g.open_fills.remove(&key).unwrap();
@@ -2052,10 +2146,7 @@ mod tests {
 
     #[test]
     fn restart_replay_restores_open_fills_and_sized_balances() {
-        let path = std::env::temp_dir().join(format!(
-            "directional-shadow-test-{}.jsonl",
-            now_ms()
-        ));
+        let path = std::env::temp_dir().join(format!("directional-shadow-test-{}.jsonl", now_ms()));
         let pstr = path.to_string_lossy().to_string();
         append_log_to(
             &pstr,

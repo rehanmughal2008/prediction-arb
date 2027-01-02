@@ -1038,9 +1038,8 @@ impl Api {
             }
         }
         if ok_count == 0 {
-            return Err(last_err.unwrap_or_else(|| {
-                anyhow::anyhow!("all Kalshi 15m catalog requests failed")
-            }));
+            return Err(last_err
+                .unwrap_or_else(|| anyhow::anyhow!("all Kalshi 15m catalog requests failed")));
         }
         out.retain(|m| assets.contains(&m.asset) && m.active_at(crate::now()));
         let mut selected = select_current(out);

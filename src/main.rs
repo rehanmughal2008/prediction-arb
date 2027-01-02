@@ -2,17 +2,17 @@ mod bonding;
 mod console;
 mod controls;
 mod dashboard;
+mod directional_shadow;
 mod execution;
 mod leading;
 mod markets;
 mod paper;
 mod priority;
-mod directional_shadow;
 mod random_open;
-mod trend_shadow;
 mod research_db;
 mod risk;
 mod telemetry;
+mod trend_shadow;
 mod ws;
 use anyhow::{ensure, Context, Result};
 use markets::{Api, Book, Estimate, Market, Venue, ONE};
@@ -3183,7 +3183,10 @@ async fn main() -> Result<()> {
     let random_open = if once {
         None
     } else {
-        Some(random_open::RandomOpenShadow::start(api.clone(), ws.clone()))
+        Some(random_open::RandomOpenShadow::start(
+            api.clone(),
+            ws.clone(),
+        ))
     };
     let _trend_shadow = if once {
         None
@@ -3193,7 +3196,10 @@ async fn main() -> Result<()> {
     let _directional_shadow = if once {
         None
     } else {
-        Some(directional_shadow::DirectionalShadow::start(api.clone(), ws))
+        Some(directional_shadow::DirectionalShadow::start(
+            api.clone(),
+            ws,
+        ))
     };
     let mut scanner = Scanner::new();
     scanner.base_interval = scan_secs;

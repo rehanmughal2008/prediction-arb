@@ -817,11 +817,7 @@ pub fn load_persisted_state(path: &str) -> PersistedState {
                             let total_cost = fill.cost_micro.saturating_add(fill.fee_micro);
                             if status == "SETTLED" {
                                 let won = v.get("won").and_then(Value::as_bool).unwrap_or(false);
-                                let payout = if won {
-                                    fill.qty.saturating_mul(ONE)
-                                } else {
-                                    0
-                                };
+                                let payout = if won { fill.qty.saturating_mul(ONE) } else { 0 };
                                 sl.settle_fill(fill.market.window_start, total_cost, payout);
                             } else {
                                 // Unresolved: release open cost without counting as a loss.
@@ -1028,7 +1024,10 @@ impl TrendShadow {
                 return;
             };
             if ts_sec < market.window_start.saturating_add(ENTRY_START_OFFSET_SECS)
-                || ts_sec > market.window_end.saturating_sub(ENTRY_END_BEFORE_CLOSE_SECS)
+                || ts_sec
+                    > market
+                        .window_end
+                        .saturating_sub(ENTRY_END_BEFORE_CLOSE_SECS)
             {
                 return;
             }
@@ -1040,8 +1039,16 @@ impl TrendShadow {
 
             // Process both families (trend3 and trend6).
             for (is_t6, eval, pair) in [
-                (false, eval3, [StrategyId::Trend3Hold, StrategyId::Trend3Control]),
-                (true, eval6, [StrategyId::Trend6Hold, StrategyId::Trend6Control]),
+                (
+                    false,
+                    eval3,
+                    [StrategyId::Trend3Hold, StrategyId::Trend3Control],
+                ),
+                (
+                    true,
+                    eval6,
+                    [StrategyId::Trend6Hold, StrategyId::Trend6Control],
+                ),
             ] {
                 match eval {
                     SignalEval::ResultsPending { results } => {
@@ -1122,7 +1129,11 @@ impl TrendShadow {
                     SignalEval::Ready { trend_yes, results } => {
                         // Entry filter is evaluated on the TREND side; paired control triggers
                         // at the exact same moment on the opposite side.
-                        let (t_bid, t_ask) = if trend_yes { (y_bid, y_ask) } else { (n_bid, n_ask) };
+                        let (t_bid, t_ask) = if trend_yes {
+                            (y_bid, y_ask)
+                        } else {
+                            (n_bid, n_ask)
+                        };
                         let Ok(trend_snap) = check_trend_entry_filters(
                             market.window_start,
                             market.window_end,
@@ -1139,8 +1150,11 @@ impl TrendShadow {
                             } else {
                                 trend_yes
                             };
-                            let (s_bid, s_ask_opt) =
-                                if side_yes { (y_bid, y_ask) } else { (n_bid, n_ask) };
+                            let (s_bid, s_ask_opt) = if side_yes {
+                                (y_bid, y_ask)
+                            } else {
+                                (n_bid, n_ask)
+                            };
                             let Some(s_ask) = s_ask_opt.filter(|x| x.1 > 0) else {
                                 continue;
                             };
@@ -1148,7 +1162,8 @@ impl TrendShadow {
                             for ledger in [LedgerKind::Flat, LedgerKind::Sized] {
                                 let can_try = {
                                     let tm = g.markets.get(&upd.market_id).unwrap();
-                                    let sl = tm.slots.get(&(strat, ledger)).copied().unwrap_or_default();
+                                    let sl =
+                                        tm.slots.get(&(strat, ledger)).copied().unwrap_or_default();
                                     !sl.filled
                                         && !sl.in_flight
                                         && ts_ms.saturating_sub(sl.last_attempt_ms)
@@ -1185,8 +1200,10 @@ impl TrendShadow {
                                                             .markets
                                                             .get_mut(&upd.market_id)
                                                             .unwrap();
-                                                        let slot =
-                                                            tm.slots.entry((strat, ledger)).or_default();
+                                                        let slot = tm
+                                                            .slots
+                                                            .entry((strat, ledger))
+                                                            .or_default();
                                                         let prev = slot.skip_logged;
                                                         slot.skip_logged = true;
                                                         slot.last_attempt_ms = ts_ms;
@@ -1363,7 +1380,12 @@ impl TrendShadow {
                 }
 
                 for ((mid, strat, led), fill) in g.open_fills.iter() {
-                    if cur >= fill.market.window_end.saturating_add(SETTLEMENT_POLL_DELAY_SECS) {
+                    if cur
+                        >= fill
+                            .market
+                            .window_end
+                            .saturating_add(SETTLEMENT_POLL_DELAY_SECS)
+                    {
                         due_fills.push((mid.clone(), *strat, *led, fill.market.clone()));
                     }
                 }
@@ -1865,25 +1887,40 @@ mod tests {
         let mut m = HashMap::new();
 
         // Only 2 of 3 -> trend3 RESULTS_PENDING
-        m.insert((Asset::Btc, w - 300), mk_out(Asset::Btc, w - 300, true, sig - 1000));
-        m.insert((Asset::Btc, w - 600), mk_out(Asset::Btc, w - 600, true, sig - 2000));
+        m.insert(
+            (Asset::Btc, w - 300),
+            mk_out(Asset::Btc, w - 300, true, sig - 1000),
+        );
+        m.insert(
+            (Asset::Btc, w - 600),
+            mk_out(Asset::Btc, w - 600, true, sig - 2000),
+        );
         assert!(matches!(
             evaluate_trend3(&m, Asset::Btc, w, sig),
             SignalEval::ResultsPending { .. }
         ));
 
         // 3rd arrived AFTER signal -> still RESULTS_PENDING (zero lookahead)
-        m.insert((Asset::Btc, w - 900), mk_out(Asset::Btc, w - 900, false, sig + 1));
+        m.insert(
+            (Asset::Btc, w - 900),
+            mk_out(Asset::Btc, w - 900, false, sig + 1),
+        );
         assert!(matches!(
             evaluate_trend3(&m, Asset::Btc, w, sig),
             SignalEval::ResultsPending { .. }
         ));
 
         // 3rd arrived before signal -> 2 YES / 1 NO => YES
-        m.insert((Asset::Btc, w - 900), mk_out(Asset::Btc, w - 900, false, sig - 3000));
+        m.insert(
+            (Asset::Btc, w - 900),
+            mk_out(Asset::Btc, w - 900, false, sig - 3000),
+        );
         assert!(matches!(
             evaluate_trend3(&m, Asset::Btc, w, sig),
-            SignalEval::Ready { trend_yes: true, .. }
+            SignalEval::Ready {
+                trend_yes: true,
+                ..
+            }
         ));
 
         // trend6 with only 3 available -> RESULTS_PENDING (needs >= 4)
@@ -1893,21 +1930,33 @@ mod tests {
         ));
 
         // Add 4th result = NO -> 2 YES / 2 NO => Tie
-        m.insert((Asset::Btc, w - 1200), mk_out(Asset::Btc, w - 1200, false, sig - 4000));
+        m.insert(
+            (Asset::Btc, w - 1200),
+            mk_out(Asset::Btc, w - 1200, false, sig - 4000),
+        );
         assert!(matches!(
             evaluate_trend6(&m, Asset::Btc, w, sig),
             SignalEval::Tie { .. }
         ));
 
         // Add 5th result = NO -> 2 YES / 3 NO => NO
-        m.insert((Asset::Btc, w - 1500), mk_out(Asset::Btc, w - 1500, false, sig - 5000));
+        m.insert(
+            (Asset::Btc, w - 1500),
+            mk_out(Asset::Btc, w - 1500, false, sig - 5000),
+        );
         assert!(matches!(
             evaluate_trend6(&m, Asset::Btc, w, sig),
-            SignalEval::Ready { trend_yes: false, .. }
+            SignalEval::Ready {
+                trend_yes: false,
+                ..
+            }
         ));
 
         // Add 6th result = YES -> 3 YES / 3 NO => Tie
-        m.insert((Asset::Btc, w - 1800), mk_out(Asset::Btc, w - 1800, true, sig - 6000));
+        m.insert(
+            (Asset::Btc, w - 1800),
+            mk_out(Asset::Btc, w - 1800, true, sig - 6000),
+        );
         assert!(matches!(
             evaluate_trend6(&m, Asset::Btc, w, sig),
             SignalEval::Tie { .. }
@@ -1920,13 +1969,27 @@ mod tests {
         let we = ws + 300;
         let ts = (ws + 60) * 1000;
 
-        assert!(check_trend_entry_filters(ws, we, ts, Some((700_000, 5)), Some((720_000, 5))).is_ok());
+        assert!(
+            check_trend_entry_filters(ws, we, ts, Some((700_000, 5)), Some((720_000, 5))).is_ok()
+        );
         assert_eq!(
-            check_trend_entry_filters(ws, we, (ws + 29) * 1000, Some((700_000, 5)), Some((720_000, 5))),
+            check_trend_entry_filters(
+                ws,
+                we,
+                (ws + 29) * 1000,
+                Some((700_000, 5)),
+                Some((720_000, 5))
+            ),
             Err("OUTSIDE_ENTRY_WINDOW")
         );
         assert_eq!(
-            check_trend_entry_filters(ws, we, (we - 59) * 1000, Some((700_000, 5)), Some((720_000, 5))),
+            check_trend_entry_filters(
+                ws,
+                we,
+                (we - 59) * 1000,
+                Some((700_000, 5)),
+                Some((720_000, 5))
+            ),
             Err("OUTSIDE_ENTRY_WINDOW")
         );
         assert_eq!(
@@ -1939,8 +2002,14 @@ mod tests {
         );
 
         let b = mk_book(
-            vec![Level { price: 705_000, qty: 3 }],
-            vec![Level { price: 295_000, qty: 3 }],
+            vec![Level {
+                price: 705_000,
+                qty: 3,
+            }],
+            vec![Level {
+                price: 295_000,
+                qty: 3,
+            }],
         );
         let (lim, leg) = simulate_ioc_fill(700_000, &b, true, 2, u64::MAX);
         assert_eq!(lim, 710_000);
@@ -1949,7 +2018,13 @@ mod tests {
         assert!(leg.fee > 0);
 
         // Fresh ask above limit -> 0 fill
-        let b_hi = mk_book(vec![Level { price: 710_000, qty: 3 }], vec![]);
+        let b_hi = mk_book(
+            vec![Level {
+                price: 710_000,
+                qty: 3,
+            }],
+            vec![],
+        );
         let (_, miss) = simulate_ioc_fill(700_000, &b_hi, true, 1, u64::MAX);
         assert_eq!(miss.qty, 0);
     }
@@ -1961,7 +2036,10 @@ mod tests {
 
         // Equity = $100 -> 1% stake = $1.00. At signal ask 70c (limit 71c + 2c fee = 73c), buys 1 contract.
         let d1 = sl.plan_and_reserve(w, 700_000, 10);
-        let SizeDecision::Allow { qty, reserve_micro, .. } = d1 else {
+        let SizeDecision::Allow {
+            qty, reserve_micro, ..
+        } = d1
+        else {
             panic!("expected Allow");
         };
         assert_eq!(qty, 1);
@@ -1972,7 +2050,12 @@ mod tests {
 
         // If signal ask is 25c (limit 26c + 2c fee = 28c), $1.00 stake -> 3 contracts, capped by displayed_size=2.
         let d2 = sl.plan_and_reserve(w, 250_000, 2);
-        let SizeDecision::Allow { qty: q2, reserve_micro: r2, .. } = d2 else {
+        let SizeDecision::Allow {
+            qty: q2,
+            reserve_micro: r2,
+            ..
+        } = d2
+        else {
             panic!("expected Allow capped by displayed size");
         };
         assert_eq!(q2, 2);
@@ -2011,8 +2094,14 @@ mod tests {
 
     #[test]
     fn settlement_and_restart_persistence_restore_outcomes_balances_and_halt() {
-        assert_eq!(settlement_pnl_micro(true, true, 2, 1_440_000, 40_000), 520_000);
-        assert_eq!(settlement_pnl_micro(true, false, 2, 1_440_000, 40_000), -1_480_000);
+        assert_eq!(
+            settlement_pnl_micro(true, true, 2, 1_440_000, 40_000),
+            520_000
+        );
+        assert_eq!(
+            settlement_pnl_micro(true, false, 2, 1_440_000, 40_000),
+            -1_480_000
+        );
 
         let path = std::env::temp_dir()
             .join(format!("trend-shadow-test-{}.jsonl", now_ms()))
@@ -2060,14 +2149,24 @@ mod tests {
         );
 
         let ps = load_persisted_state(&path);
-        assert_eq!(ps.outcomes.get(&(Asset::Btc, w - 300)).unwrap().outcome_yes, true);
-        assert!(ps
-            .open_fills
-            .contains_key(&(mid.clone(), StrategyId::Trend3Hold, LedgerKind::Sized)));
+        assert_eq!(
+            ps.outcomes.get(&(Asset::Btc, w - 300)).unwrap().outcome_yes,
+            true
+        );
+        assert!(ps.open_fills.contains_key(&(
+            mid.clone(),
+            StrategyId::Trend3Hold,
+            LedgerKind::Sized
+        )));
         let sl3 = ps.sized_ledgers.get(&StrategyId::Trend3Hold).unwrap();
         assert_eq!(sl3.open_cost_micro, 740_000);
         assert_eq!(sl3.cash_micro, 100 * ONE - 740_000);
-        assert!(ps.sized_ledgers.get(&StrategyId::Trend6Control).unwrap().halted);
+        assert!(
+            ps.sized_ledgers
+                .get(&StrategyId::Trend6Control)
+                .unwrap()
+                .halted
+        );
 
         let _ = std::fs::remove_file(&path);
     }

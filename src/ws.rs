@@ -667,10 +667,7 @@ fn parse_coinbase_ticker(v: &Value) -> Option<CoinbaseTick> {
     })
 }
 
-async fn run_coinbase_ws(
-    state: Arc<Mutex<WsState>>,
-    spot_tx: broadcast::Sender<WsSpotUpdate>,
-) {
+async fn run_coinbase_ws(state: Arc<Mutex<WsState>>, spot_tx: broadcast::Sender<WsSpotUpdate>) {
     let mut backoff = Duration::from_secs(1);
     loop {
         match tokio_tungstenite::connect_async(COINBASE_WS_URL).await {

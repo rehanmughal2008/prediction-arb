@@ -175,7 +175,9 @@ pub fn simulate_entry_fill(
     side_yes: bool,
     kmult: u64,
 ) -> (u64, execution::Leg) {
-    let limit_price = signal_ask.saturating_add(ENTRY_LIMIT_PAD_MICRO).min(ONE - 1);
+    let limit_price = signal_ask
+        .saturating_add(ENTRY_LIMIT_PAD_MICRO)
+        .min(ONE - 1);
     let stressed = execution::stressed(fresh_book);
     let levels = execution::side(&stressed, side_yes);
     let fill = execution::sweep(
@@ -433,9 +435,7 @@ impl RandomOpenShadow {
             if tm.last_sides == Some(sides) {
                 return;
             }
-            let price_changed = tm
-                .last_sides
-                .map_or(true, |prev| !prev.same_prices(&sides));
+            let price_changed = tm.last_sides.map_or(true, |prev| !prev.same_prices(&sides));
             let should_log = price_changed
                 || upd.ts_ms.saturating_sub(tm.last_quote_ts_ms) >= SIZE_ONLY_THROTTLE_MS;
             tm.last_sides = Some(sides);
@@ -587,8 +587,12 @@ impl RandomOpenShadow {
                                 || tm.settlement_attempts >= MAX_SETTLEMENT_ATTEMPTS;
                             if timed_out {
                                 tm.settled = true;
-                                log_rec =
-                                    Some(build_settlement_record(tm, "UNRESOLVED", None, checked_at));
+                                log_rec = Some(build_settlement_record(
+                                    tm,
+                                    "UNRESOLVED",
+                                    None,
+                                    checked_at,
+                                ));
                             }
                         }
                     }
@@ -812,7 +816,9 @@ async fn execute_opening_entries(
         };
 
         let pos = if fill.qty > 0 {
-            Some(VirtualPosition::new(side_yes, fill.qty, fill.cost, fill.fee))
+            Some(VirtualPosition::new(
+                side_yes, fill.qty, fill.cost, fill.fee,
+            ))
         } else {
             None
         };
@@ -949,7 +955,11 @@ async fn execute_tp_exit(
     };
 
     let is_partial = leg.qty < qty;
-    let status = if is_partial { "PARTIAL_TP" } else { "CLOSED_TP" };
+    let status = if is_partial {
+        "PARTIAL_TP"
+    } else {
+        "CLOSED_TP"
+    };
     let net_pnl = quote.net() - i128::from(entry_cost) - i128::from(entry_fee);
 
     {
@@ -1065,8 +1075,7 @@ fn summarize_position(pos: Option<&VirtualPosition>, outcome_yes: Option<bool>) 
             }
             TpArmState::Open | TpArmState::ExitPending => {
                 if let Some(o) = outcome_yes {
-                    let pnl =
-                        settlement_pnl_micro(p.side_yes, o, p.qty, p.cost_micro, p.fee_micro);
+                    let pnl = settlement_pnl_micro(p.side_yes, o, p.qty, p.cost_micro, p.fee_micro);
                     json!({
                         "outcome": if p.side_yes == o { "SETTLED_WIN" } else { "SETTLED_LOSS" },
                         "net_pnl_micro": pnl,

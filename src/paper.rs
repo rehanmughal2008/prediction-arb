@@ -3037,7 +3037,10 @@ mod tests {
         let due = replay.open_bonds_due(2000);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].venue, Venue::Kalshi);
-        let settled = replay.settle_bond("K15M:SOL:900", 2005, false).unwrap().unwrap();
+        let settled = replay
+            .settle_bond("K15M:SOL:900", 2005, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(settled.net(), 455_000);
         assert_eq!(replay.cash_by_venue(), (50 * ONE + 455_000, 50 * ONE));
         drop(replay);
