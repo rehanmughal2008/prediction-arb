@@ -957,6 +957,31 @@ impl SizedLedger {
         false
     }
 
+    /// Returns a risk-guard skip reason if this Sized ledger cannot open new trades right now.
+    pub fn active_block_reason(&mut self, window_start: u64, now_sec: u64) -> Option<&'static str> {
+        let day = day_utc_from_secs(now_sec);
+        self.maybe_roll_day(&day);
+
+        if self.halted {
+            return Some("DRAWDOWN_HALTED");
+        }
+        if now_sec < self.cooldown_until_sec {
+            return Some("CONSEC_LOSS_COOLDOWN");
+        }
+        let daily_limit = ((self.day_start_equity_micro as u128) * (DAILY_LOSS_LIMIT_BPS as u128)
+            / 10_000) as i64;
+        if daily_limit > 0 && self.daily_realized_pnl_micro <= -daily_limit {
+            return Some("DAILY_LOSS_LIMIT");
+        }
+        let eq = self.equity_micro();
+        let window_cap = ((eq as u128) * (WINDOW_CAP_BPS as u128) / 10_000) as u64;
+        let used_in_window = self.window_risk_micro.get(&window_start).copied().unwrap_or(0);
+        if window_cap.saturating_sub(used_in_window) == 0 {
+            return Some("WINDOW_RISK_CAP");
+        }
+        None
+    }
+
     pub fn size_order(
         &mut self,
         window_start: u64,
@@ -965,19 +990,8 @@ impl SizedLedger {
         est_unit_price: u64,
         displayed_size: u64,
     ) -> SizingDecision {
-        let day = day_utc_from_secs(now_sec);
-        self.maybe_roll_day(&day);
-
-        if self.halted {
-            return SizingDecision::Skip("DRAWDOWN_HALTED");
-        }
-        if now_sec < self.cooldown_until_sec {
-            return SizingDecision::Skip("CONSEC_LOSS_COOLDOWN");
-        }
-        let daily_limit = ((self.day_start_equity_micro as u128) * (DAILY_LOSS_LIMIT_BPS as u128)
-            / 10_000) as i64;
-        if daily_limit > 0 && self.daily_realized_pnl_micro <= -daily_limit {
-            return SizingDecision::Skip("DAILY_LOSS_LIMIT");
+        if let Some(reason) = self.active_block_reason(window_start, now_sec) {
+            return SizingDecision::Skip(reason);
         }
 
         let eq = self.equity_micro();
@@ -985,9 +999,6 @@ impl SizedLedger {
         let window_cap = ((eq as u128) * (WINDOW_CAP_BPS as u128) / 10_000) as u64;
         let used_in_window = self.window_risk_micro.get(&window_start).copied().unwrap_or(0);
         let rem_window = window_cap.saturating_sub(used_in_window);
-        if rem_window == 0 {
-            return SizingDecision::Skip("WINDOW_RISK_CAP");
-        }
 
         let budget = stake_target.min(rem_window).min(self.cash_micro);
         if budget == 0 {
@@ -1081,6 +1092,7 @@ struct TrackedMarket {
     market: Market,
     in_flight: HashSet<StrategyId>,
     last_attempt_ms: HashMap<StrategyId, u64>,
+    sized_skip_logged: HashSet<(StrategyId, &'static str)>,
 }
 
 impl TrackedMarket {
@@ -1089,6 +1101,7 @@ impl TrackedMarket {
             market,
             in_flight: HashSet::new(),
             last_attempt_ms: HashMap::new(),
+            sized_skip_logged: HashSet::new(),
         }
     }
 }
@@ -1352,6 +1365,7 @@ impl DirectionalShadow {
         let cur_ms = upd.ts_ms;
         let cur_sec = cur_ms / 1000;
         let mut to_spawn: Vec<(Market, SignalDecision, FeatureSnapshot)> = Vec::new();
+        let mut pre_skip_logs: Vec<Value> = Vec::new();
 
         {
             let mut g = self.state.lock().unwrap();
@@ -1407,6 +1421,44 @@ impl DirectionalShadow {
                 if flat_filled && sized_filled {
                     continue;
                 }
+                // If Flat is already filled and Sized is blocked by a risk guard (cooldown,
+                // daily loss limit, window cap, or drawdown halt), skip without hitting REST.
+                if flat_filled && !sized_filled {
+                    let block_info = g.sized.get_mut(&s).and_then(|sl| {
+                        sl.active_block_reason(market.window_start, cur_sec)
+                            .map(|reason| (reason, sl.cash_micro, sl.equity_micro()))
+                    });
+                    if let Some((reason, cash_micro, equity_micro)) = block_info {
+                        let should_log = g
+                            .markets
+                            .get_mut(&mkey)
+                            .is_some_and(|tm| tm.sized_skip_logged.insert((s, reason)));
+                        if should_log {
+                            pre_skip_logs.push(json!({
+                                "kind": "skip",
+                                "ts_ms": cur_ms,
+                                "day_utc": day_utc_from_secs(cur_sec),
+                                "venue": venue_str(market.venue),
+                                "asset": market.asset.name(),
+                                "market_id": market.id,
+                                "window_start": market.window_start,
+                                "window_end": market.window_end,
+                                "strategy": s.as_str(),
+                                "ledger": LedgerKind::Sized.as_str(),
+                                "buy_yes": sig.buy_yes,
+                                "reason": reason,
+                                "signal_ask_micro": sig.signal_ask,
+                                "limit_cap_micro": sig.signal_ask.saturating_add(LIMIT_PAD_MICRO).min(ONE - 1),
+                                "cash_micro": cash_micro,
+                                "equity_micro": equity_micro,
+                                "model_prob": sig.model_prob,
+                                "ev_micro": sig.ev_micro,
+                                "git_commit": telemetry::GIT_COMMIT,
+                            }));
+                        }
+                        continue;
+                    }
+                }
                 let Some(tm) = g.markets.get_mut(&mkey) else {
                     continue;
                 };
@@ -1424,6 +1476,10 @@ impl DirectionalShadow {
                 tm.last_attempt_ms.insert(s, cur_ms);
                 to_spawn.push((market.clone(), sig, feat.clone()));
             }
+        }
+
+        for rec in pre_skip_logs {
+            append_log_to(&self.log_path, &rec);
         }
 
         for (market, sig, feat) in to_spawn {
@@ -1498,37 +1554,47 @@ impl DirectionalShadow {
                     LedgerKind::Sized => {
                         let est_price = fresh_top.map(|l| l.price).unwrap_or(limit_cap);
                         let disp_sz = fresh_top.map(|l| l.qty).unwrap_or(0);
-                        let sl = g.sized.get_mut(&strategy).unwrap();
-                        match sl.size_order(
-                            market.window_start,
-                            exec_sec,
-                            market.venue,
-                            est_price,
-                            disp_sz,
-                        ) {
+                        let (decision, cash_micro, equity_micro) = {
+                            let sl = g.sized.get_mut(&strategy).unwrap();
+                            let d = sl.size_order(
+                                market.window_start,
+                                exec_sec,
+                                market.venue,
+                                est_price,
+                                disp_sz,
+                            );
+                            (d, sl.cash_micro, sl.equity_micro())
+                        };
+                        match decision {
                             SizingDecision::Allow { qty, .. } => qty,
                             SizingDecision::Skip(reason) => {
-                                logs.push(json!({
-                                    "kind": "skip",
-                                    "ts_ms": exec_ts_ms,
-                                    "day_utc": day_utc_from_secs(exec_sec),
-                                    "venue": venue_str(market.venue),
-                                    "asset": market.asset.name(),
-                                    "market_id": market.id,
-                                    "window_start": market.window_start,
-                                    "window_end": market.window_end,
-                                    "strategy": strategy.as_str(),
-                                    "ledger": ledger.as_str(),
-                                    "buy_yes": sig.buy_yes,
-                                    "reason": reason,
-                                    "signal_ask_micro": sig.signal_ask,
-                                    "limit_cap_micro": limit_cap,
-                                    "cash_micro": sl.cash_micro,
-                                    "equity_micro": sl.equity_micro(),
-                                    "model_prob": sig.model_prob,
-                                    "ev_micro": sig.ev_micro,
-                                    "git_commit": telemetry::GIT_COMMIT,
-                                }));
+                                let should_log = g
+                                    .markets
+                                    .get_mut(&(market.venue, market.id.clone()))
+                                    .map_or(true, |tm| tm.sized_skip_logged.insert((strategy, reason)));
+                                if should_log {
+                                    logs.push(json!({
+                                        "kind": "skip",
+                                        "ts_ms": exec_ts_ms,
+                                        "day_utc": day_utc_from_secs(exec_sec),
+                                        "venue": venue_str(market.venue),
+                                        "asset": market.asset.name(),
+                                        "market_id": market.id,
+                                        "window_start": market.window_start,
+                                        "window_end": market.window_end,
+                                        "strategy": strategy.as_str(),
+                                        "ledger": ledger.as_str(),
+                                        "buy_yes": sig.buy_yes,
+                                        "reason": reason,
+                                        "signal_ask_micro": sig.signal_ask,
+                                        "limit_cap_micro": limit_cap,
+                                        "cash_micro": cash_micro,
+                                        "equity_micro": equity_micro,
+                                        "model_prob": sig.model_prob,
+                                        "ev_micro": sig.ev_micro,
+                                        "git_commit": telemetry::GIT_COMMIT,
+                                    }));
+                                }
                                 continue;
                             }
                         }
